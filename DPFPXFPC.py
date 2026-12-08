@@ -1,16 +1,42 @@
-# !/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Program: EIFMNPLP - NPL Report Generation Job
 Job: JOB02042
-Purpose: Main orchestration program that calls all NPL report generation programs
-         in sequence, mirroring the original JCL structure
+Purpose: Orchestrates NPL report generation in the SAME ORDER and with the
+         SAME active/inactive steps as the original SAS/JCL stream.
+
+Original SAS flow (active steps only):
+    DATA REPTDATE                       (derive NOWK/RDATE/REPTYEAR/REPTMON/REPTDAY)
+    /* %INC PGM(LNCCD006) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDN10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+    /* %INC PGM(LNCCDR10) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDQ10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+    %INC PGM(LNCCDW10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+
+Original JCL flow:
+    DELETE/CREATE IIS.RPS, SP1.RPS, SP2.RPS   (LRECL=134)
+    EIFMNPP1  (NPL6 = NPL.HP.SASDATA -> IIS/SP1/SP2 RPS)
+    DELETE/CREATE IIS.CAC   ; EIFMNPP2 (IIS.RPS     -> IIS.CAC)
+    DELETE/CREATE SP1.CAC   ; EIFMNPP3 (SP1.RPS     -> SP1.CAC)
+    DELETE/CREATE SP2.CAC   ; EIFMNPP4 (SP2.RPS     -> SP2.CAC)
+    DELETE/CREATE ARREARS.CAC; EIFMNPP5 (ARREARS.RPS -> ARREARS.CAC)
+    DELETE/CREATE WOFFHP.CAC; EIFMNPP6 (WOFFHP.RPS  -> WOFFHP.CAC)
+    DELETE/CREATE HP.CAC    ; EIFMNPP7 (HP.RPS      -> HP.CAC)
+
+Notes:
+  * LNCCD006 and LNCCDR10 are intentionally NOT executed (commented out in SAS).
+  * LOAN.REPTDATE is NOT read. REPTDATE = today - timedelta(days=1).
+  * PREPTDTE is a Python-only helper passed to LNCCDQ10; it is not in SAS.
 """
 
+import os
 import sys
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, date, timedelta
 
-# Import all subordinate programs
+# --- Active subordinate programs (matches JCL SYSIN / %INC) -----------------
 import LNCCDN10
 import LNCCDQ10
 import LNCCDW10
@@ -22,28 +48,32 @@ import EIFMNPP5
 import EIFMNPP6
 import EIFMNPP7
 
+# --- Inactive programs: commented out in original SAS -----------------------
+# import LNCCD006   # /* %INC PGM(LNCCD006); ... */  -> NOT run
+# import LNCCDR10   # /* %INC PGM(LNCCDR10); ... */  -> NOT run
+
+
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
-# Input paths
-INPUT_PATH_REPTDATE = "SAP_PBB_MNILN_0_REPTDATE.parquet"
-
-# Output file paths
-OUTPUT_PATH_IIS_RPS = "SAP_PBB_NPL_IIS_RPS.txt"
-OUTPUT_PATH_SP1_RPS = "SAP_PBB_NPL_SP1_RPS.txt"
-OUTPUT_PATH_SP2_RPS = "SAP_PBB_NPL_SP2_RPS.txt"
+# RPS files (LRECL=134 in JCL)
+# IIS/SP1/SP2 are DELETEd + CREATEd by this job and written by EIFMNPP1.
+OUTPUT_PATH_IIS_RPS     = "SAP_PBB_NPL_IIS_RPS.txt"
+OUTPUT_PATH_SP1_RPS     = "SAP_PBB_NPL_SP1_RPS.txt"
+OUTPUT_PATH_SP2_RPS     = "SAP_PBB_NPL_SP2_RPS.txt"
+# ARREARS/WOFFHP/HP RPS are only read here (produced upstream, e.g. by LNCCDQ10/LNCCDW10).
 OUTPUT_PATH_ARREARS_RPS = "SAP_PBB_NPL_ARREARS_RPS.txt"
-OUTPUT_PATH_WOFFHP_RPS = "SAP_PBB_NPL_WOFFHP_RPS.txt"
-OUTPUT_PATH_HP_RPS = "SAP_PBB_NPL_HP_RPS.txt"
+OUTPUT_PATH_WOFFHP_RPS  = "SAP_PBB_NPL_WOFFHP_RPS.txt"
+OUTPUT_PATH_HP_RPS      = "SAP_PBB_NPL_HP_RPS.txt"
 
-# CAC format outputs
-OUTPUT_PATH_IIS_CAC = "SAP_PBB_NPL_IIS_CAC.txt"
-OUTPUT_PATH_SP1_CAC = "SAP_PBB_NPL_SP1_CAC.txt"
-OUTPUT_PATH_SP2_CAC = "SAP_PBB_NPL_SP2_CAC.txt"
+# CAC files (LRECL=138 in JCL) - DELETEd + CREATEd before each EIFMNPP2..7
+OUTPUT_PATH_IIS_CAC     = "SAP_PBB_NPL_IIS_CAC.txt"
+OUTPUT_PATH_SP1_CAC     = "SAP_PBB_NPL_SP1_CAC.txt"
+OUTPUT_PATH_SP2_CAC     = "SAP_PBB_NPL_SP2_CAC.txt"
 OUTPUT_PATH_ARREARS_CAC = "SAP_PBB_NPL_ARREARS_CAC.txt"
-OUTPUT_PATH_WOFFHP_CAC = "SAP_PBB_NPL_WOFFHP_CAC.txt"
-OUTPUT_PATH_HP_CAC = "SAP_PBB_NPL_HP_CAC.txt"
+OUTPUT_PATH_WOFFHP_CAC  = "SAP_PBB_NPL_WOFFHP_CAC.txt"
+OUTPUT_PATH_HP_CAC      = "SAP_PBB_NPL_HP_CAC.txt"
 
 
 # ============================================================================
@@ -52,18 +82,15 @@ OUTPUT_PATH_HP_CAC = "SAP_PBB_NPL_HP_CAC.txt"
 
 def get_report_date_info():
     """
-    Process REPTDATE to generate macro variables.
-    Equivalent to the DATA REPTDATE step in original SAS.
+    Equivalent to the DATA REPTDATE step.
+    LOAN.REPTDATE is replaced by: today - timedelta(days=1).
     """
-    import polars as pl
-
-    reptdate_df = pl.read_parquet(INPUT_PATH_REPTDATE)
-    reptdate_row = reptdate_df.row(0, named=True)
-    reptdate = reptdate_row['REPTDATE']
+    reptdate = datetime.combine(date.today() - timedelta(days=1),
+                                datetime.min.time())
 
     day = reptdate.day
 
-    # Determine week (SELECT(DAY(REPTDATE)))
+    # ---- SELECT(DAY(REPTDATE)) ------------------------------------------
     if day == 8:
         wk = '1'
     elif day == 15:
@@ -73,30 +100,56 @@ def get_report_date_info():
     else:
         wk = '4'
 
-    # Calculate previous month for LNCCDQ10
+    # ---- PREPTDTE: first day of PREVIOUS month (Python-only helper) ------
     if reptdate.month == 1:
-        pmth = 12
-        pyear = reptdate.year - 1
+        pmth, pyear = 12, reptdate.year - 1
     else:
-        pmth = reptdate.month - 1
-        pyear = reptdate.year
-
-    from datetime import datetime
+        pmth, pyear = reptdate.month - 1, reptdate.year
     preptdte = datetime(pyear, pmth, 1)
 
-    # Format dates
-    # CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.))
+    # ---- CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.)) -------------------
+    # DDMMYY8. => dd/mm/yy  (e.g. 08/03/24)
     rdate = f"{reptdate.day:02d}/{reptdate.month:02d}/{str(reptdate.year)[2:]}"
 
     return {
-        'NOWK': wk,
-        'RDATE': rdate,
-        'REPTYEAR': f"{reptdate.year:04d}",
-        'REPTMON': f"{reptdate.month:02d}",
-        'REPTDAY': f"{reptdate.day:02d}",
-        'REPTDATE': reptdate,
-        'PREPTDTE': preptdte
+        'NOWK':      wk,                                  # CALL SYMPUT('NOWK')
+        'RDATE':     rdate,                               # CALL SYMPUT('RDATE')
+        'REPTYEAR':  f"{reptdate.year:04d}",              # CALL SYMPUT('REPTYEAR')
+        'REPTMON':   f"{reptdate.month:02d}",             # CALL SYMPUT('REPTMON')
+        'REPTDAY':   f"{reptdate.day:02d}",               # CALL SYMPUT('REPTDAY')
+        'REPTDATE':  reptdate,
+        'PREPTDTE':  preptdte,
     }
+
+
+def _kill_work_like_sas():
+    """
+    Placeholder for 'PROC DATASETS LIB=WORK KILL NOLIST; RUN;'
+    Each SAS step drops its WORK datasets before the next step.
+    If your Python modules keep intermediate dataframes in module globals,
+    reset them here.  Safe no-op otherwise.
+    """
+    # e.g. LNCCDN10.reset(); LNCCDQ10.reset(); ...
+    return
+
+
+def _jcl_delete(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(MOD,DELETE,DELETE) -> delete if exists."""
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _jcl_create(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(NEW,CATLG,DELETE) -> new empty file."""
+    open(path, "w").close()
+
+
+def _jcl_delete_create(*paths):
+    """DELETE step followed by CREATE step for each dataset."""
+    for p in paths:
+        _jcl_delete(p)
+    for p in paths:
+        _jcl_create(p)
 
 
 # ============================================================================
@@ -104,10 +157,6 @@ def get_report_date_info():
 # ============================================================================
 
 def main():
-    """
-    Main execution function that orchestrates all steps.
-    This mirrors the original JCL job structure.
-    """
     print("\n" + "=" * 80)
     print("EIFMNPLP - NPL REPORT GENERATION JOB")
     print("JOB02042")
@@ -116,168 +165,135 @@ def main():
     print()
 
     try:
-        # ====================================================================
-        # Get report date information
-        # ====================================================================
-        print("Initializing report parameters...")
-        macro_vars = get_report_date_info()
-        rdate = macro_vars['RDATE']
-        preptdte = macro_vars['PREPTDTE']
-        print(f"Report Date: {rdate}")
-        print(f"Report Week: {macro_vars['NOWK']}")
+        # --------------------------------------------------------------
+        # DATA REPTDATE  (REPTDATE = today - 1 day)
+        # --------------------------------------------------------------
+        print("Initializing report parameters (REPTDATE = today - 1 day)...")
+        mv       = get_report_date_info()
+        rdate    = mv['RDATE']
+        preptdte = mv['PREPTDTE']
+        print(f"Report Date : {rdate}  (REPTYEAR={mv['REPTYEAR']} "
+              f"REPTMON={mv['REPTMON']} REPTDAY={mv['REPTDAY']})")
+        print(f"Report Week : {mv['NOWK']}")
         print()
 
-        # ====================================================================
-        # STEP 1: LNCCD006 - Generate base LOANTEMP dataset
-        # ====================================================================
-        # /* %INC PGM(LNCCD006);
-        # PROC DATASETS LIB=WORK KILL NOLIST; RUN; */
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCD006); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCD006.process_lnccd006(rdate)   # DO NOT CALL
 
-        # NOTE: LNCCD006 is commented out in original, but we include it
-        # as it generates the LOANTEMP dataset needed by subsequent programs
+        # --------------------------------------------------------------
+        # LOANS IN NPL REPORT - BY CAC
+        # %INC PGM(LNCCDN10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
         print("=" * 80)
-        print("STEP 1: LNCCD006 - Generate LOANTEMP Dataset")
-        print("=" * 80)
-        LNCCD006.process_lnccd006(rdate)
-        print()
-
-        # ====================================================================
-        # STEP 2: LNCCDN10 - Loans in NPL Report by CAC
-        # ====================================================================
-        # /**  LOANS IN NPL REPORT - BY CAC **/
-        # %INC PGM(LNCCDN10);
-        # PROC DATASETS LIB=WORK KILL NOLIST; RUN;
-
-        print("=" * 80)
-        print("STEP 2: LNCCDN10 - Loans in NPL Report by CAC")
+        print("STEP: LNCCDN10 - Loans in NPL Report by CAC")
         print("=" * 80)
         LNCCDN10.process_lnccdn10(rdate)
+        _kill_work_like_sas()
         print()
 
-        # ====================================================================
-        # STEP 3: LNCCDR10 - Monthly Detail Listing for NPL Accounts
-        # ====================================================================
-        # /**  MONTHLY DETAIL LISTING FOR NPL ACCOUNTS      **/
-        # /* %INC PGM(LNCCDR10);
-        # PROC DATASETS LIB=WORK KILL NOLIST; RUN;  */
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCDR10); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCDR10.process_lnccdr10(rdate)   # DO NOT CALL
 
-        # NOTE: This step is commented out in the original
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT
+        # %INC PGM(LNCCDQ10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
         print("=" * 80)
-        print("STEP 3: LNCCDR10 - (Commented out in original)")
-        print("=" * 80)
-        LNCCDR10.process_lnccdr10(rdate)
-        print()
-
-        # ====================================================================
-        # STEP 4: LNCCDQ10 - Monthly Detail Listing for NPL 3 months & above
-        # ====================================================================
-        # /* MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT */
-        # %INC PGM(LNCCDQ10);
-        # PROC DATASETS LIB=WORK KILL NOLIST; RUN;
-
-        print("=" * 80)
-        print("STEP 4: LNCCDQ10 - NPL 3 Months & Above")
+        print("STEP: LNCCDQ10 - Monthly Detail Listing for NPL 3 Months & Above")
         print("=" * 80)
         LNCCDQ10.process_lnccdq10(rdate, preptdte)
+        _kill_work_like_sas()
         print()
 
-        # ====================================================================
-        # STEP 5: LNCCDW10 - Monthly Detail Listing for Written Off HP
-        # ====================================================================
-        # /* MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT */
-        # %INC PGM(LNCCDW10);
-        # PROC DATASETS LIB=WORK KILL NOLIST; RUN;
-
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT
+        # %INC PGM(LNCCDW10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
         print("=" * 80)
-        print("STEP 5: LNCCDW10 - Written Off HP Accounts")
+        print("STEP: LNCCDW10 - Monthly Detail Listing for Written Off HP")
         print("=" * 80)
         LNCCDW10.process_lnccdw10(rdate)
+        _kill_work_like_sas()
         print()
 
-        # ====================================================================
-        # STEP 6: EIFMNPP1 - Print IIS, SP1, SP2 into RPS format
-        # ====================================================================
-        # //*********************************************************************
-        # //*  PROGRAM TO PRINT THE IIS, SP1, SP2 INTO A TEXT FILE FOR RPS USE
-        # //*  (SMR A264)
-        # //*********************************************************************
+        # /* PROC DATASETS LIB=BNM NOLIST; DELETE LOANTEMP; RUN; */ -> COMMENTED OUT
 
+        # --------------------------------------------------------------
+        # JCL: DELETE / CREATE IIS.RPS, SP1.RPS, SP2.RPS (LRECL=134)
+        # JCL: EIFMNPP1 - PRINT IIS, SP1, SP2 INTO RPS TEXT FILES
+        #      NPL6 = SAP.PBB.NPL.HP.SASDATA (read inside EIFMNPP1)
+        # --------------------------------------------------------------
         print("=" * 80)
-        print("STEP 6: EIFMNPP1 - Generate IIS, SP1, SP2 Reports")
+        print("STEP: EIFMNPP1 - Write IIS / SP1 / SP2 in RPS format")
         print("=" * 80)
-        EIFMNPP1.process_eifmnpp1(rdate)
+        _jcl_delete_create(OUTPUT_PATH_IIS_RPS,
+                           OUTPUT_PATH_SP1_RPS,
+                           OUTPUT_PATH_SP2_RPS)
+        EIFMNPP1.process_eifmnpp1(
+            rdate          = rdate,
+            output_iis_rps = OUTPUT_PATH_IIS_RPS,
+            output_sp1_rps = OUTPUT_PATH_SP1_RPS,
+            output_sp2_rps = OUTPUT_PATH_SP2_RPS,
+        )
         print()
 
-        # ====================================================================
-        # STEPS 7-12: EIFMNPP2-7 - Convert RPS to CAC format
-        # ====================================================================
-        # //**********************************************************************
-        # //*  TO PRINT IIS/SP1/SP2/ARREARS/WOFFHP/HP INTO RPS FORMAT
-        # //**********************************************************************
-
+        # --------------------------------------------------------------
+        # EIFMNPP2..EIFMNPP7: each is its own JCL block:
+        #   DELETE <x>.CAC -> CREATE <x>.CAC (LRECL=138) -> run SAS step
+        # (CAC911..CAC916 are temp datasets, DISP=(NEW,DELETE,DELETE),
+        #  handled inside each EIFMNPPn module.)
+        # --------------------------------------------------------------
         print("=" * 80)
-        print("STEPS 7-12: Converting RPS to CAC Format")
+        print("STEPS: EIFMNPP2..7 - Convert RPS to CAC format")
         print("=" * 80)
 
-        # STEP 7: EIFMNPP2 - Convert IIS to CAC
-        print("  STEP 7: EIFMNPP2 - IIS to CAC...")
-        EIFMNPP2.process_eifmnpp2(OUTPUT_PATH_IIS_RPS, OUTPUT_PATH_IIS_CAC)
+        print("  EIFMNPP2 - IIS     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_IIS_CAC)
+        EIFMNPP2.process_eifmnpp2(OUTPUT_PATH_IIS_RPS,     OUTPUT_PATH_IIS_CAC)
 
-        # STEP 8: EIFMNPP3 - Convert SP1 to CAC
-        print("  STEP 8: EIFMNPP3 - SP1 to CAC...")
-        EIFMNPP3.process_eifmnpp3(OUTPUT_PATH_SP1_RPS, OUTPUT_PATH_SP1_CAC)
+        print("  EIFMNPP3 - SP1     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP1_CAC)
+        EIFMNPP3.process_eifmnpp3(OUTPUT_PATH_SP1_RPS,     OUTPUT_PATH_SP1_CAC)
 
-        # STEP 9: EIFMNPP4 - Convert SP2 to CAC
-        print("  STEP 9: EIFMNPP4 - SP2 to CAC...")
-        EIFMNPP4.process_eifmnpp4(OUTPUT_PATH_SP2_RPS, OUTPUT_PATH_SP2_CAC)
+        print("  EIFMNPP4 - SP2     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP2_CAC)
+        EIFMNPP4.process_eifmnpp4(OUTPUT_PATH_SP2_RPS,     OUTPUT_PATH_SP2_CAC)
 
-        # STEP 10: EIFMNPP5 - Convert ARREARS to CAC
-        print("  STEP 10: EIFMNPP5 - ARREARS to CAC...")
+        print("  EIFMNPP5 - ARREARS -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_ARREARS_CAC)
         EIFMNPP5.process_eifmnpp5(OUTPUT_PATH_ARREARS_RPS, OUTPUT_PATH_ARREARS_CAC)
 
-        # STEP 11: EIFMNPP6 - Convert WOFFHP to CAC
-        print("  STEP 11: EIFMNPP6 - WOFFHP to CAC...")
-        EIFMNPP6.process_eifmnpp6(OUTPUT_PATH_WOFFHP_RPS, OUTPUT_PATH_WOFFHP_CAC)
+        print("  EIFMNPP6 - WOFFHP  -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_WOFFHP_CAC)
+        EIFMNPP6.process_eifmnpp6(OUTPUT_PATH_WOFFHP_RPS,  OUTPUT_PATH_WOFFHP_CAC)
 
-        # STEP 12: EIFMNPP7 - Convert HP to CAC
-        print("  STEP 12: EIFMNPP7 - HP to CAC...")
-        EIFMNPP7.process_eifmnpp7(OUTPUT_PATH_HP_RPS, OUTPUT_PATH_HP_CAC)
+        print("  EIFMNPP7 - HP      -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_HP_CAC)
+        EIFMNPP7.process_eifmnpp7(OUTPUT_PATH_HP_RPS,      OUTPUT_PATH_HP_CAC)
 
         print()
 
-        # ====================================================================
-        # Job completion
-        # ====================================================================
+        # --------------------------------------------------------------
+        # Done
+        # --------------------------------------------------------------
         print("=" * 80)
         print("JOB COMPLETED SUCCESSFULLY")
         print("=" * 80)
         print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print()
-        print("Final Output Files Generated:")
-        print(f"  RPS Format:")
-        print(f"    - {OUTPUT_PATH_ARREARS_RPS}")
-        print(f"    - {OUTPUT_PATH_WOFFHP_RPS}")
-        print(f"    - {OUTPUT_PATH_HP_RPS}")
-        print(f"    - {OUTPUT_PATH_IIS_RPS}")
-        print(f"    - {OUTPUT_PATH_SP1_RPS}")
-        print(f"    - {OUTPUT_PATH_SP2_RPS}")
-        print(f"  CAC Format:")
-        print(f"    - {OUTPUT_PATH_IIS_CAC}")
-        print(f"    - {OUTPUT_PATH_SP1_CAC}")
-        print(f"    - {OUTPUT_PATH_SP2_CAC}")
-        print(f"    - {OUTPUT_PATH_ARREARS_CAC}")
-        print(f"    - {OUTPUT_PATH_WOFFHP_CAC}")
-        print(f"    - {OUTPUT_PATH_HP_CAC}")
-        print()
+        print("Outputs: RPS (LRECL=134) + CAC (LRECL=138) files as per JCL.")
 
     except Exception as e:
         print("\n" + "=" * 80)
         print("JOB FAILED")
         print("=" * 80)
-        print(f"Error: {str(e)}")
+        print(f"Error: {e}")
         import traceback
         traceback.print_exc()
-        sys.exit(1)
+        sys.exit(1)          # mirrors JCL step ABEND
 
 
 if __name__ == "__main__":
