@@ -1,6 +1,6 @@
 # !/usr/bin/env python3
 """
-Program: EIFMNPP4
+Program: EIFMNPP5
 Function: Convert RPS format to CAC format by branch
 """
 
@@ -26,12 +26,12 @@ def get_cac_from_branch(branch_num):
     return CACBRCH_MAP.get(branch_num, '000')
 
 
-def process_eifmnpp4(input_file, output_file):
+def process_eifmnpp5(input_file, output_file):
     """
     Convert RPS format to CAC format, splitting by CAC branch code.
     """
     print("=" * 80)
-    print("EIFMNPP4 - Converting RPS to CAC Format")
+    print("EIFMNPP5 - Converting RPS to CAC Format")
     print("=" * 80)
 
     if not Path(input_file).exists():
@@ -96,13 +96,12 @@ def process_eifmnpp4(input_file, output_file):
                         fout.write(line)
 
     print(f"Generated: {output_file}")
-    print("EIFMNPP4 processing complete")
+    print("EIFMNPP5 processing complete")
 
 
 if __name__ == "__main__":
     # Example usage - will be called from EIFMNPLP
     pass
-
 
 
 
@@ -116,35 +115,28 @@ DATA A;
    FILE OUTFIL01;
    RETAIN BRCH '   ' CACIND 0 CAC '000';
    LENGTH BRCHNUM 3.;
-   INPUT @1 LINE1 $CHAR134. @;
-   IF SUBSTR(LINE1,1,6) = 'PUBLIC' THEN DO;
-      INPUT / @1 LINE2 $CHAR134./
-              @1 LINE3 $CHAR134./
-              @1 LINE4 $CHAR134./
-              @1 LINE5 $CHAR134./
-              @1 LINE6 $CHAR134. @1 BRCHTAG $7. @;
-      IF BRCHTAG NE 'BRANCH=' THEN BRANCH = BRCH;
-      IF BRCHTAG = 'BRANCH=' THEN DO;
-         INPUT @12 BRANCH $3. ;
+   INPUT @1 LINE1 $CHAR134. @25 BRCHTAG $8. @;
+      IF BRCHTAG = 'BRANCH :' THEN DO;
+         INPUT @34 BRANCH $3. ;
          BRCHNUM = BRANCH;
          CAC = PUT(BRCHNUM,CACBRCH.);
          IF CAC ^= '000' THEN CACIND = 1;
          ELSE CACIND = 0;
          BRNO = 'B'||TRIM(CAC);
          IF CACIND = 1 THEN DO;
-               IF CAC = '911' THEN FILE OUTFIL01;
-               IF CAC = '912' THEN FILE OUTFIL02;
-               IF CAC = '916' THEN FILE OUTFIL03;
-               IF CAC = '915' THEN FILE OUTFIL04;
-               IF CAC = '914' THEN FILE OUTFIL05;
-               IF CAC = '913' THEN FILE OUTFIL06;
-            IF BRCH NE BRANCH THEN BRCH = BRANCH;
-            PUT @1 'E255';
-            PUT @1 'P000REPORT NO :  SANPLRPS REPORTS';
-            LINK NEWPAGE;
+                IF CAC = '911' THEN FILE OUTFIL01;
+                IF CAC = '912' THEN FILE OUTFIL02;
+                IF CAC = '916' THEN FILE OUTFIL03;
+                IF CAC = '915' THEN FILE OUTFIL04;
+                IF CAC = '914' THEN FILE OUTFIL05;
+                IF CAC = '913' THEN FILE OUTFIL06;
+             IF BRCH NE BRANCH THEN BRCH = BRANCH;
+             PUT @1 'E255';
+             PUT @1 'P000REPORT NO :  SANPLRPS REPORTS';
+             LINK NEWPAGE;
          END;
       END;
-   END;
+
    ELSE DO;
       IF CAC = '911' THEN FILE OUTFIL01;
       IF CAC = '912' THEN FILE OUTFIL02;
@@ -159,12 +151,7 @@ DATA A;
    END;
    RETURN;
    NEWPAGE:
-   PUT @1 'P001' @5 LINE1 $CHAR134./
-       @1 'P001' @5 LINE2 $CHAR134./
-       @1 'P001' @5 LINE3 $CHAR134./
-       @1 'P001' @5 LINE4 $CHAR134./
-       @1 'P001' @5 LINE5 $CHAR134./
-       @1 'P001' @5 LINE6 $CHAR134.;
+   PUT @1 'P001' @5 LINE1 $CHAR134.;
    RETURN;
 RUN;
 DATA _NULL_;
