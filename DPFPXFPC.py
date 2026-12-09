@@ -1,765 +1,426 @@
-//EIBMTLCR JOB MSGCLASS=X,MSGLEVEL=(1,1),REGION=64M,NOTIFY=&SYSUID
-/*JOBPARM S=S1M1
-//*---------------------------------------------------------------------
-//* PROGRAM  : EIBMTLCR
-//* ESMR     : 2015-1410 (AAB)
-//* DESC     : CREATE NEW REPORT TO CATER FOR LIQUIDITY COVERAGE RATIO
-//*            (LCR) MONITORING TOOLS ON CONCENTRATION OF FUNDING
-//*            (LIABILITIES) IN LARGEST 100 EXPOSURES TO COUNTERPARTIES
-//*---------------------------------------------------------------------
-//DELETE   EXEC PGM=IEFBR14
-//DD1      DD DISP=(MOD,DELETE,DELETE),
-//            SPACE=(TRK,(1,10)),
-//            DSN=SAP.PBB.LCR.COF100T1.TEXT
-//DD2      DD DISP=(MOD,DELETE,DELETE),
-//            SPACE=(TRK,(1,10)),
-//            DSN=SAP.PBB.LCR.COF100T2.TEXT
-//DD3      DD DISP=(MOD,DELETE,DELETE),
-//            SPACE=(TRK,(1,10)),
-//            DSN=SAP.PBB.LCR.COF100T3.TEXT
-//DD4      DD DISP=(MOD,DELETE,DELETE),
-//            SPACE=(TRK,(1,10)),
-//            DSN=SAP.PBB.LCR.COFTOPTI.TEXT
-//DD5      DD DISP=(MOD,DELETE,DELETE),
-//            SPACE=(TRK,(1,10)),
-//            DSN=SAP.PBB.LCR.COFTOPTC.TEXT
-//*
-//EIBMTLCR EXEC SAS609
-//PGM      DD DSN=SAP.BNM.PROGRAM,DISP=SHR
-//LCR      DD DSN=SAP.PBB.LCR.SASDATA,DISP=SHR
-//LIST     DD DSN=SAP.PBB.LCR.LISTDATA,DISP=OLD
-//TEMPL    DD DSN=SAP.PBB.LCR.COF100.TEMPLATE,DISP=SHR
-//COFOUT1  DD DSN=SAP.PBB.LCR.COF100T1.TEXT,
-//            DISP=(NEW,CATLG,DELETE),
-//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
-//            SPACE=(TRK,(10,5)),UNIT=SYSDA
-//COFOUT2  DD DSN=SAP.PBB.LCR.COF100T2.TEXT,
-//            DISP=(NEW,CATLG,DELETE),
-//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
-//            SPACE=(TRK,(10,5)),UNIT=SYSDA
-//COFOUT3  DD DSN=SAP.PBB.LCR.COF100T3.TEXT,
-//            DISP=(NEW,CATLG,DELETE),
-//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
-//            SPACE=(TRK,(10,5)),UNIT=SYSDA
-//COFOUTI  DD DSN=SAP.PBB.LCR.COFTOPTI.TEXT,
-//            DISP=(NEW,CATLG,DELETE),
-//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
-//            SPACE=(TRK,(10,5)),UNIT=SYSDA
-//COFOUTC  DD DSN=SAP.PBB.LCR.COFTOPTC.TEXT,
-//            DISP=(NEW,CATLG,DELETE),
-//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
-//            SPACE=(TRK,(10,5)),UNIT=SYSDA
-//SFTPFL   DD DSN=&&FTPPUT,DISP=(NEW,PASS),
-//            SPACE=(TRK,(1)),UNIT=SYSDA,RECFM=FB,LRECL=80
-//SASLIST  DD SYSOUT=*
-//SYSIN    DD *
+#!/usr/bin/env python3
+"""
+Program : EIFMNPP1
+Function: Print the IIS, SP1, SP2 into a text file for RPS use (SMR A264)
 
-OPTIONS YEARCUTOFF=1960 NOCENTER NODATE NONUMBER MISSING=' ';
+Follows the SAS original:
+  * ACTIVE   : NPL6.IIS -> RPSIIS, NPL6.SP1 -> RPSSP1, NPL6.SP2 -> RPSSP2 (HP only)
+  * INACTIVE : the NPOL6 (HL & FL) and NPIL6 (Islamic) sections sit inside the
+               "/* STOP FR SEP 04 ... STOP */" comment blocks, so they are NOT run.
 
-%INC PGM(PBBLNFMT);
+Each report is a PROC PRINT LABEL N equivalent:
+    BY BRANCH LOANTYP RISK; PAGEBY BRANCH; SUMBY RISK; SUM <amount columns>;
+sorted by BRANCH LOANTYP RISK DAYS ACCTNO.
 
-PROC FORMAT;
-   VALUE $BICTAG
-      '95311'                        = 'A1.01'
-      '95312'                        = 'A1.02'
-      '95313'                        = 'A1.03'
-      '95810'                        = 'A1.04'
-      '95820'                        = 'A1.05'
-      '95830','9583X'                = 'A1.06'
-      '95840'                        = 'A1.07'
-      '95329'                        = 'A1.08'
-      '953XX'                        = 'A1.09'
-      '9531X'                        = 'A1.10'
-      '96311'                        = 'B1.01'
-      '96313'                        = 'B1.02'
-      '96810'                        = 'B1.03'
-      '96820'                        = 'B1.04'
-      '96830','9683X'                = 'B1.05'
-      '96840'                        = 'B1.06'
-      '96329'                        = 'B1.07'
-       OTHER                         = '     '
-       ;
-RUN;
+RPS FILE LAYOUT (what EIFMNPP2 / 3 / 4 read back):
+  * plain 134-byte records, NO carriage-control byte and NO date/page line
+    (EIFMNPP2-4 test that a page starts with a record beginning 'PUBLIC').
+  * page = TITLE lines, 1 blank line, then the BY line.  EIFMNPP2 reads
+    5 lines (3 titles) and EIFMNPP3/4 read 6 lines (4 titles); the last line
+    must start with 'BRANCH=' and carry the branch number in cols 12-14.
 
-DATA _NULL_;
-   SET LCR.REPTDATE;
-   CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
-   CALL SYMPUT('REPTMON',PUT(MONTH(REPTDATE),Z2.));
-   CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
-   CALL SYMPUT('RPTDT',PUT(REPTDATE,YYMMDDN6.));
-   CALL SYMPUT('FILDT',PUT(REPTDATE,DDMMYYN6.));
-   CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY10.));
-RUN;
+REPTDATE: the SAS reads NPL6.REPTDATE; here it is today - timedelta(days=1)
+(the orchestrator passes the formatted RDATE in).
 
-%LET EXCLCIS=%STR();
-PROC SQL NOPRINT;
-   SELECT DISTINCT CUSTNO INTO :EXCLCIS SEPARATED BY ','
-     FROM LIST.KEEP_TOP_DEP_EXCL_PBB
-    WHERE CUSTNO > 0;
-QUIT;
+NOTE: PROC PRINT's exact listing layout (column spacing, wrapping of columns
+that do not fit in the line size, SUMBY/N line styling) is emulated, not
+byte-identical.  Compare against one real RPS file and adjust the layout
+constants below (LINESIZE, PAGESIZE, COL_SEP) if needed.
+"""
 
-PROC SORT DATA=LCR.VOSTRO OUT=VOSTRO; BY ACCTNO; RUN;
+import textwrap
+from datetime import date, timedelta
+from pathlib import Path
 
-DATA VOSTRO;
-   MERGE VOSTRO(IN=A) LCR.CISINFO;
-   BY ACCTNO;
-   IF A;
-   CMMCODE = '953XX';  *VOSTRO;
-   KEEP CMMCODE BRANCH ACCTNO CUSTCD CUSTNAME PRODUCT CURCODE
-        AMOUNT CUSTNO NEWIC CUSTNAME;
-RUN;
+import polars as pl
+import pyreadstat
 
-DATA CMM;
-   SET LCR.CMM&REPTMON VOSTRO;
-RUN;
-PROC SORT DATA=CMM; BY NEWIC; RUN;
+# ----------------------------------------------------------------------------
+# CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
+# ----------------------------------------------------------------------------
+# NPL6 library (SAP.PBB.NPL.HP.SASDATA)
+INPUT_PATH_IIS = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/iis.sas7bdat")
+INPUT_PATH_SP1 = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/sp1.sas7bdat")
+INPUT_PATH_SP2 = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/sp2.sas7bdat")
 
-PROC SORT DATA=LIST.COF_MNI_DEPOSITOR_LIST
-           OUT=COF_MNI_IDNO(KEEP=DEPID DEPGRP BUSSREG) NODUPKEY;
-   BY BUSSREG;
-RUN;
+# RPSIIS / RPSSP1 / RPSSP2
+OUTPUT_PATH_IIS_RPS = Path("SAP_PBB_NPL_IIS_RPS.txt")
+OUTPUT_PATH_SP1_RPS = Path("SAP_PBB_NPL_SP1_RPS.txt")
+OUTPUT_PATH_SP2_RPS = Path("SAP_PBB_NPL_SP2_RPS.txt")
 
-DATA MNISRC1 XMNISRC(DROP=DEPID DEPGRP);
-   MERGE CMM(IN=A) COF_MNI_IDNO(RENAME=(BUSSREG=NEWIC));
-   BY NEWIC;
-   IF A;
-   IF CUSTNO IN (&EXCLCIS) THEN EXCL = 'Y';
-   IF DEPID > 0 THEN OUTPUT MNISRC1;
-   ELSE              OUTPUT XMNISRC;
-RUN;
+LRECL_RPS = 134      # JCL: DCB=(RECFM=FB,LRECL=134)
+LINESIZE = 132       # print line size used for column wrapping
+PAGESIZE = 60        # lines per page
+COL_SEP = 2          # blanks between PROC PRINT columns
+# OPTION NOCENTER -> titles and output are left-justified
 
-PROC SORT DATA=XMNISRC OUT=CMM; BY CUSTNO; RUN;
-PROC SORT DATA=LIST.COF_MNI_DEPOSITOR_LIST
-           OUT=COF_MNI_CUST(KEEP=DEPID DEPGRP CUSTNO) NODUPKEY;
-   BY CUSTNO;
-RUN;
+SORT_BY = ['BRANCH', 'LOANTYP', 'RISK', 'DAYS', 'ACCTNO']
+BY_VARS = ['BRANCH', 'LOANTYP', 'RISK']   # BY BRANCH LOANTYP RISK
+PAGEBY = 'BRANCH'                         # PAGEBY BRANCH (SUMBY RISK = every BY group)
 
-DATA MNISRC2 XMNISRC(DROP=DEPID);
-   MERGE CMM(IN=A) COF_MNI_CUST;
-   BY CUSTNO;
-   IF A;
-   IF DEPID > 0 THEN OUTPUT MNISRC2;
-   ELSE              OUTPUT XMNISRC;
-RUN;
+# ----------------------------------------------------------------------------
+# REPORT DEFINITIONS (HP sections only)
+# ----------------------------------------------------------------------------
+IIS_SPEC = dict(
+    titles=[
+        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
+        "MOVEMENTS OF INTEREST IN SUSPENSE FOR THE MONTH ENDING AS AT : {rdate}",
+        "REPORT ID : EIFMNPP1",
+    ],
+    vars=['ACCTNO', 'NAME', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC', 'NETBAL',
+          'IISP', 'SUSPEND', 'RECOVER', 'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP',
+          'OIRECV', 'OIRECC', 'OIW', 'OI', 'TOTIIS'],
+    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IISP', 'SUSPEND', 'RECOVER',
+            'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP', 'OIRECV', 'OIRECC', 'OIW',
+            'OI', 'TOTIIS'],
+    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IISP', 'SUSPEND', 'RECOVER',
+          'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP', 'OIRECV', 'OIRECC', 'OIW',
+          'OI', 'TOTIIS'],
+    labels={
+        'ACCTNO': 'MNI ACCOUNT NO',
+        'DAYS': 'NO OF DAYS PAST DUE',
+        'BORSTAT': "BORROWER'S STATUS",
+        'NETPROC': 'LIMIT',
+        'CURBAL': 'CURRENT BAL (A)',
+        'UHC': 'UNEARNED HIRING CHARGES (B)',
+        'NETBAL': 'NET BAL (A-B=C)',
+        'IISP': 'OPENING BAL FOR FINANCIAL YEAR (D)',
+        'SUSPEND': 'INTEREST SUSPENDED DURING THE PERIOD (E)',
+        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (F)',
+        'RECC': 'REVERSAL OF CURRENT YEAR IIS (G)',
+        'IISPW': 'WRITTEN OFF (H)',
+        'IIS': 'IIS CLOSING BAL (D+E-F-G-H=I)',
+        'OIP': 'OPENING BAL FOR FINANCIAL YEAR (J)',
+        'OISUSP': 'OI SUSPENDED DURING THE PERIOD (K)',
+        'OIRECV': 'WRITTEN BACK TO PROFIT & LOSS (L)',
+        'OIRECC': 'REVERSAL OF CURRENT YEAR OI (M)',
+        'OIW': 'WRITTEN OFF (N)',
+        'OI': 'OI CLOSING BAL (J+K-L-M-N=O)',
+        'TOTIIS': 'TOTAL CLOSING BAL AS AT RPT DATE (I+O)',
+    },
+)
 
-DATA XMNISRC;
-   SET XMNISRC;
-   BY CUSTNO;
-   RETAIN DEPID;
-   IF _N_ = 1 THEN DEPID = 5000;
-   IF FIRST.CUSTNO THEN DEPID = DEPID + 1;
-   DEPGRP = CUSTNAME;
-RUN;
+SP1_SPEC = dict(
+    titles=[
+        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
+        "MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING",
+        "(BASED ON PURCHASE PRICE LESS DEPRECIATION) AS AT : {rdate}",
+        "REPORT ID : EIFMNPP1",
+    ],
+    vars=['ACCTNO', 'NAME', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC', 'NETBAL',
+          'IIS', 'OSPRIN', 'MARKETVL', 'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW',
+          'SP'],
+    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'MARKETVL',
+            'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
+    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'MARKETVL',
+          'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
+    labels={
+        'ACCTNO': 'MNI ACCOUNT NO',
+        'DAYS': 'NO OF DAYS PAST DUE',
+        'BORSTAT': "BORROWER'S STATUS",
+        'NETPROC': 'LIMIT',
+        'CURBAL': 'CURRENT BAL (A)',
+        'UHC': 'UNEARNED HIRING CHARGES (B)',
+        'NETBAL': 'NET BAL (A-B=C)',
+        'IIS': 'IIS (E)',
+        'OSPRIN': 'PRINCIPAL OUTSTANDING (C-D-E=F)',
+        'MARKETVL': 'REALISABLE VALUE (G)',
+        'NETEXP': 'NET EXPOSURE (F-G=H)',
+        'SPP1': 'OPENING BAL FOR FINANCIAL YEAR (I)',
+        'SPPL': 'PROVISION MADE AGAINST PROFIT & LOSS (J)',
+        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (K)',
+        'SPPW': 'WRITTEN OFF AGAINST PROVISION (L)',
+        'SP': 'CLOSING BAL AS AT RPT DATE (I+J-K-L)',
+    },
+)
 
-DATA MNISRC;
-   SET MNISRC1 MNISRC2 XMNISRC;
-   BIC = SUBSTR(CMMCODE,1,5);
-   SELECT(BIC);
-      WHEN('95311','96311') FD   = AMOUNT;
-      WHEN('95312')         SA   = AMOUNT;
-      WHEN('95313','96313') CA   = AMOUNT;
-      WHEN('953XX'        ) VOST = AMOUNT;
-      WHEN('9531X'        ) GOLD = AMOUNT;
-      WHEN('95840','96840') RNID = AMOUNT;
-      OTHERWISE             DELETE;
-   END;
-   IF EXCL NE 'Y' THEN DO; *19-3747;
-      FD2   = FD  ;
-      SA2   = SA  ;
-      CA2   = CA  ;
-      RNID2 = RNID;
-   END;
-   IF CUSTCD IN ('77','78','95','96') THEN CUSTYPE = 'I';
-   ELSE                                    CUSTYPE = 'C';
-RUN;
-PROC SORT; BY DEPID DEPGRP CUSTYPE; RUN;
-PROC SUMMARY DATA=MNISRC NWAY;
-   BY DEPID DEPGRP CUSTYPE;
-   VAR FD SA CA VOST GOLD RNID FD2 SA2 CA2 RNID2;
-   OUTPUT OUT=LIST.MNITOT(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
+SP2_SPEC = dict(
+    titles=[
+        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
+        "MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING",
+        "(BASED ON DEPRECIATED PP FOR UNSCHEDULED GOODS) AS AT : {rdate}",
+        "REPORT ID : EIFMNPP1",
+    ],
+    vars=['ACCTNO', 'NAME', 'VINNO', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC',
+          'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE', 'MARKETVL', 'NETEXP', 'SPP2',
+          'SPPL', 'RECOVER', 'SPPW', 'SP'],
+    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE',
+            'MARKETVL', 'NETEXP', 'SPP2', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
+    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE',
+          'MARKETVL', 'NETEXP', 'SPP2', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
+    labels={
+        'ACCTNO': 'MNI ACCOUNT NO',
+        'VINNO': 'AA NUMBER',
+        'DAYS': 'NO OF DAYS PAST DUE',
+        'BORSTAT': "BORROWER'S STATUS",
+        'NETPROC': 'LIMIT',
+        'CURBAL': 'CURRENT BAL (A)',
+        'UHC': 'UNEARNED HIRING CHARGES (B)',
+        'NETBAL': 'NET BAL (A-B=C)',
+        'IIS': 'IIS (E)',
+        'OSPRIN': 'PRINCIPAL OUTSTANDING (C-D-E=F)',
+        'OTHERFEE': 'OTHER FEES',
+        'MARKETVL': 'REALISABLE VALUE (G)',
+        'NETEXP': 'NET EXPOSURE (F-G=H)',
+        'SPP2': 'OPENING BAL FOR FINANCIAL YEAR (I)',
+        'SPPL': 'PROVISION MADE AGAINST PROFIT & LOSS (J)',
+        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (K)',
+        'SPPW': 'WRITTEN OFF AGAINST PROVISION (L)',
+        'SP': 'CLOSING BAL AS AT RPT DATE (I+J-K-L)',
+    },
+)
 
-%LET EXCLEQU=%STR();
-PROC SQL NOPRINT;
-   SELECT COMPRESS(CAT("'",CUSTNO,"'")) INTO :EXCLEQU SEPARATED BY ','
-     FROM LIST.KEEP_TOP_DEP_EXCL_EQU_PBB
-    WHERE CUSTNO NE '';
-QUIT;
 
-DATA CMM;
-   SET LCR.EQU&REPTMON;
-   WHERE CUSTNO NE '';
-   IF CUSTNO IN (&EXCLEQU) THEN EXCL = 'Y';
-RUN;
-PROC SORT; BY CUSTNO; RUN;
+# ----------------------------------------------------------------------------
+# INPUT HELPER  (pyreadstat -> polars)
+# ----------------------------------------------------------------------------
+def read_sas7bdat_pl(path):
+    """Read a .sas7bdat with pyreadstat; upper-case column names, trim trailing blanks."""
+    pdf, _meta = pyreadstat.read_sas7bdat(str(path), dates_as_pandas_datetime=True)
+    df = pl.from_pandas(pdf)
+    df = df.rename({c: c.upper() for c in df.columns})
+    str_cols = [c for c in df.columns if df.schema[c] == pl.Utf8]
+    if str_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
+    return df
 
-PROC SORT DATA=LIST.COF_EQU_DEPOSITOR_LIST
-           OUT=COF_EQU_CUST(KEEP=DEPID DEPGRP CUSTNO LINKID) NODUPKEY;
-   BY CUSTNO;
-RUN;
 
-DATA EQUSRC XEQUSRC(DROP=DEPID);
-   MERGE CMM(IN=A) COF_EQU_CUST;
-   BY CUSTNO;
-   IF A;
-   IF DEPID > 0 THEN OUTPUT EQUSRC;
-   ELSE              OUTPUT XEQUSRC;
-RUN;
+# ----------------------------------------------------------------------------
+# LISTING WRITER (PROC PRINTTO PRINT=... NEW)
+# ----------------------------------------------------------------------------
+class ListingWriter:
+    """Writes plain 134-byte records (no carriage control, no date/page line)."""
 
-DATA XEQUSRC;
-   SET XEQUSRC;
-   BY CUSTNO;
-   RETAIN DEPID;
-   IF _N_ = 1 THEN DEPID = 50005000;
-   IF FIRST.CUSTNO THEN DEPID = DEPID + 1;
-   IF DEPGRP = '' THEN DEPGRP = CUSTNAME;
-   IF DEPGRP = '' THEN DEPGRP = CUSTNO;
-RUN;
+    def __init__(self, f, titles):
+        self.f = f
+        self.titles = titles
+        self.page = 0
+        self.lines = 0
 
-DATA EQUSRC;
-   SET EQUSRC(IN=A) XEQUSRC;
-   BIC = SUBSTR(CMMCODE,1,5);
-   SELECT(BIC);
-      WHEN('95830','96830','9583X','9683X') STD  = AMOUNT;
-      WHEN('95840','96840')                 NID  = AMOUNT;
-      WHEN('95810','96810')                 IBB  = AMOUNT;
-      WHEN('95820','96820')                 REPO = AMOUNT;
-      WHEN('95329','96329')                 DCI  = AMOUNT;
-      OTHERWISE                             DELETE;
-   END;
-   IF EXCL NE 'Y' THEN DO; *19-3747;
-      STD2  = STD;
-      NID2  = NID;
-      DCI2  = DCI;
-   END;
-   IF BIC IN ('95850','96850') THEN DELETE; *N/A;
-   IF A & LINKID = . THEN LINKID = 50000000+DEPID;
-   IF LINKID = . THEN LINKID = DEPID;
-   IF CUSTFISS IN ('77','78','95','96') THEN CUSTYPE = 'I';
-   ELSE                                      CUSTYPE = 'C';
-RUN;
-PROC SORT; BY LINKID DEPGRP CUSTYPE; RUN;
+    def _write(self, text):
+        self.f.write(text[:LINESIZE].ljust(LRECL_RPS) + '\n')
+        self.lines += 1
 
-PROC SUMMARY DATA=EQUSRC NWAY;
-   BY LINKID DEPGRP CUSTYPE;
-   VAR STD NID IBB REPO DCI STD2 NID2 DCI2;
-   OUTPUT OUT=LIST.EQUTOT(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
+    def line(self, text=''):
+        self._write(text)
 
-DATA ALLSRC;
-   MERGE LIST.MNITOT LIST.EQUTOT(RENAME=(LINKID=DEPID CUSTYPE=CUSTYPEQ
-                                         DEPGRP=DEPGRPEQ));
-   BY DEPID;
-   IF DEPGRP = '' THEN DEPGRP = DEPGRPEQ;
-   IF CUSTYPE= '' THEN CUSTYPE= CUSTYPEQ;
-   NID = SUM(NID,RNID); *17-766;
-   TOT = SUM(FD,SA,GOLD,CA,STD,NID,IBB,REPO,DCI,VOST);
-   *19-3747;
-   MNI = SUM(FD2,SA2,CA2,RNID2);
-   EQU = SUM(STD2,NID2,DCI2);
-   TOT2= SUM(MNI,EQU);
-RUN;
-PROC SORT; BY DEPID DEPGRP CUSTYPE; RUN;
+    def room(self, n):
+        return self.lines + n <= PAGESIZE
 
-PROC SUMMARY DATA=ALLSRC NWAY;
-   BY DEPID DEPGRP CUSTYPE;
-   VAR TOT2 MNI EQU;
-   OUTPUT OUT=ALLTOT2(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
-PROC SORT DATA=ALLTOT2; BY CUSTYPE DESCENDING TOT2; RUN;
+    def new_page(self):
+        self.page += 1
+        self.lines = 0
+        for t in self.titles:                       # TITLE1..n  (record 1 starts 'PUBLIC')
+            self._write(t)
+        self._write('')                             # blank line before the BY line
 
-%MACRO REPORT(CTYPE,DESC);
-DATA ALLTOT;
-   SET ALLTOT2(WHERE=(CUSTYPE="&CTYPE") OBS=50);
-   RANK = _N_;
-   DLM='05'X;
-   FILE COFOUT&CTYPE;
-   IF _N_=1 THEN DO;
-      PUT @001 'PUBLIC BANK BERHAD'
-          /    "TOP 50 LARGEST DEPOSITORS AS AT &RDATE"
-          /
-          /    "(i) Top 50 &DESC Depositors by Sources"
-          /
-          ;
-      PUT @001                                    DLM
-                'NOBS'                            DLM
-                'DEPOSITORS'                      DLM
-                'TOTAL BALANCE'                   DLM
-                'M&I'                             DLM
-                'EQUATION'                        DLM
-          ;
-   END;
-   FORMAT TOT2 MNI EQU COMMA20.2;
-   PUT @001                                  DLM
-             _N_                             DLM
-             DEPGRP                          DLM
-             TOT2                            DLM
-             MNI                             DLM
-             EQU                             DLM
-       ;
-RUN;
 
-PROC SORT DATA=ALLTOT; BY DEPID; RUN;
-PROC SORT DATA=MNISRC; BY DEPID; RUN;
-PROC SORT DATA=EQUSRC; BY LINKID; RUN;
+# ----------------------------------------------------------------------------
+# PROC PRINT EMULATION
+# ----------------------------------------------------------------------------
+def _best(v):
+    """BEST12.-style value as text; missing -> '.'"""
+    if v is None:
+        return '.'
+    if isinstance(v, float):
+        if v != v:
+            return '.'
+        return str(int(v)) if v.is_integer() else f"{v:.10g}"
+    return str(v)
 
-DATA ALLMNI;
-   MERGE ALLTOT(IN=A) MNISRC;
-   BY DEPID;
-   IF A;
-   SRC = '1 - M&I';
-RUN;
-DATA ALLEQU;
-   MERGE ALLTOT(IN=A) EQUSRC(DROP=DEPID RENAME=(LINKID=DEPID
-                                                CUSTNO=EQCUSTNO));
-   BY DEPID;
-   IF A;
-   SRC = '2 - EQU';
-RUN;
 
-DATA ALLTOT;
-   SET ALLMNI ALLEQU;
-   WHERE AMOUNT>0 AND EXCL NE 'Y' AND
-         BIC NOT IN ('953XX','9531X','95810','96810','95820','96820');
-RUN;
-PROC SORT; BY RANK SRC ACCTNO; RUN;
+def _cell(v, s):
+    if s['num']:
+        if v is None or (isinstance(v, float) and v != v):
+            txt = '.'
+        elif s['comma']:
+            txt = f"{v:,.2f}"                     # COMMA14.2
+        else:
+            txt = _best(v)                        # BEST12.
+        return txt.rjust(s['width'])
+    return ('' if v is None else str(v)).ljust(s['width'])
 
-DATA _NULL_;
-   SET ALLTOT END=LAST;
-   BY RANK SRC ACCTNO;
-   DLM='05'X;
-   FILE COFOUT&CTYPE MOD;
-   IF _N_=1 THEN DO;
-      PUT @001
-          /
-          /   "(ii) Detail Accounts Listing for Top 50 &DESC Depositors"
-          /
-          ;
-   END;
-   SRCX = SUBSTR(SRC,5,3);
-   RETAIN CNT;
-   IF FIRST.RANK THEN DO;
-      IF FIRST.SRC THEN CNT=0;
-      PUT @001  RANK                              DLM
-                DEPGRP '(' DEPID ')'              DLM
-          /
-          ;
-   END;
-   IF FIRST.SRC THEN DO;
-      CNT=0;
-      PUT @001                                    DLM
-                'Source: ' SRCX
-          /
-          ;
-      IF SRCX = 'M&I' THEN
-      PUT @001                                    DLM
-                'NO'                              DLM
-                'BRANCH'                          DLM
-                'ACCTNO'                          DLM
-                'CUSTNAME'                        DLM
-                'CUSTNO'                          DLM
-                'BUSSREG'                         DLM
-                'CUSTCD'                          DLM
-                'PRODUCT'                         DLM
-                'BALANCE'                         DLM
-          ;
-      ELSE
-      PUT @001                                    DLM
-                'NO'                              DLM
-                'DEALREF'                         DLM
-                'DEALTYPE'                        DLM
-                'NAME'                            DLM
-                'CUST MNEMONIC'                   DLM
-                'AMOUNT'                          DLM
-          ;
-   END;
-   IF FIRST.ACCTNO THEN CURBAL=0;
-   CURBAL+AMOUNT;
-   IF FIRST.RANK OR FIRST.SRC THEN TOTBAL=0;
-   TOTBAL+AMOUNT;
-   FORMAT CURBAL TOTBAL AMOUNT COMMA20.2;
 
-   IF LAST.ACCTNO THEN DO;
-      CNT+1;
-   IF SRCX = 'M&I' THEN
-   PUT @001                                    DLM
-             CNT                               DLM
-             BRANCH                            DLM
-             ACCTNO                            DLM
-             CUSTNAME                          DLM
-             CUSTNO                            DLM
-             NEWIC                             DLM
-             CUSTCD                            DLM
-             PRODUCT                           DLM
-             CURBAL                            DLM
-          ;
-   END;
-   IF SRCX NE 'M&I' THEN DO;
-      CNT+1;
-   PUT @001                                    DLM
-             CNT                               DLM
-             DEALREF                           DLM
-             DEALTYPE                          DLM
-             CUSTNAME                          DLM
-             EQCUSTNO                          DLM
-             AMOUNT                            DLM
-          ;
-   END;
-   IF LAST.RANK OR LAST.SRC THEN
-   IF SRCX = 'M&I' THEN
-   PUT @001                                    DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-             TOTBAL                            DLM
-          /
-          ;
-   ELSE
-   PUT @001                                    DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-             TOTBAL                            DLM
-          /
-          ;
-RUN;
-%MEND REPORT;
-%REPORT(I,Individual);
-%REPORT(C,Corporate);
+def _col_specs(df, vars_, labels, commas):
+    specs = []
+    for v in vars_:
+        is_num = df.schema[v].is_numeric()
+        label = labels.get(v, v)
+        longest_word = max(len(w) for w in label.split())
+        if is_num:
+            width = 14 if v in commas else 12
+        else:
+            width = max([len(str(x)) for x in df[v].drop_nulls()] or [1])
+        width = max(width, longest_word)
+        specs.append(dict(name=v, num=is_num, comma=v in commas, width=width,
+                          hdr=textwrap.wrap(label, width=width,
+                                            break_long_words=False) or ['']))
+    return specs
 
-PROC SUMMARY DATA=ALLSRC NWAY;
-   BY DEPID DEPGRP;
-   VAR TOT FD SA GOLD CA STD NID IBB REPO DCI VOST;
-   OUTPUT OUT=ALLTOT(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
-PROC SORT DATA=ALLTOT; BY DESCENDING TOT; RUN;
 
-DATA ALLTOT;
-   SET ALLTOT(OBS=100);
-   RANK = _N_;
-   DLM='05'X;
-   FILE COFOUT1;
-   IF _N_=1 THEN DO;
-      PUT @001 'PUBLIC BANK BERHAD'
-          /    "TOP 100 LARGEST DEPOSITORS AS AT &RDATE"
-          /
-          /    '(i) Top 100 Depositors by Products'
-          /
-          ;
-      PUT @001                                    DLM
-                'NOBS'                            DLM
-                'DEPOSITORS'                      DLM
-                'TOTAL BALANCE'                   DLM
-                'FIXED DEPOSIT'                   DLM
-                'SAVINGS'                         DLM
-                'DEMAND DEPOSIT'                  DLM
-                'SHORT TERM DEPOSIT'              DLM
-                'NID ISSUED'                      DLM
-                'INTERBANK BORROWING'             DLM
-                'REPOS'                           DLM
-                'DUAL CURRENCY INVESTMENT'        DLM
-                'GOLD INVESTMENT'                 DLM
-                'VOSTRO'                          DLM
-          ;
-   END;
-   FORMAT TOT FD SA CA STD NID IBB REPO DCI GOLD VOST COMMA20.2;
-   PUT @001                                  DLM
-             _N_                             DLM
-             DEPGRP                          DLM
-             TOT                             DLM
-             FD                              DLM
-             SA                              DLM
-             CA                              DLM
-             STD                             DLM
-             NID                             DLM
-             IBB                             DLM
-             REPO                            DLM
-             DCI                             DLM
-             GOLD                            DLM
-             VOST                            DLM
-       ;
-RUN;
+def _split_sections(specs, obs_w):
+    """Columns that do not fit in LINESIZE wrap into further sections."""
+    budget = LINESIZE - obs_w
+    sections, cur, used = [], [], 0
+    for s in specs:
+        need = s['width'] + COL_SEP
+        if cur and used + need > budget:
+            sections.append(cur)
+            cur, used = [], 0
+        cur.append(s)
+        used += need
+    if cur:
+        sections.append(cur)
+    return sections
 
-PROC SORT DATA=ALLTOT; BY DEPID; RUN;
-PROC SORT DATA=MNISRC; BY DEPID; RUN;
-PROC SORT DATA=EQUSRC; BY LINKID; RUN;
 
-DATA ALLMNI;
-   MERGE ALLTOT(IN=A) MNISRC;
-   BY DEPID;
-   IF A;
-   SRC = '1 - M&I';
-RUN;
-DATA ALLEQU;
-   MERGE ALLTOT(IN=A) EQUSRC(DROP=DEPID RENAME=(LINKID=DEPID
-                                                CUSTNO=EQCUSTNO));
-   BY DEPID;
-   IF A;
-   SRC = '2 - EQU';
-RUN;
+def _sum_row_text(sec, obs_w, sum_vals):
+    txt = ' ' * obs_w
+    for s in sec:
+        txt += ' ' * COL_SEP
+        txt += _cell(sum_vals[s['name']], s) if s['name'] in sum_vals else ' ' * s['width']
+    return txt.rstrip()
 
-DATA LIST.ALLTOT ALLTOT;
-   SET ALLMNI ALLEQU;
-   WHERE AMOUNT>0;
-RUN;
-PROC SORT; BY RANK SRC ACCTNO; RUN;
 
-DATA _NULL_;
-   SET ALLTOT END=LAST;
-   BY RANK SRC ACCTNO;
-   DLM='05'X;
-   FILE COFOUT2;
-   IF _N_=1 THEN DO;
-      PUT @001 'PUBLIC BANK BERHAD'
-          /    "TOP 100 LARGEST DEPOSITORS AS AT &RDATE"
-          /
-          /    '(ii) Detail Accounts Listing for Top 100 Depositors'
-          /
-          ;
-   END;
-   SRCX = SUBSTR(SRC,5,3);
-   RETAIN CNT;
-   IF FIRST.RANK THEN DO;
-      IF FIRST.SRC THEN CNT=0;
-      PUT @001  RANK                              DLM
-                DEPGRP '(' DEPID ')'              DLM
-          /
-          ;
-   END;
-   IF FIRST.SRC THEN DO;
-      CNT=0;
-      PUT @001                                    DLM
-                'Source: ' SRCX
-          /
-          ;
-      IF SRCX = 'M&I' THEN
-      PUT @001                                    DLM
-                'NO'                              DLM
-                'BRANCH'                          DLM
-                'ACCTNO'                          DLM
-                'CUSTNAME'                        DLM
-                'CUSTNO'                          DLM
-                'BUSSREG'                         DLM
-                'CUSTCD'                          DLM
-                'PRODUCT'                         DLM
-                'BALANCE'                         DLM
-          ;
-      ELSE
-      PUT @001                                    DLM
-                'NO'                              DLM
-                'DEALREF'                         DLM
-                'DEALTYPE'                        DLM
-                'NAME'                            DLM
-                'CUST MNEMONIC'                   DLM
-                'AMOUNT'                          DLM
-          ;
-   END;
-   IF FIRST.ACCTNO THEN CURBAL=0;
-   CURBAL+AMOUNT;
-   IF FIRST.RANK OR FIRST.SRC THEN TOTBAL=0;
-   TOTBAL+AMOUNT;
-   FORMAT TOT FD SA CA STD NID IBB REPO DCI GOLD VOST
-          CURBAL TOTBAL AMOUNT COMMA20.2;
-   IF LAST.ACCTNO THEN DO;
-      CNT+1;
-   IF SRCX = 'M&I' THEN
-   PUT @001                                    DLM
-             CNT                               DLM
-             BRANCH                            DLM
-             ACCTNO                            DLM
-             CUSTNAME                          DLM
-             CUSTNO                            DLM
-             NEWIC                             DLM
-             CUSTCD                            DLM
-             PRODUCT                           DLM
-             CURBAL                            DLM
-          ;
-   END;
-   IF SRCX NE 'M&I' THEN DO;
-      CNT+1;
-   PUT @001                                    DLM
-             CNT                               DLM
-             DEALREF                           DLM
-             DEALTYPE                          DLM
-             CUSTNAME                          DLM
-             EQCUSTNO                          DLM
-             AMOUNT                            DLM
-          ;
-   END;
-   IF LAST.RANK OR LAST.SRC THEN
-   IF SRCX = 'M&I' THEN
-   PUT @001                                    DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-             TOTBAL                            DLM
-          /
-          ;
-   ELSE
-   PUT @001                                    DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-                                               DLM
-             TOTBAL                            DLM
-          /
-          ;
-RUN;
-PROC SORT DATA=ALLTOT; BY RANK CMMCODE; RUN;
-PROC SORT DATA=ALLTOT OUT=RANKNM(KEEP=RANK DEPGRP DEPID) NODUPKEY;
-BY RANK; RUN;
+def _sum_sep_text(sec, obs_w, sum_vals, ch):
+    txt = ' ' * obs_w
+    for s in sec:
+        txt += ' ' * COL_SEP
+        txt += ch * s['width'] if s['name'] in sum_vals else ' ' * s['width']
+    return txt.rstrip()
 
-DATA TEMPLATE;
-   INFILE TEMPL;
-   INPUT @1  ITEM           $5.
-         @11 IDESC     $CHAR50.
-         ;
-   FORMAT AMOUNT BUC1-BUC7 COMMA20.2;
-   DO I=1 TO 100;
-      RANK=I;
-      OUTPUT;
-   END;
-RUN;
-PROC SORT; BY RANK ITEM; RUN;
-DATA TEMPLATE;
-   MERGE TEMPLATE(IN=A) RANKNM;
-   BY RANK;
-   IF A;
-RUN;
 
-PROC SUMMARY DATA=ALLTOT NWAY;
-   BY RANK CMMCODE;
-   VAR AMOUNT;
-   OUTPUT OUT=LCRCMM(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
+def _col_sum(series):
+    vals = series.drop_nulls()
+    return vals.sum() if len(vals) else None
 
-DATA LCRCMM;
-   SET LCRCMM;
-   FORMAT ITEM  $5.;
-   BIC    = SUBSTR(CMMCODE,1,5);
-   REM    = SUBSTR(CMMCODE,8,2);
-   ITEM   = PUT(BIC,$BICTAG.);
-   IF ITEM NE '';
 
-   /* NO SPECIFIC MATURITY */
-   IF BIC IN ('95312','95313','96313','9531X','953XX') THEN REM = '07';
+def _by_line(g):
+    """
+    BY line, left-justified.  Cols 1-7 = 'BRANCH=' and the branch number sits in
+    cols 12-14, which is where EIFMNPP2/3/4 read it (@12 BRANCH $3.).
+    """
+    parts = []
+    for b in BY_VARS:
+        v = _best(g[b][0])
+        parts.append(f"{b}={v:>7}" if b == 'BRANCH' else f"{b}={v}")
+    return ' '.join(parts)
 
-   SELECT(REM);
-      WHEN(01) BUC1 = AMOUNT;
-      WHEN(02) BUC2 = AMOUNT;
-      WHEN(03) BUC3 = AMOUNT;
-      WHEN(04) BUC4 = AMOUNT;
-      WHEN(05) BUC5 = AMOUNT;
-      WHEN(06) BUC6 = AMOUNT;
-      WHEN(07) BUC7 = AMOUNT;
-      OTHERWISE;
-   END;
-   PART1 = SUBSTR(ITEM,1,2);     /* GRAND TOTAL RETAIL & NON-RETAIL */
-RUN;
-PROC SORT; BY RANK ITEM; RUN;
 
-PROC SUMMARY DATA=LCRCMM NWAY;
-   BY RANK ITEM;
-   VAR AMOUNT BUC1-BUC7;
-   OUTPUT OUT=CMM(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
-PROC SORT; BY RANK ITEM; RUN;
+def _print_group(w, g, sec, obs_w, sums):
+    hdr_h = max(len(s['hdr']) for s in sec)
+    by_text = _by_line(g)
 
-PROC SUMMARY DATA=LCRCMM NWAY;
-   CLASS RANK PART1;
-   VAR AMOUNT BUC1-BUC7;
-   OUTPUT OUT=P1CMM(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
+    def header():
+        w.line(by_text)
+        w.line('')
+        for i in range(hdr_h):
+            txt = ('Obs' if i == hdr_h - 1 else '').ljust(obs_w)
+            for s in sec:
+                lines = [''] * (hdr_h - len(s['hdr'])) + s['hdr']      # bottom-aligned
+                txt += ' ' * COL_SEP + (lines[i].rjust(s['width']) if s['num']
+                                        else lines[i].ljust(s['width']))
+            w.line(txt.rstrip())
 
-PROC SUMMARY DATA=LCRCMM NWAY;
-   CLASS RANK;
-   VAR AMOUNT BUC1-BUC7;
-   OUTPUT OUT=P2CMM(DROP=_TYPE_ _FREQ_) SUM=;
-RUN;
+    if not w.room(2 + hdr_h + 1):
+        w.new_page()
+    header()
 
-DATA TOTCMM;
-   SET P1CMM(IN=A) P2CMM;
-   FORMAT ITEM  $5.;
-   IF A THEN ITEM = COMPRESS(PART1 || '.99');
-   ELSE      ITEM = 'C9.99';
-RUN;
-PROC SORT DATA=TOTCMM; BY RANK ITEM; RUN;
+    for r in g.iter_rows(named=True):
+        if not w.room(1):
+            w.new_page()
+            header()
+        txt = str(r['_OBS']).rjust(obs_w)
+        for s in sec:
+            txt += ' ' * COL_SEP + _cell(r[s['name']], s)
+        w.line(txt.rstrip())
 
-DATA _NULL_;
-   MERGE TEMPLATE(IN=A) CMM TOTCMM;
-   BY RANK ITEM;
-   IF A;
-   DLM='05'X;
-   FILE COFOUT3;
-   IF _N_=1 THEN DO;
-      PUT @001 'PUBLIC BANK BERHAD'
-          /    "TOP 100 DEPOSITORS BY CONTRACTUAL MATURITY AS AT &RDATE"
-          /
-          /    '(iii) Top 100 Depositors by Contractual Maturity'
-          ;
-   END;
-   IF FIRST.RANK THEN DO;
-      PUT @001
-          /     RANK                              DLM
-                DEPGRP
-          /                                       DLM
-                'DEPOSIT TYPE'                    DLM
-                'UP TO 1 WEEK'                    DLM
-                '> 1 WK - 1 MTH'                  DLM
-                '> 1 - 3 MTHS'                    DLM
-                '> 3 - 6 MTHS'                    DLM
-                '> 6 MTHS -  1 YR'                DLM
-                '> 1 YEAR'                        DLM
-                'NO SPECIFIC MATURITY'            DLM
-                'TOTAL'                           DLM
-          ;
-   END;
-   FORMAT AMOUNT BUC1-BUC7 COMMA20.2;
-   PUT @001                                  DLM
-             IDESC        $CHAR50.           DLM
-             BUC1                            DLM
-             BUC2                            DLM
-             BUC3                            DLM
-             BUC4                            DLM
-             BUC5                            DLM
-             BUC6                            DLM
-             BUC7                            DLM
-             AMOUNT                          DLM
-       ;
-RUN;
+    # SUMBY RISK (= end of every BY group) + N
+    sum_vals = {s['name']: _col_sum(g[s['name']]) for s in sec if s['name'] in sums}
+    if not w.room(5):
+        w.new_page()
+        header()
+    if sum_vals:
+        w.line(_sum_sep_text(sec, obs_w, sum_vals, '-'))
+        w.line(_sum_row_text(sec, obs_w, sum_vals))
+    w.line(f"N = {g.height}")
+    w.line('')
 
-DATA _NULL_;
-   FILE SFTPFL;
-   PUT @1 "cd ""FD-BNM REPORTING/PBB/LCR_MT_NSFR/CASH OUTFLOWS"""
-        / "put //SAP.PBB.LCR.COF100T1.TEXT  COF_&FILDT._TBL1.XLS"
-        / "put //SAP.PBB.LCR.COF100T2.TEXT  COF_&FILDT._TBL2.XLS"
-        / "put //SAP.PBB.LCR.COF100T3.TEXT  COF_&FILDT._TBL3.XLS"
-        / "put //SAP.PBB.LCR.COFTOPTI.TEXT  TOP50_&FILDT._IND.XLS"
-        / "put //SAP.PBB.LCR.COFTOPTC.TEXT  TOP50_&FILDT._CORP.XLS"
-        ;
-RUN;
-//*---------------------------------------------------------
-//* FTP HOST DATASETS TO DATA REPORT REPOSITORY SYSTEM (DRR)
-//*---------------------------------------------------------
-//RUNSFTP  EXEC COZBATCH
-//CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(DRR#SFTP)
-//           DD *
-lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
-lzopts linerule=$lr
-//           DD DISP=SHR,DSN=&&FTPPUT
-//           DD *
-EOB
-/*
+
+def proc_print(w, df, vars_, labels, commas, sums):
+    """PROC PRINT DATA=... LABEL N; BY BRANCH LOANTYP RISK; PAGEBY BRANCH;
+       SUMBY RISK; SUM ...;  (df must already be sorted)"""
+    for c in set(vars_ + BY_VARS):
+        if c not in df.columns:
+            df = df.with_columns(pl.lit(None).alias(c))
+
+    df = df.with_row_index('_OBS', offset=1)
+    specs = _col_specs(df, vars_, labels, commas)
+    obs_w = max(3, len(str(df.height)))
+    sections = _split_sections(specs, obs_w)
+
+    branches = {}
+    for g in df.partition_by(BY_VARS, maintain_order=True):
+        branches.setdefault(g[PAGEBY][0], []).append(g)
+    keys = list(branches)
+
+    for bi, bk in enumerate(keys):
+        last_branch = (bi == len(keys) - 1)
+        for sec in sections:
+            w.new_page()                                   # PAGEBY BRANCH
+            for g in branches[bk]:
+                _print_group(w, g, sec, obs_w, sums)
+            if last_branch:                                # grand total (SUM)
+                sum_vals = {s['name']: _col_sum(df[s['name']])
+                            for s in sec if s['name'] in sums}
+                if not w.room(4):
+                    w.new_page()
+                if sum_vals:
+                    w.line(_sum_sep_text(sec, obs_w, sum_vals, '='))
+                    w.line(_sum_row_text(sec, obs_w, sum_vals))
+                w.line(f"TOTAL N = {df.height}")
+
+
+# ----------------------------------------------------------------------------
+# MAIN
+# ----------------------------------------------------------------------------
+def _run_report(spec, input_path, output_path, rdate, name):
+    """PROC PRINTTO PRINT=<RPSxxx> NEW; PROC SORT; PROC PRINT"""
+    input_path, output_path = Path(input_path), Path(output_path)
+    titles = [t.format(rdate=rdate) for t in spec['titles']]
+    df = read_sas7bdat_pl(input_path) if input_path.exists() else None
+
+    with open(output_path, 'w') as f:                      # NEW -> start empty
+        if df is not None and df.height > 0:
+            df = df.sort(SORT_BY, maintain_order=True)
+            w = ListingWriter(f, titles)
+            proc_print(w, df, spec['vars'], spec['labels'], spec['commas'],
+                       spec['sums'])
+            print(f"Generated: {output_path}")
+        else:
+            print(f"{name}: no input data - empty file {output_path}")
+
+
+def process_eifmnpp1(rdate=None,
+                     output_iis_rps=OUTPUT_PATH_IIS_RPS,
+                     output_sp1_rps=OUTPUT_PATH_SP1_RPS,
+                     output_sp2_rps=OUTPUT_PATH_SP2_RPS):
+    print("=" * 80)
+    print("EIFMNPP1 - Generating IIS, SP1, SP2 Reports (HP)")
+    print("=" * 80)
+
+    if rdate is None:                                      # REPTDATE = today - 1 day
+        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')   # DDMMYY8.
+
+    # GETTING IIS ACCOUNTS FROM HP   (PRINTTO RPSIIS)
+    _run_report(IIS_SPEC, INPUT_PATH_IIS, output_iis_rps, rdate, 'IIS')
+    # GETTING SP1 ACCOUNTS FROM HP   (PRINTTO RPSSP1)
+    _run_report(SP1_SPEC, INPUT_PATH_SP1, output_sp1_rps, rdate, 'SP1')
+    # GETTING SP2 ACCOUNTS FROM HP   (PRINTTO RPSSP2)
+    _run_report(SP2_SPEC, INPUT_PATH_SP2, output_sp2_rps, rdate, 'SP2')
+
+    print("EIFMNPP1 processing complete")
+
+
+if __name__ == "__main__":
+    process_eifmnpp1()
