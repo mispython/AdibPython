@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Program : EIFMNPP4
-Function: Convert the SP2 RPS print file to CAC format, split by CAC
+Program : EIFMNPP5
+Function: Convert the ARREARS RPS print file to CAC format, split by CAC
           (911 / 912 / 916 / 915 / 914 / 913), then combine into one CAC file.
 
 Follows the SAS original:
-  * page header    : a record starting 'PUBLIC' + 5 more header records (LINE1..LINE6); 'BRANCH=' is read from cols 1-7 of LINE6, branch from cols 12-14
-  * logic          : the SAS wraps everything after the tag test in IF ... THEN DO; END;
+  * page header    : any record with 'BRANCH :' in cols 25-32; branch in cols 34-36; NEWPAGE writes LINE1 only
   * FILE statement : FILE OUTFIL01 runs at the top of every record; FILE OUTFILnn then switches by CAC
   * combine step   : INFILE OUTFILnn FIRSTOBS=3 (skips the first 2 records of each
                      CAC file); header 'E255' / 'P000PBBEDPPBBEDP' @133 'Bnnn' /
@@ -22,8 +21,8 @@ from PBBELF import format_cacbrch      # PUT(BRCHNUM, CACBRCH.)   (PBBELF)  <- c
 # ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
 # ----------------------------------------------------------------------------
-INPUT_PATH_RPS = Path("SAP_PBB_NPL_SP2_RPS.txt")          # INFIL01
-OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_SP2_CAC.txt")        # OUTFIL0X
+INPUT_PATH_RPS = Path("SAP_PBB_NPL_ARREARS_RPS.txt")          # INFIL01
+OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_ARREARS_CAC.txt")        # OUTFIL0X
 OUTFIL01 = Path("SAP_PBB_NPL_CAC911.txt")    # CAC 911
 OUTFIL02 = Path("SAP_PBB_NPL_CAC912.txt")    # CAC 912
 OUTFIL03 = Path("SAP_PBB_NPL_CAC916.txt")    # CAC 916
@@ -61,9 +60,9 @@ def _put(fh, text):
         fh.write(text.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
 
 
-def process_eifmnpp4(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
+def process_eifmnpp5(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
     print("=" * 80)
-    print("EIFMNPP4 - Converting SP2 RPS to CAC Format")
+    print("EIFMNPP5 - Converting ARREARS RPS to CAC Format")
     print("=" * 80)
 
     input_file, output_file = Path(input_file), Path(output_file)
@@ -89,28 +88,19 @@ def process_eifmnpp4(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
             cur = handles['911']                     # FILE OUTFIL01;  (executes every iteration)
             line1 = rec(i)
             i += 1
-            if line1[:6] == 'PUBLIC':
-                if i + 5 > n:                    # LOST CARD: header cut short
-                    break
-                hdr = [line1] + [rec(i + k) for k in range(5)]
-                i += 5
-                brchtag = hdr[-1][:7]                # @1 BRCHTAG $7.
-                if brchtag != 'BRANCH=':
-                    branch = brch                    # BRANCH = BRCH
-                else:
-                    branch = hdr[-1][11:14]          # INPUT @12 BRANCH $3.
-                if brchtag == 'BRANCH=':        # IF ... THEN DO; (guards everything below)
-                    brchnum = _to_num(branch)            # BRCHNUM = BRANCH
-                    cac = _cacbrch(brchnum)              # CAC = PUT(BRCHNUM,CACBRCH.)
-                    cacind = 0 if cac == '000' else 1
-                    if cacind == 1:
-                        cur = handles.get(cac, cur)      # IF CAC = '9nn' THEN FILE OUTFILnn
-                        if brch != branch:
-                            brch = branch
-                        _put(cur, 'E255')
-                        _put(cur, 'P000REPORT NO :  SANPLRPS REPORTS')
-                        for h in hdr:                    # LINK NEWPAGE
-                            _put(cur, 'P001' + h)
+            brchtag = line1[24:32]                   # @25 BRCHTAG $8.
+            if brchtag == 'BRANCH :':
+                branch = line1[33:36]                    # INPUT @34 BRANCH $3.
+                brchnum = _to_num(branch)            # BRCHNUM = BRANCH
+                cac = _cacbrch(brchnum)              # CAC = PUT(BRCHNUM,CACBRCH.)
+                cacind = 0 if cac == '000' else 1
+                if cacind == 1:
+                    cur = handles.get(cac, cur)      # IF CAC = '9nn' THEN FILE OUTFILnn
+                    if brch != branch:
+                        brch = branch
+                    _put(cur, 'E255')
+                    _put(cur, 'P000REPORT NO :  SANPLRPS REPORTS')
+                    _put(cur, 'P001' + line1)        # LINK NEWPAGE (LINE1 only)
             else:
                 cur = handles.get(cac, cur)          # IF CAC = '9nn' THEN FILE OUTFILnn
                 if cacind == 1:
@@ -136,8 +126,8 @@ def process_eifmnpp4(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
         path.unlink(missing_ok=True)
 
     print(f"Generated: {output_file}")
-    print("EIFMNPP4 processing complete")
+    print("EIFMNPP5 processing complete")
 
 
 if __name__ == "__main__":
-    process_eifmnpp4()
+    process_eifmnpp5()
