@@ -1,524 +1,806 @@
 # !/usr/bin/env python3
 """
-Program: LNCCDN10
-Function: Details for BORSTAT F/I/R & (S & NOTENO=98010) HP ONLY (A monthly report)
-Modify (ESMR): 2006-1048
+PROGRAM  : LNICDW10.py
+FUNCTION : DETAILS FOR WRITTEN-OFF A/CS FOR 983 & 993
+           HP ONLY
+           (A MONTHLY REPORT)
 """
 
+import duckdb
 import polars as pl
-from datetime import datetime
-from pathlib import Path
+import os
+from datetime import date
+from collections import defaultdict
 
-# ============================================================================
-# CONFIGURATION
-# ============================================================================
+from PBBLNFMT import (
+    HP_ALL,
+)
+from PBBELF import (
+    format_brchcd,
+    format_cacname,
+)
 
-# Input paths
-INPUT_PATH_LOANTEMP = "BNM_LOANTEMP.parquet"
-INPUT_PATH_BRANCH = "RBP2_B033_PBB_BRANCH.parquet"
-INPUT_PATH_LNNOTE = "SAP_PBB_MNILN_0_LNNOTE.parquet"
+# ─────────────────────────────────────────────
+# PATH CONFIGURATION
+# ─────────────────────────────────────────────
+BASE_DIR   = r"C:/data"
+BNM_DIR    = os.path.join(BASE_DIR, "bnm")
+LOAN_DIR   = os.path.join(BASE_DIR, "loan")
+WOFF_DIR   = os.path.join(BASE_DIR, "woff")
+OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 
-# Output path
-OUTPUT_PATH_HP_RPS = "SAP_PBB_NPL_HP_RPS.txt"
+BRHFILE_PATH  = os.path.join(BASE_DIR, "brhfile", "BRHFILE.txt")
+OUTWOFF_PATH  = os.path.join(OUTPUT_DIR, "X_LNICDW10.txt")
+PRINT_PATH    = os.path.join(OUTPUT_DIR, "X_LNICDW10_NONCAC.txt")
+SUMMARY_PATH  = os.path.join(OUTPUT_DIR, "X_LNICDW10_SUMMARY.txt")
 
-# Page configuration
-LRECL_RPS = 134
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# %INC PGM(PBBLNFMT) - HPD products
-HPD_PRODUCTS = [380, 381, 700, 705, 720, 725, 128, 130, 131, 132]
+# RDATE macro – supplied via environment variable or defaults to today
+RDATE = os.environ.get("RDATE", date.today().strftime("%d/%m/%Y"))
 
-# Format mappings (placeholders - from PBBELF)
-# %INC PGM(PBBELF)
-CACNAME_MAP = {}  # Placeholder
-BRCHCD_MAP = {}  # Placeholder
+con = duckdb.connect()
 
+# ─────────────────────────────────────────────
+# BRHDATA  –  INFILE BRHFILE LRECL=80
+#   @2  BRANCH  3.
+#   @6  BRHCODE $3.
+# ─────────────────────────────────────────────
+brhdata_rows = []
+if os.path.exists(BRHFILE_PATH):
+    with open(BRHFILE_PATH, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n").ljust(80)
+            try:
+                branch  = int(line[1:4].strip())   # @2, width 3
+                brhcode = line[5:8]                 # @6, width 3
+                brhdata_rows.append({"BRANCH": branch, "BRHCODE": brhcode})
+            except (ValueError, IndexError):
+                continue
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
+brhdata_df = (
+    pl.DataFrame(brhdata_rows).sort("BRANCH")
+    if brhdata_rows
+    else pl.DataFrame(schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8})
+)
 
-def format_asa_line(line_content, carriage_control=' '):
-    """Format a line with ASA carriage control character."""
-    return f"{carriage_control}{line_content}"
+# +---------------------------------------------------------------+
+# |  THIS PART IS FOR HP PRODUCT CODE 983 & 993                   |
+# +---------------------------------------------------------------+
 
+# ─────────────────────────────────────────────
+# LOAN1 – BNM.LOANTEMP filtered for products 983,993,678,679,698,699
+# ─────────────────────────────────────────────
+loantemp_path = os.path.join(BNM_DIR, "LOANTEMP.parquet")
+loantemp_df   = con.execute(f"SELECT * FROM '{loantemp_path}'").pl()
 
-def get_branch_code(branch_num):
-    """Get branch abbreviation from branch number."""
-    return BRCHCD_MAP.get(branch_num, str(branch_num).zfill(3))
+loan1_df = loantemp_df.filter(
+    pl.col("PRODUCT").is_in([983, 993, 678, 679, 698, 699]) &
+    (pl.col("BORSTAT") != "E")
+)
 
+# CATGY classification
+def get_catgy(borstat: str) -> str:
+    mapping = {
+        "F": "DEFICIT",
+        "I": "IRREGULAR",
+        "R": "REPO",
+        "T": "TOT LOSS",
+        "E": "B.STATUS=E",
+    }
+    return mapping.get(borstat, "NON REPO")
 
-def get_cac_name(branch_num):
-    """Get CAC name from branch number."""
-    return CACNAME_MAP.get(branch_num, f"CAC-{branch_num:03d}")
+catgy_list = [get_catgy(str(v or "")) for v in loan1_df["BORSTAT"].to_list()]
+loan1_df   = loan1_df.with_columns(pl.Series("CATGY", catgy_list))
 
+# * BALANCE = SUM(BALANCE, FEEDUE);  -- commented out in original, not applied
 
-# ============================================================================
-# MAIN PROCESSING
-# ============================================================================
+# Sort BY BRANCH then merge BRHDATA
+loan1_df = loan1_df.sort("BRANCH")
+loan1_df = loan1_df.join(brhdata_df, on="BRANCH", how="left")
 
-def process_lnccdn10(rdate):
+# ─────────────────────────────────────────────
+# Merge LOAN1 ← LOAN.LNNOTE  (KEEP=ACCTNO NOTENO MODELDES)
+# ─────────────────────────────────────────────
+lnnote_path = os.path.join(LOAN_DIR, "LNNOTE.parquet")
+lnnote_df   = con.execute(f"""
+    SELECT ACCTNO, NOTENO, MODELDES FROM '{lnnote_path}'
+""").pl()
+
+loan1_df = (
+    loan1_df
+    .sort(["ACCTNO", "NOTENO"])
+    .join(lnnote_df.sort(["ACCTNO", "NOTENO"]), on=["ACCTNO", "NOTENO"], how="left")
+)
+
+# ─────────────────────────────────────────────
+# MERGER WITH HARD CODE DATA
+# Merge LOAN1 ← WOFF.HPWOFF  (sorted BY ACCTNO)
+# ─────────────────────────────────────────────
+hpwoff_path = os.path.join(WOFF_DIR, "HPWOFF.parquet")
+hpwoff_df   = con.execute(f"SELECT * FROM '{hpwoff_path}'").pl().sort("ACCTNO")
+
+loan1_df = (
+    loan1_df
+    .sort("ACCTNO")
+    .join(hpwoff_df, on="ACCTNO", how="left")
+)
+
+# TOTWOFF = SUM(SPALLOW, IIS)
+# IF CAPBAL > 0 THEN TOTWOFF = CAPBAL;  /* WEF Q3-2014 REPLACE IIS/SP */
+def compute_totwoff(spallow, iis, capbal) -> float:
+    spallow = float(spallow or 0.0)
+    iis     = float(iis     or 0.0)
+    capbal  = float(capbal  or 0.0)
+    totwoff = spallow + iis
+    if capbal > 0:
+        totwoff = capbal
+    return totwoff
+
+totwoff_list = [
+    compute_totwoff(r.get("SPALLOW"), r.get("IIS"), r.get("CAPBAL"))
+    for r in loan1_df.iter_rows(named=True)
+]
+loan1_df = loan1_df.with_columns(pl.Series("TOTWOFF", totwoff_list, dtype=pl.Float64))
+
+# CAC = PUT(BRANCH, CACNAME.)
+# BRABBR = PUT(BRANCH, BRCHCD.)
+cac_list    = [format_cacname(int(b)) if b is not None else "" for b in loan1_df["BRANCH"].to_list()]
+brabbr_list = [format_brchcd(int(b))  if b is not None else "" for b in loan1_df["BRANCH"].to_list()]
+loan1_df = loan1_df.with_columns([
+    pl.Series("CAC",    cac_list),
+    pl.Series("BRABBR", brabbr_list),
+])
+
+# ─────────────────────────────────────────────
+# Report helpers – shared by all output sections
+# ─────────────────────────────────────────────
+PAGE_LINES = 56
+LINE_WIDTH  = 140
+
+ASA_PAGE = "1"
+ASA_NORM = " "
+
+def wr_to(lines_list: list, text: str = "", asa: str = ASA_NORM):
+    lines_list.append(asa + text)
+
+def fmt_comma(val, width: int, decimals: int = 0) -> str:
+    if val is None:
+        return " " * width
+    try:
+        s = f"{float(val):,.{decimals}f}" if decimals else f"{int(val):,}"
+        return f"{s:>{width}}"[:width]
+    except (TypeError, ValueError):
+        return " " * width
+
+def fmt_plain(val, width: int, decimals: int = 0) -> str:
+    """Right-justified fixed-decimal without commas (SAS 12.2 / 10.2 format)."""
+    if val is None:
+        return " " * width
+    try:
+        s = f"{float(val):.{decimals}f}" if decimals else f"{int(val)}"
+        return f"{s:>{width}}"[:width]
+    except (TypeError, ValueError):
+        return " " * width
+
+def fmt_date_ddmmyy(val) -> str:
+    if val is None:
+        return "        "
+    if isinstance(val, date):
+        return val.strftime("%d/%m/%y")
+    try:
+        return date.fromordinal(int(val)).strftime("%d/%m/%y")
+    except Exception:
+        return "        "
+
+def make_buf(width: int = LINE_WIDTH) -> list:
+    return [" "] * width
+
+def place(text: str, col: int, buf: list):
+    for i, ch in enumerate(str(text)):
+        pos = col - 1 + i
+        if 0 <= pos < len(buf):
+            buf[pos] = ch
+
+def render(buf: list) -> str:
+    return "".join(buf)
+
+SEP91 = "-" * 91
+
+def sep91_line() -> str:
+    b = make_buf()
+    place(SEP91, 41, b)
+    return render(b)
+
+SEP134 = "-" * 134
+
+def sep134_line() -> str:
+    return " " + SEP134
+
+def newpage_detail(branch, brabbr, catgy, rdate, pagecnt, lines_out) -> int:
     """
-    Main processing function for LNCCDN10.
-
-    Args:
-        rdate: Report date string in DD/MM/YY format
+    Emit page header for detail reports (OUTWOFF / PRINT).
+    Returns reset LINECNT = 6.
     """
-    print("=" * 80)
-    print("LNCCDN10 - HP F/I/R/T & Restructured Report")
-    print("=" * 80)
+    b = make_buf()
+    place(f"PROGRAM-ID : LNICDW10 - BRANCH : {branch:3d}", 1, b)
+    place(f"({str(brabbr):<3})", 38, b)
+    place("P U B L I C   B A N K   B E R H A D", 45, b)
+    place(f"PAGE NO.: {pagecnt}", 110, b)
+    wr_to(lines_out, render(b), ASA_PAGE)
 
-    # Load branch data
-    print("Loading branch data...")
-    branch_df = pl.read_parquet(INPUT_PATH_BRANCH)
+    b = make_buf()
+    place("WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) ", 40, b)
+    place(f"{str(catgy):<10}"[:10], 89, b)
+    place(f" AS AT {rdate}", 99, b)
+    wr_to(lines_out, render(b))
 
-    # Load LOANTEMP
-    print("Loading LOANTEMP...")
-    loantemp_df = pl.read_parquet(INPUT_PATH_LOANTEMP)
+    wr_to(lines_out, " ")
 
-    # Create LOANTEM2 with filtering and categorization
-    print("Filtering and categorizing data...")
+    # Header line 1
+    b = make_buf()
+    place("NOTE                           ISSUE",      12, b)
+    place("WRITTEN   SPECIFIC  INT.IN     TOT.WOFF",  71, b)
+    place("LASTTRAN TRN  AKPK",                       115, b)
+    wr_to(lines_out, render(b))
 
-    # Add CENSUS9 field
-    loantemp_df = loantemp_df.with_columns([
-        pl.col('CENSUS').cast(str).str.slice(-1).alias('CENSUS9')
-    ])
+    # Header line 2
+    b = make_buf()
+    place("ACCTNO",      1,   b)
+    place("NUM   NAME",  12,  b)
+    place("DATE",        44,  b)
+    place("DAYS    BALANCE",  52,  b)
+    place("-OFF DT   ALLOW(A)", 71, b)
+    place("SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG", 91, b)
+    wr_to(lines_out, render(b))
 
-    # Filter conditions
-    filtered_df = loantemp_df.filter(
-        (pl.col('ARREAR') > 4) |
-        (pl.col('BORSTAT') == 'R') |
-        (pl.col('BORSTAT') == 'I') |
-        (pl.col('BORSTAT') == 'F') |
-        (pl.col('CENSUS9') == '9')
-    )
-
-    # Categorize records
-    records = []
-    for row in filtered_df.iter_rows(named=True):
-        product = row['PRODUCT']
-        borstat = row['BORSTAT']
-        noteno = row['NOTENO']
-
-        if product in HPD_PRODUCTS and borstat == 'F':
-            records.append({**row, 'CAT': 'A', 'TYPE': '(DEFICIT)'})
-
-        if product in HPD_PRODUCTS and borstat == 'I':
-            records.append({**row, 'CAT': 'B', 'TYPE': '(IRREGULAR)'})
-
-        if product in HPD_PRODUCTS and borstat == 'R':
-            records.append({**row, 'CAT': 'C', 'TYPE': '(REPOSSESSED)'})
-
-        # /*
-        # IF PRODUCT IN &HPD AND BORSTAT = 'T' THEN DO;
-        #    CAT  = 'D';
-        #    TYPE = '(TOTAL LOSS INSURANCE CLAMIN)';
-        #    OUTPUT;
-        # END;
-        # */
-
-        if product in HPD_PRODUCTS and borstat == 'S' and noteno >= 98010:
-            records.append({**row, 'CAT': 'E', 'TYPE': 'RESTRUCTURED'})
-
-    if not records:
-        print("No records found for LNCCDN10")
-        Path(OUTPUT_PATH_HP_RPS).touch()
-        return
-
-    report_df = pl.DataFrame(records)
-
-    # Sort by BRANCH
-    report_df = report_df.sort('BRANCH')
-
-    # Merge with branch data
-    report_df = report_df.join(
-        branch_df.select(['BRANCH', 'BRHCODE']),
-        on='BRANCH',
-        how='left'
-    )
-
-    # Merge with LNNOTE to get additional fields
-    print("Merging with LNNOTE...")
-    lnnote_df = pl.read_parquet(INPUT_PATH_LNNOTE).select([
-        'ACCTNO', 'NOTENO', 'ISSUEDT', 'ORGBAL', 'CURBAL'
-    ])
-
-    report_df = report_df.join(
-        lnnote_df,
-        on=['ACCTNO', 'NOTENO'],
-        how='left'
-    )
-
-    # Calculate ISTLPAID
-    report_df = report_df.with_columns([
-        ((pl.col('ORGBAL').fill_null(0) - pl.col('CURBAL').fill_null(0))).alias('ISTLPAID')
-    ])
-
-    # Add CAC and BRABBR
-    report_df = report_df.with_columns([
-        pl.col('BRANCH').map_elements(get_cac_name, return_dtype=pl.Utf8).alias('CAC'),
-        pl.col('BRANCH').map_elements(get_branch_code, return_dtype=pl.Utf8).alias('BRABBR')
-    ])
-
-    # Sort by BRANCH, CAT, ACCTNO
-    report_df = report_df.sort(['BRANCH', 'CAT', 'ACCTNO'])
-
-    # Generate report
-    print("Generating report...")
-    with open(OUTPUT_PATH_HP_RPS, 'w') as f:
-        generate_report_output(f, report_df, rdate)
-
-    print(f"Generated: {OUTPUT_PATH_HP_RPS}")
-    print("LNCCDN10 processing complete")
+    wr_to(lines_out, sep134_line())
+    return 6
 
 
-def generate_report_output(f, df, rdate):
-    """Generate formatted output for LNCCDN10."""
+# ─────────────────────────────────────────────
+# %MACRO PRNRPT – parameterised report renderer
+# Shared by OUTWOFF (all branches) and PRINT (non-CAC only)
+# ─────────────────────────────────────────────
+def render_detail_report(data_df: pl.DataFrame, rdate: str) -> list[str]:
+    """
+    Render the detail report equivalent to the %PRNRPT macro.
+    Returns list of ASA output lines.
+    """
+    lines_out: list[str] = []
 
-    pagecnt = 0
-    linecnt = 0
-    totbrbal = 0
-    totbrpd = 0
-    totbrac = 0
+    TOTBRBAL = 0.0
+    TOTBRSA  = 0.0
+    TOTBRIIS = 0.0
+    TOTBRWOF = 0.0
+    TOTBRAC  = 0
+
+    BRBAL   = 0.0
+    BRSA    = 0.0
+    BRIIS   = 0.0
+    BRWOFF  = 0.0
+    BRAC    = 0
+    LINECNT = 6
+    PAGECNT = 0
+
     prev_branch = None
-    prev_cat = None
-    brbal = 0
-    brpd = 0
-    brac = 0
+    prev_catgy  = None
 
-    # %MACRO PRNRPT;
-    for idx, row in enumerate(df.iter_rows(named=True)):
-        branch = row['BRANCH']
-        cat = row['CAT']
-        cat_type = row['TYPE']
-        brabbr = row.get('BRHCODE', str(branch).zfill(3))
+    rows   = data_df.to_dicts()
+    n_rows = len(rows)
 
-        # IF _N_=1
-        if idx == 0:
-            totbrbal = 0
-            totbrpd = 0
-            totbrac = 0
+    for idx, row in enumerate(rows):
+        branch   = row.get("BRANCH")
+        catgy    = row.get("CATGY")    or ""
+        acctno   = row.get("ACCTNO")   or ""
+        noteno   = row.get("NOTENO")   or ""
+        name     = row.get("NAME")     or ""
+        issdte   = row.get("ISSDTE")
+        daydiff  = row.get("DAYDIFF")
+        balance  = row.get("BALANCE")  or 0.0
+        woffdt   = row.get("WOFFDT")
+        spallow  = row.get("SPALLOW")  or 0.0
+        iis      = row.get("IIS")      or 0.0
+        totwoff  = row.get("TOTWOFF")  or 0.0
+        lastran  = row.get("LASTRAN")
+        lsttrncd = row.get("LSTTRNCD") or ""
+        modeldes = row.get("MODELDES") or ""
+        brabbr   = row.get("BRABBR")   or ""
 
-        # IF FIRST.BRANCH
-        if branch != prev_branch:
-            pagecnt = 0
-            brbal = 0
-            brpd = 0
-            brac = 0
-            # LINK NEWPAGE
-            pagecnt += 1
-            linecnt = 7
-            write_page_header(f, branch, brabbr, cat_type, rdate, pagecnt)
+        first_branch = (branch != prev_branch)
+        first_catgy  = (catgy  != prev_catgy) or first_branch
 
-        # IF FIRST.CAT
-        if cat != prev_cat and branch == prev_branch:
-            pagecnt = 0
-            brbal = 0
-            brpd = 0
-            brac = 0
-            # LINK NEWPAGE
-            pagecnt += 1
-            linecnt = 7
-            write_page_header(f, branch, brabbr, cat_type, rdate, pagecnt)
+        is_last  = (idx == n_rows - 1)
+        next_row = rows[idx + 1] if not is_last else None
+        last_catgy   = is_last or (next_row["CATGY"]  != catgy  or
+                                   next_row["BRANCH"] != branch)
+        last_branch  = is_last or (next_row["BRANCH"] != branch)
 
-        # Write detail line
-        acctno = str(row['ACCTNO']).ljust(10)
-        noteno = f"{row['NOTENO']:>6}" if row['NOTENO'] else ' ' * 6
-        name = str(row.get('NAME', '')).ljust(24)[:24]
-        product = f"{row['PRODUCT']:3d}" if row['PRODUCT'] else '   '
-        issdte = row['ISSDTE'].strftime('%d/%m/%y') if row['ISSDTE'] else '  /  /  '
-        bldate = row['BLDATE'].strftime('%d/%m/%y') if row.get('BLDATE') else '  /  /  '
-        daydiff = f"{row.get('DAYDIFF', 0):5,d}" if row.get('DAYDIFF') else '     '
-        balance = f"{row.get('BALANCE', 0):14,.2f}"
-        istlpaid = f"{row.get('ISTLPAID', 0):14,.2f}"
+        # ── FIRST.BRANCH ──────────────────────
+        if first_branch:
+            PAGECNT = 0
+            BRBAL   = 0.0
+            BRSA    = 0.0
+            BRIIS   = 0.0
+            BRWOFF  = 0.0
+            BRAC    = 0
+            PAGECNT += 1
+            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
 
-        line = (f"{acctno}{noteno}  {name}  {product}  "
-                f"{issdte}  {bldate}  {daydiff}  {balance}  {istlpaid}")
+        # ── FIRST.CATGY (not FIRST.BRANCH) ────
+        elif first_catgy:
+            PAGECNT = 0
+            BRBAL   = 0.0
+            BRSA    = 0.0
+            BRIIS   = 0.0
+            BRWOFF  = 0.0
+            BRAC    = 0
+            PAGECNT += 1
+            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
 
-        f.write(format_asa_line(line.ljust(LRECL_RPS - 1)) + '\n')
-        linecnt += 1
+        # ── Detail line ───────────────────────
+        # PUT @1 ACCTNO @12 NOTENO @18 NAME $24.
+        #     @43 ISSDTE DDMMYY8. @52 DAYDIFF 5.
+        #     @58 BALANCE 12.2 @71 WOFFDT @80 SPALLOW 10.2
+        #     @91 IIS 10.2 @102 TOTWOFF 12.2
+        #     @115 LASTRAN DDMMYY8. @124 LSTTRNCD $3. @128 MODELDES $6.
+        b = make_buf()
+        place(str(acctno),                    1,   b)
+        place(str(noteno),                    12,  b)
+        place(f"{str(name):<24}"[:24],        18,  b)
+        place(fmt_date_ddmmyy(issdte),        43,  b)
+        place(f"{int(daydiff or 0):>5}",      52,  b)
+        place(fmt_plain(balance, 12, 2),      58,  b)
+        place(str(woffdt or ""),              71,  b)
+        place(fmt_plain(spallow, 10, 2),      80,  b)
+        place(fmt_plain(iis, 10, 2),          91,  b)
+        place(fmt_plain(totwoff, 12, 2),      102, b)
+        place(fmt_date_ddmmyy(lastran),       115, b)
+        place(f"{str(lsttrncd):<3}"[:3],      124, b)
+        place(f"{str(modeldes):<6}"[:6],      128, b)
+        wr_to(lines_out, render(b))
 
-        brbal += row.get('BALANCE', 0)
-        brpd += row.get('ISTLPAID', 0)
-        brac += 1
-        totbrbal += row.get('BALANCE', 0)
-        totbrpd += row.get('ISTLPAID', 0)
-        totbrac += 1
+        LINECNT  += 1
+        BRBAL    += balance
+        BRSA     += spallow
+        BRIIS    += iis
+        BRWOFF   += totwoff
+        BRAC     += 1
+        TOTBRBAL += balance
+        TOTBRSA  += spallow
+        TOTBRIIS += iis
+        TOTBRWOF += totwoff
+        TOTBRAC  += 1
 
-        # Check for page break
-        if linecnt > 56:
-            pagecnt += 1
-            linecnt = 7
-            write_page_header(f, branch, brabbr, cat_type, rdate, pagecnt)
+        if LINECNT > PAGE_LINES:
+            PAGECNT += 1
+            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
 
-        # IF LAST.CAT
-        is_last_cat = (idx == len(df) - 1 or
-                       df.row(idx + 1, named=True)['CAT'] != cat or
-                       df.row(idx + 1, named=True)['BRANCH'] != branch)
+        # ── LAST.CATGY ────────────────────────
+        if last_catgy:
+            wr_to(lines_out, sep91_line())
 
-        if is_last_cat:
-            sep_line = '-' * 40 + ' ' * 40 + '-' * 40
-            f.write(format_asa_line(sep_line.ljust(LRECL_RPS - 1)) + '\n')
+            b = make_buf()
+            place("CATEGORY TOTAL",           1,   b)
+            place("NO OF A/C : ",             29,  b)
+            place(f"{BRAC:>8}",              43,  b)
+            place(fmt_plain(BRBAL,  12, 2),   59,  b)
+            place(fmt_plain(BRSA,   10, 2),   82,  b)
+            place(fmt_plain(BRIIS,  10, 2),   93,  b)
+            place(fmt_plain(BRWOFF, 12, 2),   107, b)
+            wr_to(lines_out, render(b))
 
-            total_line = (f"CATEGORY TOTAL{'':14}NO OF A/C : {brac:10,d}{'':28}"
-                          f"{brbal:14,.2f}  {brpd:14,.2f}")
-            f.write(format_asa_line(total_line.ljust(LRECL_RPS - 1)) + '\n')
+            wr_to(lines_out, sep91_line())
+            wr_to(lines_out, " ")
 
-            f.write(format_asa_line(sep_line.ljust(LRECL_RPS - 1)) + '\n')
-            linecnt += 3
+        # ── LAST.BRANCH ───────────────────────
+        if last_branch:
+            b = make_buf()
+            place("BRANCH TOTAL",              1,   b)
+            place("NO OF A/C : ",              29,  b)
+            place(f"{TOTBRAC:>10}",           41,  b)
+            place(fmt_plain(TOTBRBAL, 12, 2),  59,  b)
+            place(fmt_plain(TOTBRSA,  10, 2),  82,  b)
+            place(fmt_plain(TOTBRIIS, 10, 2),  93,  b)
+            place(fmt_plain(TOTBRWOF, 12, 2),  107, b)
+            wr_to(lines_out, render(b))
 
-            brbal = 0
-            brpd = 0
-            brac = 0
+            wr_to(lines_out, sep91_line())
+            wr_to(lines_out, " ")
 
-        # IF LAST.BRANCH
-        is_last_branch = (idx == len(df) - 1 or
-                          df.row(idx + 1, named=True)['BRANCH'] != branch)
-
-        if is_last_branch:
-            f.write(format_asa_line(' ' * (LRECL_RPS - 1)) + '\n')
-
-            total_line = (f"BRANCH TOTAL{'':16}NO OF A/C : {totbrac:10,d}{'':28}"
-                          f"{totbrbal:14,.2f}  {totbrpd:14,.2f}")
-            f.write(format_asa_line(total_line.ljust(LRECL_RPS - 1)) + '\n')
-
-            sep_line = '=' * 40 + ' ' * 40 + '=' * 40
-            f.write(format_asa_line(sep_line.ljust(LRECL_RPS - 1)) + '\n')
-            linecnt += 3
-
-            totbrbal = 0
-            totbrpd = 0
-            totbrac = 0
+            TOTBRBAL = 0.0
+            TOTBRSA  = 0.0
+            TOTBRIIS = 0.0
+            TOTBRWOF = 0.0
+            TOTBRAC  = 0
 
         prev_branch = branch
-        prev_cat = cat
+        prev_catgy  = catgy
+
+    return lines_out
 
 
-def write_page_header(f, branch, brabbr, cat_type, rdate, pagecnt):
-    """
-    NEWPAGE: subroutine
-    Write page header for LNCCDN10 report.
-    """
-    # PUT _PAGE_
-    line1 = f"PUBLIC   BANK    BERHAD - BRANCH : {branch:3d} ({brabbr}){'':45}PAGE NO.: {pagecnt}"
-    f.write(format_asa_line(line1.ljust(LRECL_RPS - 1), '1') + '\n')
+# ─────────────────────────────────────────────
+# OUTPUT FOR RPS – all branches
+# PROC SORT BY BRANCH CATGY DESCENDING BALANCE
+# ─────────────────────────────────────────────
+loan2_df = loan1_df.sort(
+    ["BRANCH", "CATGY", "BALANCE"],
+    descending=[False, False, True]
+)
 
-    line2 = f"DETAIL OF ACCOUNTS BY BRANCH - {cat_type} AS AT {rdate}"
-    f.write(format_asa_line(line2.ljust(LRECL_RPS - 1), ' ') + '\n')
+outwoff_lines = render_detail_report(loan2_df, RDATE)
 
-    line3 = "PROGRAM-ID : LNCCDN10"
-    f.write(format_asa_line(line3.ljust(LRECL_RPS - 1), ' ') + '\n')
+with open(OUTWOFF_PATH, "w", encoding="utf-8") as f:
+    for line in outwoff_lines:
+        f.write(line + "\n")
 
-    f.write(format_asa_line(' ' * (LRECL_RPS - 1), ' ') + '\n')
+print(f"Detail report (all branches) written to : {OUTWOFF_PATH}")
 
-    line5 = f"{'':12}NOTE{'':36}  ISSUE  BILL  DAYS IN"
-    f.write(format_asa_line(line5.ljust(LRECL_RPS - 1), ' ') + '\n')
+# ─────────────────────────────────────────────
+# DETAIL REPORT FOR NON CAC BRANCH
+# WHERE SUBSTR(CAC,1,3) = 'NON'
+# ─────────────────────────────────────────────
+noncac_df = loan1_df.filter(
+    pl.col("CAC").str.slice(0, 3) == "NON"
+).sort(
+    ["BRANCH", "CATGY", "BALANCE"],
+    descending=[False, False, True]
+)
 
-    line6 = (f"ACCTNO{'':6}  NO  NAME{'':34}PRODUCT  DATE  DATE  ARREARS"
-             f"{'':15}BALANCE  INSTALMENT PAID")
-    f.write(format_asa_line(line6.ljust(LRECL_RPS - 1), ' ') + '\n')
+print_lines = render_detail_report(noncac_df, RDATE)
 
-    sep_line = '-' * 40 + ' ' * 40 + '-' * 40
-    f.write(format_asa_line(sep_line.ljust(LRECL_RPS - 1), ' ') + '\n')
+with open(PRINT_PATH, "w", encoding="utf-8") as f:
+    for line in print_lines:
+        f.write(line + "\n")
+
+print(f"Detail report (non-CAC branches) written to : {PRINT_PATH}")
+
+# ─────────────────────────────────────────────
+# SUMMARY REPORT  (PROC TABULATE equivalent)
+# BY CAC
+# CLASS BRABBR CATGY
+# VAR BALANCE
+# TABLE BRABBR ALL='TOTAL',
+#       (CATGY ALL='TOTAL') * (BALANCE) * (N SUM)
+# BOX='BRANCH' RTS=7
+# ─────────────────────────────────────────────
+loan2_sum_df = loan1_df.sort("CAC")
+
+summary_lines: list[str] = []
+
+def wr_sum(text: str = "", asa: str = ASA_NORM):
+    summary_lines.append(asa + text)
+
+# Collect unique CAC values preserving order
+cac_values = loan2_sum_df["CAC"].unique(maintain_order=True).to_list()
+
+for cac_val in cac_values:
+    cac_data = loan2_sum_df.filter(pl.col("CAC") == cac_val)
+
+    # Titles
+    wr_sum("REPORT NO : LNICDW10", ASA_PAGE)
+    wr_sum("PUBLIC BANK BERHAD")
+    wr_sum(
+        "SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)"
+        f" AS AT {RDATE}"
+    )
+    wr_sum(" ")
+
+    # Collect all CATGY and BRABBR values
+    catgy_vals  = sorted(cac_data["CATGY"].unique().to_list())
+    brabbr_vals = sorted(cac_data["BRABBR"].unique().to_list())
+
+    # Build aggregation: group by BRABBR x CATGY
+    agg_df = (
+        cac_data
+        .group_by(["BRABBR", "CATGY"])
+        .agg([
+            pl.col("BALANCE").count().alias("N"),
+            pl.col("BALANCE").sum().alias("SUM"),
+        ])
+    )
+
+    # Build lookup dict: (brabbr, catgy) → (n, sum)
+    cell: dict = {}
+    for r in agg_df.iter_rows(named=True):
+        cell[(r["BRABBR"], r["CATGY"])] = (r["N"], r["SUM"])
+
+    # Column width
+    COL_W  = 22    # each CATGY sub-block (N=6 + SUM=15 + sep)
+    RTS    = 7     # row title space (BOX='BRANCH')
+    N_W    = 6
+    SUM_W  = 15
+
+    # ── Header ────────────────────────────────
+    # Row 1: CATGY names + TOTAL
+    col_headers = catgy_vals + ["TOTAL"]
+    header_row1 = f"{'BRANCH':<{RTS}}"
+    for ch in col_headers:
+        header_row1 += f" {ch:^{COL_W - 1}}"
+    wr_sum(header_row1)
+
+    # Row 2: NO.OF A/C | AMOUNT(RM) sub-headers
+    header_row2 = " " * RTS
+    for _ in col_headers:
+        header_row2 += f" {'NO.OF A/C':>{N_W}} {'AMOUNT(RM)':>{SUM_W - 1}}"
+    wr_sum(header_row2)
+
+    sep_hdr = "-" * (RTS + len(col_headers) * COL_W)
+    wr_sum(sep_hdr)
+
+    # ── Data rows (per BRABBR) ────────────────
+    total_n:   dict[str, int]   = defaultdict(int)
+    total_sum: dict[str, float] = defaultdict(float)
+    grand_n   = 0
+    grand_sum = 0.0
+
+    for brabbr in brabbr_vals:
+        row_n   = 0
+        row_sum = 0.0
+        data_row = f"{str(brabbr):<{RTS}}"
+        for catgy in catgy_vals:
+            n, s = cell.get((brabbr, catgy), (0, 0.0))
+            data_row += f" {fmt_comma(n, N_W)} {fmt_comma(s, SUM_W - 1, 2)}"
+            row_n    += n
+            row_sum  += s
+            total_n[catgy]   += n
+            total_sum[catgy] += s
+        # TOTAL column
+        data_row += f" {fmt_comma(row_n, N_W)} {fmt_comma(row_sum, SUM_W - 1, 2)}"
+        grand_n   += row_n
+        grand_sum += row_sum
+        wr_sum(data_row)
+
+    wr_sum(sep_hdr)
+
+    # ── TOTAL row ─────────────────────────────
+    total_row = f"{'TOTAL':<{RTS}}"
+    for catgy in catgy_vals:
+        total_row += f" {fmt_comma(total_n[catgy], N_W)} {fmt_comma(total_sum[catgy], SUM_W - 1, 2)}"
+    total_row += f" {fmt_comma(grand_n, N_W)} {fmt_comma(grand_sum, SUM_W - 1, 2)}"
+    wr_sum(total_row)
+
+    wr_sum(sep_hdr)
+    wr_sum(" ")
+
+with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
+    for line in summary_lines:
+        f.write(line + "\n")
+
+print(f"Summary report written to : {SUMMARY_PATH}")
+
+# PROC DATASETS LIB=WORK NOLIST; DELETE LOAN1 LOAN2; RUN;
+# (DataFrames go out of scope; no explicit cleanup needed in Python)
+
+print(f"Total records processed : {loan1_df.height}")
 
 
-if __name__ == "__main__":
-    # Example usage
-    rdate = "22/02/24"  # Replace with actual report date
-    process_lnccdn10(rdate)
 
 
+*+---------------------------------------------------------------+
+ |  PROGRAM  : LNICDW10                                          |
+ |  FUNCTION : DETAILS FOR WRITTEN-OFF A/CS FOR 983 & 993        |
+ |             HP ONLY                                           |
+ |             (A MONTHLY REPORT)                                |
+ +---------------------------------------------------------------+
+%INC PGM(PBBLNFMT);
+%INC PGM(PBBELF);
 
+TITLE;
+OPTIONS NONUMBER NODATE NOCENTER;
 
+DATA BRHDATA;
+   INFILE BRHFILE LRECL=80;
+   INPUT @2 BRANCH  3.
+         @6 BRHCODE $3.;
+RUN;
 
-*+---------------------------------------------------------------+      00010001
- |  PROGRAM  : LNCCDN10                                          |      00020001
- |  FUNCTION : DETAILS FOR BORSTAT F/I/R & (S & NOTENO=98010)    |      00030007
- |             HP ONLY                                           |      00040001
- |             (A MONTHLY REPORT)                                |      00050001
- |  MODIFY (ESMR) : 2006-1048                                    |      00051007
- +---------------------------------------------------------------+;     00060001
-%INC PGM(PBBLNFMT);                                                     00070006
-%INC PGM(PBBELF);                                                       00080006
-                                                                        00090001
-TITLE;                                                                  00100001
-OPTIONS NONUMBER NODATE NOCENTER;                                       00110001
-                                                                        00120001
-DATA BRHDATA;                                                           00130001
-   INFILE BRHFILE LRECL=80;                                             00140001
-   INPUT @2 BRANCH  3.                                                  00150001
-         @6 BRHCODE $3.;                                                00160001
-RUN;                                                                    00170001
-                                                                        00180001
-DATA LOANTEM2;                                                          00190001
-   FORMAT  TYPE  $23.;                                                  00200001
-   SET BNM.LOANTEMP;                                                    00210001
-   CENSUS9 = SUBSTR(PUT(CENSUS,8.2),7,1);                               00220001
-   IF ARREAR > 4 OR BORSTAT = 'R' OR BORSTAT = 'I'                      00230001
-      OR BORSTAT = 'F' OR CENSUS9 = '9' THEN DO;                        00240007
-      IF (PRODUCT IN &HPD AND BORSTAT = 'F') THEN DO;                   00250001
-         CAT  = 'A';                                                    00260001
-         TYPE = '(DEFICIT)';                                            00270001
-         OUTPUT;                                                        00280001
-      END;                                                              00290001
-      IF PRODUCT IN &HPD AND BORSTAT = 'I' THEN DO;                     00300001
-         CAT  = 'B';                                                    00310001
-         TYPE = '(IRREGULAR)';                                          00320001
-         OUTPUT;                                                        00330001
-      END;                                                              00340001
-      IF PRODUCT IN &HPD AND BORSTAT = 'R' THEN DO;                     00350001
-         CAT  = 'C';                                                    00360001
-         TYPE = '(REPOSSESSED)';                                        00370001
-         OUTPUT;                                                        00380001
-      END;                                                              00390001
-      /*                                                                00391007
-      IF PRODUCT IN &HPD AND BORSTAT = 'T' THEN DO;                     00400001
-         CAT  = 'D';                                                    00410001
-         TYPE = '(TOTAL LOSS INSURANCE CLAMIN)';                        00420001
-         OUTPUT;                                                        00430001
-      END;                                                              00440001
-      */                                                                00441007
-   END;                                                                 00450001
-   IF PRODUCT IN &HPD AND                                               00460001
-      BORSTAT = 'S' AND NOTENO GE 98010 THEN DO;                        00470001
-      CAT  = 'E';                                                       00480001
-      TYPE = 'RESTRUCTURED';                                            00490001
-      OUTPUT;                                                           00500001
-   END;                                                                 00510001
-RUN;                                                                    00520001
-PROC SORT DATA=LOANTEM2; BY BRANCH; RUN;                                00530001
-                                                                        00540001
-DATA LOANTEM2;                                                          00550001
-  MERGE LOANTEM2(IN=PRESENT) BRHDATA;                                   00560001
-  BY BRANCH;                                                            00570001
-  IF PRESENT=1 THEN OUTPUT;                                             00580001
-RUN;                                                                    00590001
-                                                                        00600001
-*-------------------------------------*                                 00610001
-* MERGER WITH HARD CODE DATA          *                                 00620001
-*-------------------------------------*;                                00630001
-PROC SORT DATA=LOAN.LNNOTE OUT=LOAN                                     00640001
-     (KEEP=ACCTNO NOTENO ISSUEDT ORGBAL CURBAL);                        00650001
-     BY ACCTNO NOTENO;                                                  00660001
-RUN;                                                                    00670001
-PROC SORT DATA=LOANTEM2 OUT=LOANTEM2;                                   00680001
-     BY ACCTNO NOTENO;                                                  00690001
-RUN;                                                                    00700001
-DATA LOANTEM2;                                                          00710001
-     MERGE LOANTEM2(IN=A) LOAN;                                         00720001
-     BY ACCTNO NOTENO;                                                  00730001
-     IF A;                                                              00740001
-     ISTLPAID = (ORGBAL - CURBAL);                                      00750001
-     ISSDTE = INPUT(SUBSTR(PUT(ISSUEDT,Z11.),1,8),MMDDYY8.);            00760001
-     CAC = PUT(BRANCH,CACNAME.);                                        00770001
-     BRABBR = PUT(BRANCH,BRCHCD.);                                      00780001
-RUN;                                                                    00790001
-                                                                        00800001
-*-------------------------------------*                                 00810001
-* REPORT FORMAT                       *                                 00820001
-*-------------------------------------*;                                00830001
-%MACRO PRNRPT;                                                          00840001
-   IF _N_=1 THEN DO;                                                    00850001
-      TOTBRBAL=0;                                                       00860001
-      TOTBRPD=0;                                                        00870001
-      TOTBRAC=0;                                                        00880001
-   END;                                                                 00890001
-                                                                        00900001
-   IF FIRST.BRANCH THEN DO;                                             00910001
-      PAGECNT=0;                                                        00920001
-      BRBAL=0;                                                          00930001
-      BRPD=0;                                                           00940001
-      BRAC=0;                                                           00950001
-      LINK NEWPAGE;                                                     00960001
-   END;                                                                 00970001
-                                                                        00980001
-   IF FIRST.CAT THEN DO;                                                00990001
-      PAGECNT=0;                                                        01000001
-      BRBAL=0;                                                          01010001
-      BRPD=0;                                                           01020001
-      BRAC=0;                                                           01030001
-      IF NOT FIRST.BRANCH THEN DO;                                      01040001
-         LINK NEWPAGE;                                                  01050001
-      END;                                                              01060001
-   END;                                                                 01070001
-                                                                        01080001
-   PUT @1   ACCTNO              @12  NOTENO                             01090001
-       @18  NAME $24.           @45  PRODUCT 3.                         01100001
-       @51  ISSDTE DDMMYY8.     @60  BLDATE DDMMYY8.                    01110001
-       @70  DAYDIFF COMMA5.     @80  BALANCE COMMA14.2                  01120001
-       @100 ISTLPAID COMMA14.2;                                         01130001
-                                                                        01140001
-   LINECNT + 1;                                                         01150001
-   BRBAL + BALANCE;                                                     01160001
-   BRPD + ISTLPAID;                                                     01170001
-   BRAC + 1;                                                            01180001
-   TOTBRBAL + BALANCE;                                                  01190001
-   TOTBRPD + ISTLPAID;                                                  01200001
-   TOTBRAC + 1;                                                         01210001
-                                                                        01220001
-   IF LINECNT > 56 THEN DO;                                             01230001
-      LINK NEWPAGE;                                                     01240001
-   END;                                                                 01250001
-                                                                        01260001
-   IF LAST.CAT THEN DO;                                                 01270001
-      PUT @1   '----------------------------------------'               01280001
-          @41  '----------------------------------------'               01290001
-          @81  '----------------------------------------'               01300001
-         /@1   'CATEGORY TOTAL'        @29  'NO OF A/C : '              01310001
-          @38   BRAC   COMMA10.        @80  BRBAL COMMA14.2             01320001
-          @100  BRPD   COMMA14.2                                        01330001
-         /@1   '----------------------------------------'               01340001
-          @41  '----------------------------------------'               01350001
-          @81  '----------------------------------------';              01360001
-      BRBAL = 0;                                                        01370001
-      BRPD = 0;                                                         01380001
-      BRAC = 0;                                                         01390001
-   END;                                                                 01400001
-   IF LAST.BRANCH THEN DO;                                              01410001
-      PUT @1   ' ';                                                     01420001
-      PUT @1   'BRANCH TOTAL'          @29  'NO OF A/C : '              01430001
-          @38   TOTBRAC   COMMA10.     @80  TOTBRBAL COMMA14.2          01440001
-          @100  TOTBRPD   COMMA14.2                                     01450001
-         /@1   '========================================'               01460001
-          @41  '========================================'               01470001
-          @81  '========================================';              01480001
-   END;                                                                 01490001
-   RETURN;                                                              01500001
-                                                                        01510001
-   NEWPAGE:                                                             01520001
-     PUT _PAGE_;                                                        01530001
-     PAGECNT+1;                                                         01540001
-     LINECNT=7;                                                         01550001
-     PUT @1   'PUBLIC   BANK    BERHAD - BRANCH : ' BRANCH 3.           01560002
-         @40  '(' BRABBR $3. ')'                                        01570001
-         @110 'PAGE NO.: ' PAGECNT                                      01580001
-        /@1   'DETAIL OF ACCOUNTS BY BRANCH - '                         01590001
-         @32  TYPE $23. " AS AT " "&RDATE"                              01600001
-        /@1   'PROGRAM-ID : LNCCDN10'                                   01610001
-        /@1   ' '                                                       01620001
-        /@13  'NOTE'             @51  '  ISSUE'                         01630001
-         @60  '  BILL'           @70  'DAYS IN'                         01640001
-        /@1   'ACCTNO'           @13  '  NO'                            01650001
-         @18  'NAME'             @43  'PRODUCT'                         01660001
-         @51  '  DATE'           @60  '  DATE'                          01670001
-         @70  'ARREARS'          @87  'BALANCE'                         01680001
-         @99  'INSTALMENT PAID'                                         01690001
-        /@1   '----------------------------------------'                01700001
-         @41  '----------------------------------------'                01710001
-         @81  '----------------------------------------';               01720001
-   RETURN;                                                              01730001
-%MEND;                                                                  01740001
-                                                                        01750001
-*-------------------------------------*                                 01760001
-* OUTPUT FOR RPS                      *                                 01770001
-*-------------------------------------*;                                01780001
-PROC SORT DATA=LOANTEM2 OUT=LOANTEM2;                                   01790001
-  BY BRANCH CAT ACCTNO;                                                 01800001
-RUN;                                                                    01810001
-                                                                        01820001
-DATA _NULL_;                                                            01830001
-  SET LOANTEM2 END=LAST;                                                01840001
-  BY BRANCH CAT;                                                        01850001
-  FILE OUTHP;                                                           01860001
-  %PRNRPT;                                                              01870001
-RUN;                                                                    01880001
-                                                                        01890001
+*+---------------------------------------------------------------+
+ |  THIS PART IS FOR HP PRODUCT CODE 983 & 993                   |
+ +---------------------------------------------------------------+;
+DATA LOAN1;
+  FORMAT  CATGY  $10.;
+  SET BNM.LOANTEMP;
+  IF PRODUCT IN (983,993,678,679,698,699);
+  IF BORSTAT NE 'E';
+  SELECT(BORSTAT);
+     WHEN ('F') CATGY = 'DEFICIT';
+     WHEN ('I') CATGY = 'IRREGULAR';
+     WHEN ('R') CATGY = 'REPO';
+     WHEN ('T') CATGY = 'TOT LOSS';
+     WHEN ('E') CATGY = 'B.STATUS=E';
+     OTHERWISE CATGY = 'NON REPO';
+  END;
+  * BALANCE = SUM(BALANCE, FEEDUE);
+RUN;
+PROC SORT DATA=LOAN1; BY BRANCH; RUN;
+
+DATA LOAN1;
+  MERGE LOAN1(IN=PRESENT) BRHDATA;
+  BY BRANCH;
+  IF PRESENT=1 THEN OUTPUT LOAN1;
+RUN;
+PROC SORT DATA=LOAN1;BY ACCTNO NOTENO; RUN;
+*;
+DATA LNNOTE(KEEP=ACCTNO NOTENO MODELDES);
+  SET LOAN.LNNOTE;
+RUN;
+PROC SORT DATA=LNNOTE; BY ACCTNO NOTENO; RUN;
+*;
+DATA LOAN1;
+  MERGE LOAN1(IN=A) LNNOTE(IN=B); BY ACCTNO NOTENO;
+  IF A;
+RUN;
+
+*-------------------------------------*
+* MERGER WITH HARD CODE DATA          *
+*-------------------------------------*;
+PROC SORT DATA=LOAN1; BY ACCTNO; RUN;
+PROC SORT DATA=WOFF.HPWOFF OUT=HPWOFF; BY ACCTNO; RUN;
+
+DATA LOAN1;
+  MERGE LOAN1(IN=A) HPWOFF;
+  BY ACCTNO;
+  TOTWOFF = SUM(SPALLOW, IIS);
+  IF CAPBAL > 0 THEN TOTWOFF = CAPBAL; /* WEF Q3-2014 REPLACE IIS/SP */
+  CAC = PUT(BRANCH,CACNAME.);
+  BRABBR = PUT(BRANCH,BRCHCD.);
+  IF A;
+RUN;
+
+*-------------------------------------*
+* REPORT FORMAT                       *
+*-------------------------------------*;
+%MACRO PRNRPT;
+  IF _N_=1 THEN DO;
+     TOTBRBAL=0;
+     TOTBRSA=0;
+     TOTBRIIS=0;
+     TOTBRWOF=0;
+     TOTBRAC=0;
+  END;
+
+  IF FIRST.BRANCH THEN DO;
+     PAGECNT=0;
+     BRBAL=0;
+     BRSA=0;
+     BRIIS=0;
+     BRWOFF=0;
+     BRAC=0;
+     LINK NEWPAGE;
+  END;
+
+  IF FIRST.CATGY THEN DO;
+     PAGECNT=0;
+     BRBAL=0;
+     BRSA=0;
+     BRIIS=0;
+     BRWOFF=0;
+     BRAC=0;
+     IF NOT FIRST.BRANCH THEN DO;
+        LINK NEWPAGE;
+     END;
+  END;
+
+  PUT  @1   ACCTNO              @12  NOTENO
+       @18  NAME $24.           @43  ISSDTE DDMMYY8.
+       @52  DAYDIFF  5.         @58  BALANCE 12.2
+       @71  WOFFDT              @80  SPALLOW 10.2
+       @91  IIS 10.2            @102 TOTWOFF 12.2
+       @115  LASTRAN   DDMMYY8. @124 LSTTRNCD $3.
+       @128  MODELDES  $6.;
+
+  LINECNT + 1;
+  BRBAL + BALANCE;
+  BRSA + SPALLOW;
+  BRIIS + IIS;
+  BRWOFF + TOTWOFF;
+  BRAC + 1;
+  TOTBRBAL + BALANCE;
+  TOTBRSA + SPALLOW;
+  TOTBRIIS + IIS;
+  TOTBRWOF + TOTWOFF;
+  TOTBRAC + 1;
+
+  IF LINECNT > 56 THEN DO;
+     LINK NEWPAGE;
+  END;
+
+  IF LAST.CATGY THEN DO;
+     PUT  @41  91*'-';
+     PUT  @1   'CATEGORY TOTAL'     @29   'NO OF A/C : '
+          @43   BRAC   8.           @59   BRBAL 12.2
+          @82   BRSA   10.2         @93   BRIIS 10.2
+          @107  BRWOFF 12.2;
+     PUT  @41  91*'-';
+     PUT;
+  END;
+
+  IF LAST.BRANCH  THEN DO;
+     PUT  @1   'BRANCH TOTAL'          @29  'NO OF A/C : '
+          @41   TOTBRAC   10.          @59  TOTBRBAL 12.2
+          @82   TOTBRSA   10.2         @93  TOTBRIIS 10.2
+          @107  TOTBRWOF  12.2;
+     PUT  @41  91*'-';
+     PUT;
+     TOTBRBAL = 0;
+     TOTBRSA = 0;
+     TOTBRIIS = 0;
+     TOTBRWOF = 0;
+     TOTBRAC = 0;
+  END;
+  RETURN;
+
+  NEWPAGE:
+    PUT _PAGE_;
+    PAGECNT+1;
+    LINECNT=6;
+    PUT @1   'PROGRAM-ID : LNICDW10 - BRANCH : ' BRANCH  3.
+        @38  '(' BRABBR $3. ')'
+        @45  'P U B L I C   B A N K   B E R H A D'
+        @110 'PAGE NO.: ' PAGECNT;
+    PUT @040 'WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) '
+              CATGY   $10. " AS AT " "&RDATE";
+    PUT @1   ' ';
+    PUT @12  'NOTE                           ISSUE'
+        @71  'WRITTEN   SPECIFIC  INT.IN     TOT.WOFF'
+        @115 'LASTTRAN TRN  AKPK';
+    PUT @01  'ACCTNO     NUM   NAME                     DATE'
+        @52  'DAYS    BALANCE    -OFF DT   ALLOW(A)'
+        @091 'SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG';
+    PUT @1   134*'-';
+  RETURN;
+%MEND;
+
+*-------------------------------------*
+* OUTPUT FOR RPS                      *
+*-------------------------------------*;
+PROC SORT DATA=LOAN1 OUT=LOAN2;
+  BY BRANCH CATGY DESCENDING BALANCE;
+RUN;
+
+DATA _NULL_;
+  SET LOAN2 END=LAST;
+  BY BRANCH CATGY;
+  FILE OUTWOFF;
+  %PRNRPT;
+RUN;
+
+*-------------------------------------*
+* DETAIL REPORT FOR NON CAC BRANCH
+*-------------------------------------*;
+PROC SORT DATA=LOAN1 OUT=LOAN2;
+  WHERE SUBSTR(CAC,1,3) = 'NON';
+  BY BRANCH CATGY DESCENDING BALANCE;
+
+DATA _NULL_;
+  SET LOAN2 END=LAST;
+  BY BRANCH CATGY;
+  FILE PRINT;
+  %PRNRPT;
+RUN;
+
+*-------------------------------------*
+* SUMMARY REPORT
+*-------------------------------------*;
+PROC SORT DATA=LOAN1 OUT=LOAN2;
+   BY CAC;
+
+PROC TABULATE DATA=LOAN2 MISSING;
+   BY CAC;
+   CLASS BRABBR CATGY;
+   VAR BALANCE;
+   TABLE BRABBR=' ' ALL='TOTAL',
+         (CATGY=' ' ALL='TOTAL')*
+         (BALANCE=' ')*
+         (N='NO.OF A/C'*F=COMMA6. SUM='AMOUNT(RM)'*F=COMMA15.2)
+         / BOX='BRANCH' RTS=7;
+   TITLE1 'REPORT NO : LNICDW10';
+   TITLE2 'PUBLIC BANK BERHAD';
+   TITLE3 'SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)'
+          ' AS AT' &RDATE ;
+   TITLE4;
+RUN;
+
+PROC DATASETS LIB=WORK NOLIST; DELETE LOAN1 LOAN2; RUN;
