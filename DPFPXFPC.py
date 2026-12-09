@@ -1,358 +1,300 @@
 #!/usr/bin/env python3
 """
-Program : LNCCDQ10
-Date    : 31.07.01
-Function: Details for NPL accounts for CCD PFB (a monthly report)
-Modify  : 22 FEB 2006 ESMR 2005-610
+Program: EIFMNPLP - NPL Report Generation Job
+Job: JOB02042
+Purpose: Orchestrates NPL report generation in the SAME ORDER and with the
+         SAME active/inactive steps as the original SAS/JCL stream.
 
-Follows the SAS original, including its quirks:
-  * LOAN step uses two separate IF ... THEN OUTPUT statements, so a row that
-    meets BOTH conditions is output TWICE (no ELSE).
-  * BORSTAT = 'F' sets ARREAR2 = 15 BEFORE the ARREARS label is looked up.
-  * CAT A / B / C are three separate OUTPUTs (380/381 appear in both A and B).
-  * FIRST./LAST. are hierarchical (CAT > BRANCH > ARREAR2).
-  * PAGECNT is reset to 0 at FIRST.BRANCH even after FIRST.CAT already
-    printed page 1 (so the next page in that branch prints PAGE NO.: 1 again).
-  * LINECNT is only incremented for detail (+4) and SUBTOTAL (+4) blocks,
-    NOT for BRANCH TOTAL / GRAND TOTAL; the page-break check comes AFTER the
-    detail lines are written.
-  * TOTALCAP is never reset at LAST.CAT (only TOTAL is).
-  * Every PUT uses the exact @column positions of the SAS program.
+Original SAS flow (active steps only):
+    DATA REPTDATE                       (derive NOWK/RDATE/REPTYEAR/REPTMON/REPTDAY)
+    /* %INC PGM(LNCCD006) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDN10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+    /* %INC PGM(LNCCDR10) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDQ10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+    %INC PGM(LNCCDW10)                  <-- ACTIVE
+    PROC DATASETS LIB=WORK KILL
+
+Original JCL flow:
+    DELETE/CREATE IIS.RPS, SP1.RPS, SP2.RPS   (LRECL=134)
+    EIFMNPP1  (NPL6 = NPL.HP.SASDATA -> IIS/SP1/SP2 RPS)
+    DELETE/CREATE IIS.CAC   ; EIFMNPP2 (IIS.RPS     -> IIS.CAC)
+    DELETE/CREATE SP1.CAC   ; EIFMNPP3 (SP1.RPS     -> SP1.CAC)
+    DELETE/CREATE SP2.CAC   ; EIFMNPP4 (SP2.RPS     -> SP2.CAC)
+    DELETE/CREATE ARREARS.CAC; EIFMNPP5 (ARREARS.RPS -> ARREARS.CAC)
+    DELETE/CREATE WOFFHP.CAC; EIFMNPP6 (WOFFHP.RPS  -> WOFFHP.CAC)
+    DELETE/CREATE HP.CAC    ; EIFMNPP7 (HP.RPS      -> HP.CAC)
+
+Notes:
+  * LNCCD006 and LNCCDR10 are intentionally NOT executed (commented out in SAS).
+  * LOAN.REPTDATE is NOT read. REPTDATE = today - timedelta(days=1).
+  * PREPTDTE is a Python-only helper passed to LNCCDQ10; it is not in SAS.
 """
 
-from datetime import date, datetime
-from pathlib import Path
+import os
+import sys
+from datetime import datetime, date, timedelta
 
-import polars as pl
+# --- Active subordinate programs (matches JCL SYSIN / %INC) -----------------
+import LNCCDN10
+import LNCCDQ10
+import LNCCDW10
+import EIFMNPP1
+import EIFMNPP2
+import EIFMNPP3
+import EIFMNPP4
+import EIFMNPP5
+import EIFMNPP6
+import EIFMNPP7
 
-# ----------------------------------------------------------------------------
+# --- Inactive programs: commented out in original SAS -----------------------
+# import LNCCD006   # /* %INC PGM(LNCCD006); ... */  -> NOT run
+# import LNCCDR10   # /* %INC PGM(LNCCDR10); ... */  -> NOT run
+
+
+# ============================================================================
 # CONFIGURATION
-# ----------------------------------------------------------------------------
-INPUT_PATH_LOANTEMP = "/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat"   # BNM.LOANTEMP
-INPUT_PATH_BRANCH = "/sasdata/rawdata/lookup/LKP_BRANCH"                # BRHFILE
-OUTPUT_PATH_ARREARS_RPS = "SAP_PBB_NPL_ARREARS_RPS.txt"                 # OUTFILE
-LRECL_RPS = 134                                                         # cc + 133
+# ============================================================================
 
-# &HPD (defined in PBBLNFMT)
-HPD_PRODUCTS = [380, 381, 700, 705, 720, 725, 128, 130, 131, 132]
+# RPS files (LRECL=134 in JCL)
+# IIS/SP1/SP2 are DELETEd + CREATEd by this job and written by EIFMNPP1.
+OUTPUT_PATH_IIS_RPS     = "SAP_PBB_NPL_IIS_RPS.txt"
+OUTPUT_PATH_SP1_RPS     = "SAP_PBB_NPL_SP1_RPS.txt"
+OUTPUT_PATH_SP2_RPS     = "SAP_PBB_NPL_SP2_RPS.txt"
+# ARREARS/WOFFHP/HP RPS are only read here (produced upstream, e.g. by LNCCDQ10/LNCCDW10).
+OUTPUT_PATH_ARREARS_RPS = "SAP_PBB_NPL_ARREARS_RPS.txt"
+OUTPUT_PATH_WOFFHP_RPS  = "SAP_PBB_NPL_WOFFHP_RPS.txt"
+OUTPUT_PATH_HP_RPS      = "SAP_PBB_NPL_HP_RPS.txt"
 
-# ARRCLASS. format (defined in PBBLNFMT)
-ARRCLASS_MAP = {1: 'CURRENT', 2: '1 MTH', 3: '2 MTHS', 4: '3 MTHS', 5: '4 MTHS',
-                6: '5 MTHS', 7: '6 MTHS', 8: '7 MTHS', 9: '8 MTHS', 10: '9-11 MTHS',
-                11: '1-<2 YRS', 12: '2-<3 YRS', 13: '3-<4 YRS', 14: '>4 YRS',
-                15: 'DEFICIT'}
-
-NPL_BORSTAT = ['R', 'I', 'T', 'F', 'Y']
-CAT_A_PRODUCTS = [380, 381, 700, 705, 720, 725]
-CAT_B_PRODUCTS = [380, 381]
-CAT_C_PRODUCTS = [128, 130, 131, 132]
-
-
-# ----------------------------------------------------------------------------
-# SAS FORMAT HELPERS
-# ----------------------------------------------------------------------------
-def _best(v):
-    """List-style numeric PUT (BEST12., left-aligned); missing -> '.'"""
-    if v is None:
-        return '.'
-    if isinstance(v, float):
-        if v != v:
-            return '.'
-        return str(int(v)) if v.is_integer() else f"{v:.10g}"
-    return str(v)
+# CAC files (LRECL=138 in JCL) - DELETEd + CREATEd before each EIFMNPP2..7
+OUTPUT_PATH_IIS_CAC     = "SAP_PBB_NPL_IIS_CAC.txt"
+OUTPUT_PATH_SP1_CAC     = "SAP_PBB_NPL_SP1_CAC.txt"
+OUTPUT_PATH_SP2_CAC     = "SAP_PBB_NPL_SP2_CAC.txt"
+OUTPUT_PATH_ARREARS_CAC = "SAP_PBB_NPL_ARREARS_CAC.txt"
+OUTPUT_PATH_WOFFHP_CAC  = "SAP_PBB_NPL_WOFFHP_CAC.txt"
+OUTPUT_PATH_HP_CAC      = "SAP_PBB_NPL_HP_CAC.txt"
 
 
-def _comma(v, width, dec=0):
-    """COMMAw.d (right-aligned); missing -> '.'"""
-    if v is None or (isinstance(v, float) and v != v):
-        return '.'.rjust(width)
-    return f"{v:,.{dec}f}".rjust(width)
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
 
-
-def _ddmmyy8(v):
-    """DDMMYY8. (dd/mm/yy); missing -> '.' right-aligned"""
-    if v is None:
-        return '.'.rjust(8)
-    return f"{v:%d/%m/%y}"
-
-
-def _str(v):
-    return '' if v is None else str(v)
-
-
-def _to_date(v):
-    return v.date() if isinstance(v, datetime) else v
-
-
-class LineBuf:
-    """Builds one print line using SAS-style @column pointers (1-based)."""
-
-    def __init__(self):
-        self.buf = [' '] * (LRECL_RPS - 1)
-
-    def put(self, col, text):
-        for i, ch in enumerate(str(text)):
-            idx = col - 1 + i
-            if 0 <= idx < len(self.buf):
-                self.buf[idx] = ch
-        return self
-
-    def text(self):
-        return ''.join(self.buf)
-
-
-# ----------------------------------------------------------------------------
-# INPUT HELPERS
-# ----------------------------------------------------------------------------
-def read_brhdata(path):
+def get_report_date_info():
     """
-    DATA BRHDATA; INFILE BRHFILE LRECL=80;
-       INPUT @2 BRANCH 3.  @6 BRHCODE $3.;
-    (If the lookup is actually a parquet file it is read as such.)
+    Equivalent to the DATA REPTDATE step.
+    LOAN.REPTDATE is replaced by: today - timedelta(days=1).
     """
-    with open(path, 'rb') as fh:
-        magic = fh.read(4)
-    if magic == b'PAR1':
-        df = pl.read_parquet(path).select(['BRANCH', 'BRHCODE'])
+    reptdate = datetime.combine(date.today() - timedelta(days=1),
+                                datetime.min.time())
+
+    day = reptdate.day
+
+    # ---- SELECT(DAY(REPTDATE)) ------------------------------------------
+    if day == 8:
+        wk = '1'
+    elif day == 15:
+        wk = '2'
+    elif day == 22:
+        wk = '3'
     else:
-        rows = []
-        with open(path, 'r', errors='replace') as fh:
-            for line in fh:
-                line = line.rstrip('\r\n').ljust(80)
-                b = line[1:4].strip()                     # @2  BRANCH 3.
-                if not b:
-                    continue
-                try:
-                    rows.append((int(b), line[5:8]))      # @6  BRHCODE $3.
-                except ValueError:
-                    continue
-        df = pl.DataFrame({'BRANCH': [r[0] for r in rows],
-                           'BRHCODE': [r[1] for r in rows]},
-                          schema={'BRANCH': pl.Int64, 'BRHCODE': pl.Utf8})
-    # PROC SORT BY BRANCH; MERGE keeps the last BRHDATA values per BRANCH
-    return df.unique(subset=['BRANCH'], keep='last', maintain_order=True)
+        wk = '4'
+
+    # ---- PREPTDTE: first day of PREVIOUS month (Python-only helper) ------
+    if reptdate.month == 1:
+        pmth, pyear = 12, reptdate.year - 1
+    else:
+        pmth, pyear = reptdate.month - 1, reptdate.year
+    preptdte = datetime(pyear, pmth, 1)
+
+    # ---- CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.)) -------------------
+    # DDMMYY8. => dd/mm/yy  (e.g. 08/03/24)
+    rdate = f"{reptdate.day:02d}/{reptdate.month:02d}/{str(reptdate.year)[2:]}"
+
+    return {
+        'NOWK':      wk,                                  # CALL SYMPUT('NOWK')
+        'RDATE':     rdate,                               # CALL SYMPUT('RDATE')
+        'REPTYEAR':  f"{reptdate.year:04d}",              # CALL SYMPUT('REPTYEAR')
+        'REPTMON':   f"{reptdate.month:02d}",             # CALL SYMPUT('REPTMON')
+        'REPTDAY':   f"{reptdate.day:02d}",               # CALL SYMPUT('REPTDAY')
+        'REPTDATE':  reptdate,
+        'PREPTDTE':  preptdte,
+    }
 
 
-def _derive_preptdte(rdate):
-    """First day of the previous month (only used if PREPTDTE not supplied)."""
-    d = datetime.strptime(rdate, "%d/%m/%y")
-    if d.month == 1:
-        return datetime(d.year - 1, 12, 1)
-    return datetime(d.year, d.month - 1, 1)
+def _kill_work_like_sas():
+    """
+    Placeholder for 'PROC DATASETS LIB=WORK KILL NOLIST; RUN;'
+    Each SAS step drops its WORK datasets before the next step.
+    If your Python modules keep intermediate dataframes in module globals,
+    reset them here.  Safe no-op otherwise.
+    """
+    # e.g. LNCCDN10.reset(); LNCCDQ10.reset(); ...
+    return
 
 
-# ----------------------------------------------------------------------------
-# MAIN PROCESS
-# ----------------------------------------------------------------------------
-def process_lnccdq10(rdate, preptdte=None, output_path=OUTPUT_PATH_ARREARS_RPS):
+def _jcl_delete(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(MOD,DELETE,DELETE) -> delete if exists."""
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _jcl_create(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(NEW,CATLG,DELETE) -> new empty file."""
+    open(path, "w").close()
+
+
+def _jcl_delete_create(*paths):
+    """DELETE step followed by CREATE step for each dataset."""
+    for p in paths:
+        _jcl_delete(p)
+    for p in paths:
+        _jcl_create(p)
+
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+def main():
+    print("\n" + "=" * 80)
+    print("EIFMNPLP - NPL REPORT GENERATION JOB")
+    print("JOB02042")
     print("=" * 80)
-    print("LNCCDQ10 - NPL Accounts (3+ months) Report")
-    print("=" * 80)
+    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print()
 
-    if preptdte is None:
-        preptdte = _derive_preptdte(rdate)
-    prept_date = _to_date(preptdte)
+    try:
+        # --------------------------------------------------------------
+        # DATA REPTDATE  (REPTDATE = today - 1 day)
+        # --------------------------------------------------------------
+        print("Initializing report parameters (REPTDATE = today - 1 day)...")
+        mv       = get_report_date_info()
+        rdate    = mv['RDATE']
+        preptdte = mv['PREPTDTE']
+        print(f"Report Date : {rdate}  (REPTYEAR={mv['REPTYEAR']} "
+              f"REPTMON={mv['REPTMON']} REPTDAY={mv['REPTDAY']})")
+        print(f"Report Week : {mv['NOWK']}")
+        print()
 
-    loantemp_df = pl.read_parquet(INPUT_PATH_LOANTEMP)
-    brh_df = read_brhdata(INPUT_PATH_BRANCH)
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCD006); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCD006.process_lnccd006(rdate)   # DO NOT CALL
 
-    # ISSDTE may be stored as datetime; compare as date
-    if loantemp_df.schema['ISSDTE'] == pl.Datetime:
-        loantemp_df = loantemp_df.with_columns(pl.col('ISSDTE').cast(pl.Date))
+        # --------------------------------------------------------------
+        # LOANS IN NPL REPORT - BY CAC
+        # %INC PGM(LNCCDN10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDN10 - Loans in NPL Report by CAC")
+        print("=" * 80)
+        LNCCDN10.process_lnccdn10(rdate)
+        _kill_work_like_sas()
+        print()
 
-    # PROC SORT DATA=BNM.LOANTEMP OUT=LNTEMP;
-    #   WHERE BALANCE > 0 AND BORSTAT NE 'Z' AND PRODUCT IN &HPD;
-    # (missing BORSTAT is blank in SAS, so NE 'Z' is TRUE for it)
-    df = loantemp_df.with_columns(pl.col('BORSTAT').cast(pl.Utf8).fill_null(''))
-    df = df.filter(
-        (pl.col('BALANCE') > 0).fill_null(False)
-        & (pl.col('BORSTAT') != 'Z')
-        & pl.col('PRODUCT').is_in(HPD_PRODUCTS)
-    )
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCDR10); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCDR10.process_lnccdr10(rdate)   # DO NOT CALL
 
-    # DATA LNTEMP; MERGE LNTEMP(IN=PRESENT) BRHDATA; BY BRANCH; IF PRESENT
-    # -> left join (rows without a BRHDATA match are kept, BRHCODE blank)
-    brh_df = brh_df.with_columns(pl.col('BRANCH').cast(df.schema['BRANCH']))
-    df = df.with_row_index('_ROW')
-    df = df.join(brh_df, on='BRANCH', how='left').sort('_ROW', maintain_order=True)
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT
+        # %INC PGM(LNCCDQ10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDQ10 - Monthly Detail Listing for NPL 3 Months & Above")
+        print("=" * 80)
+        LNCCDQ10.process_lnccdq10(rdate, preptdte, OUTPUT_PATH_ARREARS_RPS)
+        _kill_work_like_sas()
+        print()
 
-    # DATA LOAN;  two independent IF ... THEN OUTPUT  (a row can be output twice)
-    cond1 = (
-        (pl.col('ARREAR2') >= 3).fill_null(False)
-        | pl.col('BORSTAT').is_in(NPL_BORSTAT)
-    )
-    cond2 = (
-        (pl.col('ISSDTE') >= pl.lit(prept_date)).fill_null(False)
-        & (pl.col('DAYDIFF') >= 8).fill_null(False)
-    )
-    loan = pl.concat([
-        df.filter(cond1).with_columns(pl.lit(0).alias('_COPY')),
-        df.filter(cond2).with_columns(pl.lit(1).alias('_COPY')),
-    ]).sort(['_ROW', '_COPY'], maintain_order=True)
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT
+        # %INC PGM(LNCCDW10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDW10 - Monthly Detail Listing for Written Off HP")
+        print("=" * 80)
+        LNCCDW10.process_lnccdw10(rdate)
+        _kill_work_like_sas()
+        print()
 
-    # DATA LOAN1;  IF BORSTAT='F' THEN ARREAR2=15;  then CAT A / B / C outputs
-    loan = loan.with_columns(
-        pl.when(pl.col('BORSTAT') == 'F').then(pl.lit(15))
-        .otherwise(pl.col('ARREAR2')).alias('ARREAR2')
-    )
-    parts = [
-        loan.filter(pl.col('PRODUCT').is_in(CAT_A_PRODUCTS)).with_columns(
-            pl.lit('A').alias('CAT'), pl.lit('HP DIRECT(CONV) ').alias('TYPE'),
-            pl.lit(0).alias('_CATSEQ')),
-        loan.filter(pl.col('PRODUCT').is_in(CAT_B_PRODUCTS)).with_columns(
-            pl.lit('B').alias('CAT'), pl.lit('HP (380,381) ').alias('TYPE'),
-            pl.lit(1).alias('_CATSEQ')),
-        loan.filter(pl.col('PRODUCT').is_in(CAT_C_PRODUCTS)).with_columns(
-            pl.lit('C').alias('CAT'), pl.lit('AITAB ').alias('TYPE'),
-            pl.lit(2).alias('_CATSEQ')),
-    ]
-    loan1 = pl.concat(parts).sort(['_ROW', '_COPY', '_CATSEQ'], maintain_order=True)
+        # /* PROC DATASETS LIB=BNM NOLIST; DELETE LOANTEMP; RUN; */ -> COMMENTED OUT
 
-    # PROC SORT DATA=LOAN1 OUT=LOAN1; BY CAT BRANCH ARREAR2 DAYDIFF;
-    loan1 = loan1.sort(['CAT', 'BRANCH', 'ARREAR2', 'DAYDIFF'], maintain_order=True)
+        # --------------------------------------------------------------
+        # JCL: DELETE / CREATE IIS.RPS, SP1.RPS, SP2.RPS (LRECL=134)
+        # JCL: EIFMNPP1 - PRINT IIS, SP1, SP2 INTO RPS TEXT FILES
+        #      NPL6 = SAP.PBB.NPL.HP.SASDATA (read inside EIFMNPP1)
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: EIFMNPP1 - Write IIS / SP1 / SP2 in RPS format")
+        print("=" * 80)
+        _jcl_delete_create(OUTPUT_PATH_IIS_RPS,
+                           OUTPUT_PATH_SP1_RPS,
+                           OUTPUT_PATH_SP2_RPS)
+        EIFMNPP1.process_eifmnpp1(
+            rdate          = rdate,
+            output_iis_rps = OUTPUT_PATH_IIS_RPS,
+            output_sp1_rps = OUTPUT_PATH_SP1_RPS,
+            output_sp2_rps = OUTPUT_PATH_SP2_RPS,
+        )
+        print()
 
-    rows = loan1.to_dicts()
-    for r in rows:                      # ARREARS = PUT(ARREAR2, ARRCLASS.)
-        a2 = r['ARREAR2']
-        r['ARREARS'] = ARRCLASS_MAP.get(int(a2), _best(a2)) if a2 is not None else '.'
+        # --------------------------------------------------------------
+        # EIFMNPP2..EIFMNPP7: each is its own JCL block:
+        #   DELETE <x>.CAC -> CREATE <x>.CAC (LRECL=138) -> run SAS step
+        # (CAC911..CAC916 are temp datasets, DISP=(NEW,DELETE,DELETE),
+        #  handled inside each EIFMNPPn module.)
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEPS: EIFMNPP2..7 - Convert RPS to CAC format")
+        print("=" * 80)
 
-    # DATA _NULL_; ... FILE OUTFILE;   (empty input -> empty output file)
-    with open(output_path, 'w') as f:
-        if rows:
-            generate_report_output(f, rows, rdate)
-        else:
-            print("No records found for LNCCDQ10")
+        print("  EIFMNPP2 - IIS     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_IIS_CAC)
+        EIFMNPP2.process_eifmnpp2(OUTPUT_PATH_IIS_RPS,     OUTPUT_PATH_IIS_CAC)
 
-    print(f"Generated: {output_path}")
-    print("LNCCDQ10 processing complete")
+        print("  EIFMNPP3 - SP1     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP1_CAC)
+        EIFMNPP3.process_eifmnpp3(OUTPUT_PATH_SP1_RPS,     OUTPUT_PATH_SP1_CAC)
 
+        print("  EIFMNPP4 - SP2     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP2_CAC)
+        EIFMNPP4.process_eifmnpp4(OUTPUT_PATH_SP2_RPS,     OUTPUT_PATH_SP2_CAC)
 
-# ----------------------------------------------------------------------------
-# REPORT (DATA _NULL_ step)
-# ----------------------------------------------------------------------------
-def generate_report_output(f, rows, rdate):
-    n = len(rows)
+        print("  EIFMNPP5 - ARREARS -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_ARREARS_CAC)
+        EIFMNPP5.process_eifmnpp5(OUTPUT_PATH_ARREARS_RPS, OUTPUT_PATH_ARREARS_CAC)
 
-    # retained variables
-    total = 0.0
-    totalcap = 0.0
-    pagecnt = 0
-    linecnt = 0
-    brharr = brhamt = brhcap = brhcapb = 0.0
-    sep_line = (LineBuf().put(41, '-' * 40).put(81, '-' * 40)
-                .put(121, '-' * 10).text())
+        print("  EIFMNPP6 - WOFFHP  -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_WOFFHP_CAC)
+        EIFMNPP6.process_eifmnpp6(OUTPUT_PATH_WOFFHP_RPS,  OUTPUT_PATH_WOFFHP_CAC)
 
-    def out(text='', cc=' '):
-        f.write(cc + text.ljust(LRECL_RPS - 1)[:LRECL_RPS - 1] + '\n')
+        print("  EIFMNPP7 - HP      -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_HP_CAC)
+        EIFMNPP7.process_eifmnpp7(OUTPUT_PATH_HP_RPS,      OUTPUT_PATH_HP_CAC)
 
-    def newpage(row):                                    # NEWPAGE:
-        nonlocal pagecnt, linecnt
-        # PUT _PAGE_;
-        pagecnt += 1
-        linecnt = 6
-        out(LineBuf().put(1, 'PROGRAM-ID : LNCCDQ10 - BRANCH : ')
-            .put(34, _comma(row['BRANCH'], 3))                 # BRANCH 3.
-            .put(43, 'P U B L I C   B A N K   B E R H A D')
-            .put(118, 'PAGE NO.: ' + str(pagecnt)).text(), '1')
-        out(LineBuf().put(39, _str(row['TYPE'])
-                          + '2 MTHS & ABOVE AND NEW A/C WITH ARREAR '
-                          + 'AS AT ' + rdate).text())
-        out()
-        out(LineBuf().put(1, 'BRH').put(5, 'ACCTNO').put(16, 'NAME')
-            .put(40, 'NOTENO').put(50, 'PRODUCT').put(59, 'BORSTAT')
-            .put(68, 'ISSUE DT').put(78, 'DAYS').put(84, 'ARREARS')
-            .put(108, 'BALANCE').put(116, 'NO ISTL').put(127, 'DELQ').text())
-        out(LineBuf().put(5, 'LST TR DT').put(16, 'MAT. DATE')
-            .put(36, 'LST TR AMT').put(49, 'ISTL AMT')
-            .put(69, 'COLLATERAL DESCRIPTION').put(116, '   PAID')
-            .put(127, 'CODE').text())
-        out(LineBuf().put(35, 'CAPCLOSE').text())
-        out(LineBuf().put(1, '-' * 40).put(41, '-' * 40).put(81, '-' * 40)
-            .put(121, '-' * 10).text())
+        print()
 
-    for idx, row in enumerate(rows):
-        prev = rows[idx - 1] if idx > 0 else None
-        nxt = rows[idx + 1] if idx < n - 1 else None
+        # --------------------------------------------------------------
+        # Done
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("JOB COMPLETED SUCCESSFULLY")
+        print("=" * 80)
+        print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print("Outputs: RPS (LRECL=134) + CAC (LRECL=138) files as per JCL.")
 
-        # hierarchical FIRST. / LAST. flags for BY CAT BRANCH ARREAR2 DAYDIFF
-        first_cat = prev is None or prev['CAT'] != row['CAT']
-        first_branch = first_cat or prev['BRANCH'] != row['BRANCH']
-        first_arrear2 = first_branch or prev['ARREAR2'] != row['ARREAR2']
-        last_cat = nxt is None or nxt['CAT'] != row['CAT']
-        last_branch = last_cat or nxt['BRANCH'] != row['BRANCH']
-        last_arrear2 = last_branch or nxt['ARREAR2'] != row['ARREAR2']
-
-        if first_cat:
-            pagecnt = 0
-            brharr = brhamt = brhcap = brhcapb = 0.0
-            newpage(row)
-
-        if first_branch:
-            pagecnt = 0
-            brhamt = brhcapb = 0.0
-            if not first_cat:
-                newpage(row)
-
-        if first_arrear2:
-            brharr = brhcap = 0.0
-
-        # detail: 4 PUT statements
-        out(LineBuf().put(1, _str(row.get('BRHCODE')))
-            .put(5, _best(row['ACCTNO'])).put(16, _str(row.get('NAME')))
-            .put(41, _best(row.get('NOTENO'))).put(54, _best(row['PRODUCT']))
-            .put(59, _str(row.get('BORSTAT')))
-            .put(68, _ddmmyy8(_to_date(row.get('ISSDTE'))))
-            .put(79, _best(row.get('DAYDIFF'))).put(84, row['ARREARS'])
-            .put(98, _comma(row.get('BALANCE'), 17, 2))
-            .put(116, _comma(row.get('NOISTLPD'), 7, 0))
-            .put(127, _str(row.get('DELQCD'))[:5]).text())
-        out(LineBuf().put(5, _ddmmyy8(_to_date(row.get('LASTRAN'))))
-            .put(16, _ddmmyy8(_to_date(row.get('MATURDT'))))
-            .put(29, _comma(row.get('LSTTRNAM'), 17, 2))
-            .put(46, _comma(row.get('PAYAMT'), 11, 2))
-            .put(59, _str(row.get('COLLDESC'))).text())
-        out(LineBuf().put(35, _comma(row.get('CAP'), 16, 2)).text())
-        out(' ')
-        linecnt += 4
-
-        balance = row.get('BALANCE') or 0.0       # SUM statements ignore missing
-        cap = row.get('CAP') or 0.0
-        brharr += balance
-        brhamt += balance
-        brhcap += cap
-        brhcapb += cap
-        totalcap += cap
-        total += balance
-
-        if linecnt > 56:
-            newpage(row)
-
-        if last_arrear2:
-            out(sep_line)
-            out(LineBuf().put(5, 'SUBTOTAL').put(35, _comma(brhcap, 16, 2))
-                .put(100, _comma(brharr, 17, 2)).text())
-            out(sep_line)
-            out()
-            linecnt += 4
-
-        if linecnt > 56:
-            newpage(row)
-
-        if last_branch:
-            out(sep_line)
-            out(LineBuf().put(5, 'BRANCH TOTAL').put(35, _comma(brhcapb, 16, 2))
-                .put(100, _comma(brhamt, 17, 2)).text())
-            out(sep_line)
-            out()
-
-        if last_cat:
-            out(sep_line)
-            out(LineBuf().put(5, 'GRAND TOTAL').put(35, _comma(totalcap, 16, 2))
-                .put(100, _comma(total, 17, 2)).text())
-            out(sep_line)
-            out()
-            total = 0.0               # NOTE: TOTALCAP is NOT reset in the SAS
+    except Exception as e:
+        print("\n" + "=" * 80)
+        print("JOB FAILED")
+        print("=" * 80)
+        print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)          # mirrors JCL step ABEND
 
 
 if __name__ == "__main__":
-    process_lnccdq10("22/02/24", datetime(2024, 1, 1))
+    main()
