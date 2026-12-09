@@ -1,133 +1,360 @@
 #!/usr/bin/env python3
 """
-Program : EIFMNPP7
-Function: Convert the HP RPS print file to CAC format, split by CAC
-          (911 / 912 / 916 / 915 / 914 / 913), then combine into one CAC file.
+Program : LNCCDN10
+Function: Details for BORSTAT F/I/R & (S & NOTENO=98010) HP ONLY (a monthly report)
+Modify  : (ESMR) 2006-1048
 
 Follows the SAS original:
-  * page header    : any record with 'BRANCH :' in cols 27-34; branch in cols 36-38; NEWPAGE writes LINE1 only
-  * FILE statement : FILE OUTFIL01 runs at the top of every record; FILE OUTFILnn then switches by CAC
-  * combine step   : INFILE OUTFILnn FIRSTOBS=3 (skips the first 2 records of each
-                     CAC file); header 'E255' / 'P000PBBEDPPBBEDP' @133 'Bnnn' /
-                     'P000REPORT NO :  SANPLRPS REPORTS' is written once per CAC file
-                     that has data, in the order 911, 912, 916, 915, 914, 913.
-  * OUTFIL01-06 are temporary datasets (DISP=NEW,DELETE,DELETE) -> deleted at the end.
+  * LOANTEM2 : CAT A (F) / B (I) / C (R) for HP products; CAT E (S and NOTENO >= 98010).
+               The CAT E test is OUTSIDE the "ARREAR > 4 OR BORSTAT ..." IF in the SAS,
+               so it applies to every LOANTEMP row.  (CAT D, borstat T, is commented out.)
+               The outer IF is always true for A/B/C (BORSTAT F/I/R is itself in the OR),
+               so CENSUS9 does not change the output and is not computed.
+  * merge BRHDATA, then merge LNNOTE (ISSUEDT, ORGBAL, CURBAL) -> ISTLPAID, ISSDTE
+  * report  : %PRNRPT with the exact @column positions
+
+Output (OUTHP -> HP RPS, read back by EIFMNPP7): plain 134-byte records, NO
+carriage-control byte, so 'BRANCH :' sits in cols 27-34 and the branch in cols
+36-38 exactly as EIFMNPP7 expects.
+
+REPTDATE: the SAS gets &RDATE from the calling program; here it defaults to
+today - timedelta(days=1).
 """
 
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PBBELF import format_cacbrch      # PUT(BRCHNUM, CACBRCH.)   (PBBELF)  <- confirm name
+import polars as pl
+import pyreadstat
+
+from PBBELF import format_brchcd, format_cacname     # CACNAME. / BRCHCD. formats (PBBELF)
 
 # ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
 # ----------------------------------------------------------------------------
-INPUT_PATH_RPS = Path("SAP_PBB_NPL_HP_RPS.txt")          # INFIL01
-OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_HP_CAC.txt")        # OUTFIL0X
-OUTFIL01 = Path("SAP_PBB_NPL_CAC911.txt")    # CAC 911
-OUTFIL02 = Path("SAP_PBB_NPL_CAC912.txt")    # CAC 912
-OUTFIL03 = Path("SAP_PBB_NPL_CAC916.txt")    # CAC 916
-OUTFIL04 = Path("SAP_PBB_NPL_CAC915.txt")    # CAC 915
-OUTFIL05 = Path("SAP_PBB_NPL_CAC914.txt")    # CAC 914
-OUTFIL06 = Path("SAP_PBB_NPL_CAC913.txt")    # CAC 913
+INPUT_PATH_LOANTEMP = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")   # BNM.LOANTEMP
+INPUT_PATH_LNNOTE = Path("/sas/ln/dwh/enrichment/enrh_ln_note.sas7bdat")      # LOAN.LNNOTE
+INPUT_PATH_BRANCH = Path("/sasdata/rawdata/lookup/LKP_BRANCH")                # BRHFILE (text)
+OUTPUT_PATH_HP_RPS = Path("SAP_PBB_NPL_HP_RPS.txt")                           # OUTHP
+LRECL_RPS = 134
 
-LRECL_RPS = 134      # INFIL01  : RECFM=FB, LRECL=134
-LRECL_CAC = 138      # OUTFIL0x : RECFM=FB, LRECL=138
+# &HPD (defined in PBBLNFMT)
+HPD_PRODUCTS = [380, 381, 700, 705, 720, 725, 128, 130, 131, 132]
 
-# CAC code -> output file, in the order the SAS combine steps run
-CAC_FILES = [('911', OUTFIL01), ('912', OUTFIL02), ('916', OUTFIL03),
-             ('915', OUTFIL04), ('914', OUTFIL05), ('913', OUTFIL06)]
+SAS_EPOCH = date(1960, 1, 1)
 
 
-def _to_num(s):
-    """BRCHNUM = BRANCH  (character -> numeric; blank / non-numeric -> missing)"""
+# ----------------------------------------------------------------------------
+# INPUT HELPERS
+# ----------------------------------------------------------------------------
+def read_sas7bdat_pl(path):
+    """Read a .sas7bdat with pyreadstat; upper-case column names, trim trailing blanks."""
+    pdf, _meta = pyreadstat.read_sas7bdat(str(path), dates_as_pandas_datetime=True)
+    df = pl.from_pandas(pdf)
+    df = df.rename({c: c.upper() for c in df.columns})
+    str_cols = [c for c in df.columns if df.schema[c] == pl.Utf8]
+    if str_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
+    return df
+
+
+def sas_date_col(df, col):
+    """Make a column a polars Date (accepts SAS day numbers, datetime or date)."""
+    if col not in df.columns:
+        return df
+    dt = df.schema[col]
+    if dt.is_numeric():
+        expr = (pl.lit(SAS_EPOCH) + pl.duration(days=pl.col(col).cast(pl.Int64))).cast(pl.Date)
+    elif dt == pl.Datetime:
+        expr = pl.col(col).cast(pl.Date)
+    else:
+        return df
+    return df.with_columns(expr.alias(col))
+
+
+def read_brhdata(path):
+    """
+    DATA BRHDATA; INFILE BRHFILE LRECL=80;
+       INPUT @2 BRANCH 3.  @6 BRHCODE $3.;
+    """
+    rows = []
+    with open(path, 'r', errors='replace') as fh:
+        for line in fh:
+            line = line.rstrip('\r\n').ljust(80)
+            b = line[1:4].strip()
+            if not b:
+                continue
+            try:
+                rows.append((int(b), line[5:8]))
+            except ValueError:
+                continue
+    df = pl.DataFrame({'BRANCH': [r[0] for r in rows],
+                       'BRHCODE': [r[1] for r in rows]},
+                      schema={'BRANCH': pl.Int64, 'BRHCODE': pl.Utf8})
+    return df.unique(subset=['BRANCH'], keep='last', maintain_order=True)
+
+
+def sas_merge_left(left, right, by):
+    """
+    PROC SORT left BY <by>; DATA x; MERGE left(IN=A) right; BY <by>; IF A;
+    Overlapping non-key columns take the RIGHT value on matched rows.
+    """
+    left = left.sort(by, maintain_order=True).with_row_index('__R0')
+    right = right.with_columns(pl.lit(1).alias('__M'))
+    j = left.join(right, on=by, how='left', suffix='__R', coalesce=True)
+    j = j.sort('__R0', maintain_order=True)
+    for c in right.columns:
+        if c in by or c == '__M':
+            continue
+        rc = c + '__R'
+        if rc in j.columns:
+            j = j.with_columns(pl.when(pl.col('__M').is_not_null())
+                               .then(pl.col(rc)).otherwise(pl.col(c)).alias(c)).drop(rc)
+    return j.drop(['__M', '__R0'])
+
+
+# ----------------------------------------------------------------------------
+# SAS FORMAT HELPERS
+# ----------------------------------------------------------------------------
+def _best(v):
+    """List-style numeric PUT (BEST12., left-aligned); missing -> '.'"""
+    if v is None:
+        return '.'
+    if isinstance(v, float):
+        if v != v:
+            return '.'
+        return str(int(v)) if v.is_integer() else f"{v:.10g}"
+    return str(v)
+
+
+def _comma(v, width, dec=0):
+    """COMMAw.d (right-aligned); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return f"{v:,.{dec}f}".rjust(width)
+
+
+def _intw(v, width):
+    """w. format (right-aligned integer); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return str(int(round(v))).rjust(width)
+
+
+def _ddmmyy8(v):
+    """DDMMYY8. (dd/mm/yy); missing -> '.' right-aligned"""
+    if v is None:
+        return '.'.rjust(8)
+    return f"{v:%d/%m/%y}"
+
+
+def _str(v):
+    return '' if v is None else str(v)
+
+
+def _issdte_from_issuedt(v):
+    """ISSDTE = INPUT(SUBSTR(PUT(ISSUEDT,Z11.),1,8),MMDDYY8.)"""
+    if v is None or (isinstance(v, float) and v != v):
+        return None
     try:
-        return int(str(s).strip())
-    except ValueError:
+        s = f"{int(v):011d}"[:8]
+        return datetime.strptime(s, '%m%d%Y').date()
+    except (ValueError, TypeError):
         return None
 
 
-def _cacbrch(brchnum):
-    """CAC = PUT(BRCHNUM, CACBRCH.)"""
-    if brchnum is None:
-        return '000'
-    res = format_cacbrch(brchnum)
-    return str(res).strip() if res else '000'
+class LineBuf:
+    """Builds one print line using SAS-style @column pointers (1-based)."""
+
+    def __init__(self):
+        self.buf = [' '] * LRECL_RPS
+
+    def put(self, col, text):
+        for i, ch in enumerate(str(text)):
+            idx = col - 1 + i
+            if 0 <= idx < len(self.buf):
+                self.buf[idx] = ch
+        return self
+
+    def text(self):
+        return ''.join(self.buf)
 
 
-def _put(fh, text):
-    """PUT to a CAC file (FB, LRECL=138); nothing is written if no file is current."""
-    if fh is not None:
-        fh.write(text.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
-
-
-def process_eifmnpp7(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
+# ----------------------------------------------------------------------------
+# MAIN PROCESS
+# ----------------------------------------------------------------------------
+def process_lnccdn10(rdate=None, output_path=OUTPUT_PATH_HP_RPS):
     print("=" * 80)
-    print("EIFMNPP7 - Converting HP RPS to CAC Format")
+    print("LNCCDN10 - HP F/I/R/T & Restructured Report")
     print("=" * 80)
 
-    input_file, output_file = Path(input_file), Path(output_file)
+    if rdate is None:                                         # REPTDATE = timedelta - 1
+        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')
+    output_path = Path(output_path)
 
-    if input_file.exists():
-        with open(input_file, 'r', errors='replace') as inf:
-            lines = [ln.rstrip('\r\n') for ln in inf]
-    else:
-        print(f"Input file {input_file} not found - empty output.")
-        lines = []
+    brh = read_brhdata(INPUT_PATH_BRANCH)
+    lt = read_sas7bdat_pl(INPUT_PATH_LOANTEMP)
+    lt = sas_date_col(lt, 'BLDATE')
 
-    def rec(k):                                  # $CHAR134. (blank padded)
-        return lines[k].ljust(LRECL_RPS)[:LRECL_RPS]
+    # DATA LOANTEM2;  (each row yields at most one output)
+    hpd = pl.col('PRODUCT').is_in(HPD_PRODUCTS)
+    bs = pl.col('BORSTAT').cast(pl.Utf8)
+    cat = (pl.when(hpd & (bs == 'F')).then(pl.lit('A'))
+           .when(hpd & (bs == 'I')).then(pl.lit('B'))
+           .when(hpd & (bs == 'R')).then(pl.lit('C'))
+           .when(hpd & (bs == 'S') & (pl.col('NOTENO') >= 98010)).then(pl.lit('E'))
+           .otherwise(pl.lit(None, dtype=pl.Utf8)))
+    typ = (pl.when(hpd & (bs == 'F')).then(pl.lit('(DEFICIT)'))
+           .when(hpd & (bs == 'I')).then(pl.lit('(IRREGULAR)'))
+           .when(hpd & (bs == 'R')).then(pl.lit('(REPOSSESSED)'))
+           .when(hpd & (bs == 'S') & (pl.col('NOTENO') >= 98010)).then(pl.lit('RESTRUCTURED'))
+           .otherwise(pl.lit(None, dtype=pl.Utf8)))
+    df = lt.with_columns(cat.alias('CAT'), typ.alias('TYPE')).filter(pl.col('CAT').is_not_null())
 
-    # ------------------------------------------------------------------ DATA A
-    handles = {code: open(path, 'w') for code, path in CAC_FILES}   # DISP=NEW
-    brch, cacind, cac = '   ', 0, '000'          # RETAIN BRCH '   ' CACIND 0 CAC '000'
-    cur = handles['911']                           # current FILE
-    n = len(lines)
-    i = 0
-    try:
-        while i < n:
-            cur = handles['911']                     # FILE OUTFIL01;  (executes every iteration)
-            line1 = rec(i)
-            i += 1
-            brchtag = line1[26:34]                   # @27 BRCHTAG $8.
-            if brchtag == 'BRANCH :':
-                branch = line1[35:38]                    # INPUT @36 BRANCH $3.
-                brchnum = _to_num(branch)            # BRCHNUM = BRANCH
-                cac = _cacbrch(brchnum)              # CAC = PUT(BRCHNUM,CACBRCH.)
-                cacind = 0 if cac == '000' else 1
-                if cacind == 1:
-                    cur = handles.get(cac, cur)      # IF CAC = '9nn' THEN FILE OUTFILnn
-                    if brch != branch:
-                        brch = branch
-                    _put(cur, 'E255')
-                    _put(cur, 'P000REPORT NO :  SANPLRPS REPORTS')
-                    _put(cur, 'P001' + line1)        # LINK NEWPAGE (LINE1 only)
-            else:
-                cur = handles.get(cac, cur)          # IF CAC = '9nn' THEN FILE OUTFILnn
-                if cacind == 1:
-                    _put(cur, 'P001' + line1)        # INPUT; PUT @1 'P001' @5 _INFILE_
-    finally:
-        for fh in handles.values():
-            fh.close()
+    if df.height == 0:
+        print("No records found for LNCCDN10")
+        output_path.write_text('')
+        return
 
-    # ------------------------------------------------------- combine (DATA _NULL_)
-    with open(output_file, 'w') as out:          # OUTFIL0X: freshly created, DISP=MOD
-        for code, path in CAC_FILES:
-            with open(path, 'r') as fin:
-                recs = [ln.rstrip('\n') for ln in fin]
-            data = recs[2:]                      # FIRSTOBS=3
-            if data:                             # IF _N_ = 1 only when a record is read
-                out.write('E255'.ljust(LRECL_CAC) + '\n')
-                out.write(('P000PBBEDPPBBEDP'.ljust(132) + 'B' + code).ljust(LRECL_CAC) + '\n')
-                out.write('P000REPORT NO :  SANPLRPS REPORTS'.ljust(LRECL_CAC) + '\n')
-                for r in data:
-                    out.write(r.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
+    # PROC SORT BY BRANCH; MERGE LOANTEM2(IN=PRESENT) BRHDATA; IF PRESENT
+    brh = brh.with_columns(pl.col('BRANCH').cast(df.schema['BRANCH']))
+    df = sas_merge_left(df, brh, ['BRANCH'])
 
-    for _code, path in CAC_FILES:                # DISP=(NEW,DELETE,DELETE)
-        path.unlink(missing_ok=True)
+    # MERGER WITH HARD CODE DATA: PROC SORT LOAN.LNNOTE (KEEP=...), MERGE BY ACCTNO NOTENO
+    lnnote = read_sas7bdat_pl(INPUT_PATH_LNNOTE)
+    keep = [c for c in ('ACCTNO', 'NOTENO', 'ISSUEDT', 'ORGBAL', 'CURBAL') if c in lnnote.columns]
+    lnnote = lnnote.select(keep)
+    df = sas_merge_left(df, lnnote, ['ACCTNO', 'NOTENO'])
+    for c in ('ORGBAL', 'CURBAL'):
+        if c not in df.columns:
+            df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
 
-    print(f"Generated: {output_file}")
-    print("EIFMNPP7 processing complete")
+    # ISTLPAID = (ORGBAL - CURBAL);  ISSDTE from ISSUEDT;  CAC / BRABBR formats
+    issuedt = df['ISSUEDT'].to_list() if 'ISSUEDT' in df.columns else [None] * df.height
+    branches = df['BRANCH'].to_list()
+    cac_cache, abbr_cache = {}, {}
+    for b in set(x for x in branches if x is not None):
+        cac_cache[b] = format_cacname(int(b))
+        abbr_cache[b] = format_brchcd(int(b))
+    df = df.with_columns(
+        (pl.col('ORGBAL') - pl.col('CURBAL')).alias('ISTLPAID'),
+        pl.Series('ISSDTE', [_issdte_from_issuedt(v) for v in issuedt], dtype=pl.Date),
+        pl.Series('CAC', [cac_cache.get(b) for b in branches], dtype=pl.Utf8),
+        pl.Series('BRABBR', [abbr_cache.get(b) for b in branches], dtype=pl.Utf8),
+    )
+
+    # PROC SORT DATA=LOANTEM2 OUT=LOANTEM2; BY BRANCH CAT ACCTNO;
+    df = df.sort(['BRANCH', 'CAT', 'ACCTNO'], maintain_order=True)
+
+    with open(output_path, 'w') as f:                         # FILE OUTHP
+        generate_report_output(f, df.to_dicts(), rdate)
+
+    print(f"Generated: {output_path}")
+    print("LNCCDN10 processing complete")
+
+
+# ----------------------------------------------------------------------------
+# REPORT (%PRNRPT in DATA _NULL_; BY BRANCH CAT)
+# ----------------------------------------------------------------------------
+def generate_report_output(f, rows, rdate):
+    n = len(rows)
+
+    totbrbal = totbrpd = 0.0
+    totbrac = 0
+    brbal = brpd = 0.0
+    brac = 0
+    pagecnt = 0
+    linecnt = 0
+
+    dash3 = (LineBuf().put(1, '-' * 40).put(41, '-' * 40).put(81, '-' * 40)).text()
+    eq3 = (LineBuf().put(1, '=' * 40).put(41, '=' * 40).put(81, '=' * 40)).text()
+
+    def out(text=''):
+        f.write(text.ljust(LRECL_RPS)[:LRECL_RPS] + '\n')
+
+    def newpage(row):                                         # NEWPAGE:  (PUT _PAGE_)
+        nonlocal pagecnt, linecnt
+        pagecnt += 1
+        linecnt = 7
+        out(LineBuf().put(1, 'PUBLIC   BANK    BERHAD - BRANCH : ')
+            .put(36, _intw(row['BRANCH'], 3))                          # BRANCH 3.
+            .put(40, '(' + f"{_str(row.get('BRABBR')):<3}"[:3] + ')')  # '(' BRABBR $3. ')'
+            .put(110, 'PAGE NO.: ' + str(pagecnt)).text())
+        out(LineBuf().put(1, 'DETAIL OF ACCOUNTS BY BRANCH - ')
+            .put(32, f"{_str(row['TYPE']):<23}"[:23] + ' AS AT ' + rdate).text())   # TYPE $23.
+        out(LineBuf().put(1, 'PROGRAM-ID : LNCCDN10').text())
+        out(' ')
+        out(LineBuf().put(13, 'NOTE').put(51, '  ISSUE').put(60, '  BILL')
+            .put(70, 'DAYS IN').text())
+        out(LineBuf().put(1, 'ACCTNO').put(13, '  NO').put(18, 'NAME').put(43, 'PRODUCT')
+            .put(51, '  DATE').put(60, '  DATE').put(70, 'ARREARS').put(87, 'BALANCE')
+            .put(99, 'INSTALMENT PAID').text())
+        out(dash3)
+
+    for idx, row in enumerate(rows):
+        prev = rows[idx - 1] if idx > 0 else None
+        nxt = rows[idx + 1] if idx < n - 1 else None
+
+        first_branch = prev is None or prev['BRANCH'] != row['BRANCH']
+        first_cat = first_branch or prev['CAT'] != row['CAT']
+        last_branch = nxt is None or nxt['BRANCH'] != row['BRANCH']
+        last_cat = last_branch or nxt['CAT'] != row['CAT']
+
+        if idx == 0:                                          # IF _N_=1
+            totbrbal = totbrpd = 0.0
+            totbrac = 0
+
+        if first_branch:
+            pagecnt = 0
+            brbal = brpd = 0.0
+            brac = 0
+            newpage(row)
+
+        if first_cat:
+            pagecnt = 0
+            brbal = brpd = 0.0
+            brac = 0
+            if not first_branch:
+                newpage(row)
+
+        out(LineBuf().put(1, _best(row['ACCTNO'])).put(12, _best(row.get('NOTENO')))
+            .put(18, f"{_str(row.get('NAME')):<24}"[:24])
+            .put(45, _intw(row.get('PRODUCT'), 3))
+            .put(51, _ddmmyy8(row.get('ISSDTE'))).put(60, _ddmmyy8(row.get('BLDATE')))
+            .put(70, _comma(row.get('DAYDIFF'), 5, 0))
+            .put(80, _comma(row.get('BALANCE'), 14, 2))
+            .put(100, _comma(row.get('ISTLPAID'), 14, 2)).text())
+
+        linecnt += 1
+        balance = row.get('BALANCE') or 0.0                   # SUM statements ignore missing
+        istlpaid = row.get('ISTLPAID') or 0.0
+        brbal += balance
+        brpd += istlpaid
+        brac += 1
+        totbrbal += balance
+        totbrpd += istlpaid
+        totbrac += 1
+
+        if linecnt > 56:
+            newpage(row)
+
+        if last_cat:
+            out(dash3)
+            out(LineBuf().put(1, 'CATEGORY TOTAL').put(29, 'NO OF A/C : ')
+                .put(38, _comma(brac, 10, 0)).put(80, _comma(brbal, 14, 2))
+                .put(100, _comma(brpd, 14, 2)).text())
+            out(dash3)
+            brbal = brpd = 0.0
+            brac = 0
+
+        if last_branch:
+            out(' ')
+            out(LineBuf().put(1, 'BRANCH TOTAL').put(29, 'NO OF A/C : ')
+                .put(38, _comma(totbrac, 10, 0)).put(80, _comma(totbrbal, 14, 2))
+                .put(100, _comma(totbrpd, 14, 2)).text())
+            out(eq3)
+            # NOTE: TOTBR* are not reset at LAST.BRANCH in this SAS program
 
 
 if __name__ == "__main__":
-    process_eifmnpp7()
+    process_lnccdn10()
