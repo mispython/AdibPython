@@ -1,426 +1,143 @@
 #!/usr/bin/env python3
 """
-Program : EIFMNPP1
-Function: Print the IIS, SP1, SP2 into a text file for RPS use (SMR A264)
+Program : EIFMNPP2
+Function: Convert the IIS RPS print file to CAC format, split by CAC
+          (911 / 912 / 916 / 915 / 914 / 913), then combine into one CAC file.
 
 Follows the SAS original:
-  * ACTIVE   : NPL6.IIS -> RPSIIS, NPL6.SP1 -> RPSSP1, NPL6.SP2 -> RPSSP2 (HP only)
-  * INACTIVE : the NPOL6 (HL & FL) and NPIL6 (Islamic) sections sit inside the
-               "/* STOP FR SEP 04 ... STOP */" comment blocks, so they are NOT run.
-
-Each report is a PROC PRINT LABEL N equivalent:
-    BY BRANCH LOANTYP RISK; PAGEBY BRANCH; SUMBY RISK; SUM <amount columns>;
-sorted by BRANCH LOANTYP RISK DAYS ACCTNO.
-
-RPS FILE LAYOUT (what EIFMNPP2 / 3 / 4 read back):
-  * plain 134-byte records, NO carriage-control byte and NO date/page line
-    (EIFMNPP2-4 test that a page starts with a record beginning 'PUBLIC').
-  * page = TITLE lines, 1 blank line, then the BY line.  EIFMNPP2 reads
-    5 lines (3 titles) and EIFMNPP3/4 read 6 lines (4 titles); the last line
-    must start with 'BRANCH=' and carry the branch number in cols 12-14.
-
-REPTDATE: the SAS reads NPL6.REPTDATE; here it is today - timedelta(days=1)
-(the orchestrator passes the formatted RDATE in).
-
-NOTE: PROC PRINT's exact listing layout (column spacing, wrapping of columns
-that do not fit in the line size, SUMBY/N line styling) is emulated, not
-byte-identical.  Compare against one real RPS file and adjust the layout
-constants below (LINESIZE, PAGESIZE, COL_SEP) if needed.
+  * page header    : a record starting 'PUBLIC' + 4 more header records (LINE1..LINE5); 'BRANCH=' is read from cols 1-7 of LINE5, branch from cols 12-14
+  * QUIRK          : this SAS has NO 'DO;' after IF BRCHTAG = 'BRANCH=' THEN, so only the
+                     INPUT @12 BRANCH is conditional; the CAC lookup / page output below it
+                     runs for every 'PUBLIC' page (BRANCH = BRCH when the tag is absent)
+  * FILE statement : no FILE at the top, so the current file persists until a CAC match switches it
+  * combine step   : INFILE OUTFILnn FIRSTOBS=3 (skips the first 2 records of each
+                     CAC file); header 'E255' / 'P000PBBEDPPBBEDP' @133 'Bnnn' /
+                     'P000REPORT NO :  SANPLRPS REPORTS' is written once per CAC file
+                     that has data, in the order 911, 912, 916, 915, 914, 913.
+  * OUTFIL01-06 are temporary datasets (DISP=NEW,DELETE,DELETE) -> deleted at the end.
 """
 
-import textwrap
-from datetime import date, timedelta
 from pathlib import Path
 
-import polars as pl
-import pyreadstat
+from PBBELF import format_cacbrch      # PUT(BRCHNUM, CACBRCH.)   (PBBELF)  <- confirm name
 
 # ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
 # ----------------------------------------------------------------------------
-# NPL6 library (SAP.PBB.NPL.HP.SASDATA)
-INPUT_PATH_IIS = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/iis.sas7bdat")
-INPUT_PATH_SP1 = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/sp1.sas7bdat")
-INPUT_PATH_SP2 = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/sp2.sas7bdat")
+INPUT_PATH_RPS = Path("SAP_PBB_NPL_IIS_RPS.txt")          # INFIL01
+OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_IIS_CAC.txt")        # OUTFIL0X
+OUTFIL01 = Path("SAP_PBB_NPL_CAC911.txt")    # CAC 911
+OUTFIL02 = Path("SAP_PBB_NPL_CAC912.txt")    # CAC 912
+OUTFIL03 = Path("SAP_PBB_NPL_CAC916.txt")    # CAC 916
+OUTFIL04 = Path("SAP_PBB_NPL_CAC915.txt")    # CAC 915
+OUTFIL05 = Path("SAP_PBB_NPL_CAC914.txt")    # CAC 914
+OUTFIL06 = Path("SAP_PBB_NPL_CAC913.txt")    # CAC 913
 
-# RPSIIS / RPSSP1 / RPSSP2
-OUTPUT_PATH_IIS_RPS = Path("SAP_PBB_NPL_IIS_RPS.txt")
-OUTPUT_PATH_SP1_RPS = Path("SAP_PBB_NPL_SP1_RPS.txt")
-OUTPUT_PATH_SP2_RPS = Path("SAP_PBB_NPL_SP2_RPS.txt")
+LRECL_RPS = 134      # INFIL01  : RECFM=FB, LRECL=134
+LRECL_CAC = 138      # OUTFIL0x : RECFM=FB, LRECL=138
 
-LRECL_RPS = 134      # JCL: DCB=(RECFM=FB,LRECL=134)
-LINESIZE = 132       # print line size used for column wrapping
-PAGESIZE = 60        # lines per page
-COL_SEP = 2          # blanks between PROC PRINT columns
-# OPTION NOCENTER -> titles and output are left-justified
-
-SORT_BY = ['BRANCH', 'LOANTYP', 'RISK', 'DAYS', 'ACCTNO']
-BY_VARS = ['BRANCH', 'LOANTYP', 'RISK']   # BY BRANCH LOANTYP RISK
-PAGEBY = 'BRANCH'                         # PAGEBY BRANCH (SUMBY RISK = every BY group)
-
-# ----------------------------------------------------------------------------
-# REPORT DEFINITIONS (HP sections only)
-# ----------------------------------------------------------------------------
-IIS_SPEC = dict(
-    titles=[
-        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
-        "MOVEMENTS OF INTEREST IN SUSPENSE FOR THE MONTH ENDING AS AT : {rdate}",
-        "REPORT ID : EIFMNPP1",
-    ],
-    vars=['ACCTNO', 'NAME', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC', 'NETBAL',
-          'IISP', 'SUSPEND', 'RECOVER', 'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP',
-          'OIRECV', 'OIRECC', 'OIW', 'OI', 'TOTIIS'],
-    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IISP', 'SUSPEND', 'RECOVER',
-            'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP', 'OIRECV', 'OIRECC', 'OIW',
-            'OI', 'TOTIIS'],
-    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IISP', 'SUSPEND', 'RECOVER',
-          'RECC', 'IISPW', 'IIS', 'OIP', 'OISUSP', 'OIRECV', 'OIRECC', 'OIW',
-          'OI', 'TOTIIS'],
-    labels={
-        'ACCTNO': 'MNI ACCOUNT NO',
-        'DAYS': 'NO OF DAYS PAST DUE',
-        'BORSTAT': "BORROWER'S STATUS",
-        'NETPROC': 'LIMIT',
-        'CURBAL': 'CURRENT BAL (A)',
-        'UHC': 'UNEARNED HIRING CHARGES (B)',
-        'NETBAL': 'NET BAL (A-B=C)',
-        'IISP': 'OPENING BAL FOR FINANCIAL YEAR (D)',
-        'SUSPEND': 'INTEREST SUSPENDED DURING THE PERIOD (E)',
-        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (F)',
-        'RECC': 'REVERSAL OF CURRENT YEAR IIS (G)',
-        'IISPW': 'WRITTEN OFF (H)',
-        'IIS': 'IIS CLOSING BAL (D+E-F-G-H=I)',
-        'OIP': 'OPENING BAL FOR FINANCIAL YEAR (J)',
-        'OISUSP': 'OI SUSPENDED DURING THE PERIOD (K)',
-        'OIRECV': 'WRITTEN BACK TO PROFIT & LOSS (L)',
-        'OIRECC': 'REVERSAL OF CURRENT YEAR OI (M)',
-        'OIW': 'WRITTEN OFF (N)',
-        'OI': 'OI CLOSING BAL (J+K-L-M-N=O)',
-        'TOTIIS': 'TOTAL CLOSING BAL AS AT RPT DATE (I+O)',
-    },
-)
-
-SP1_SPEC = dict(
-    titles=[
-        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
-        "MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING",
-        "(BASED ON PURCHASE PRICE LESS DEPRECIATION) AS AT : {rdate}",
-        "REPORT ID : EIFMNPP1",
-    ],
-    vars=['ACCTNO', 'NAME', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC', 'NETBAL',
-          'IIS', 'OSPRIN', 'MARKETVL', 'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW',
-          'SP'],
-    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'MARKETVL',
-            'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
-    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'MARKETVL',
-          'NETEXP', 'SPP1', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
-    labels={
-        'ACCTNO': 'MNI ACCOUNT NO',
-        'DAYS': 'NO OF DAYS PAST DUE',
-        'BORSTAT': "BORROWER'S STATUS",
-        'NETPROC': 'LIMIT',
-        'CURBAL': 'CURRENT BAL (A)',
-        'UHC': 'UNEARNED HIRING CHARGES (B)',
-        'NETBAL': 'NET BAL (A-B=C)',
-        'IIS': 'IIS (E)',
-        'OSPRIN': 'PRINCIPAL OUTSTANDING (C-D-E=F)',
-        'MARKETVL': 'REALISABLE VALUE (G)',
-        'NETEXP': 'NET EXPOSURE (F-G=H)',
-        'SPP1': 'OPENING BAL FOR FINANCIAL YEAR (I)',
-        'SPPL': 'PROVISION MADE AGAINST PROFIT & LOSS (J)',
-        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (K)',
-        'SPPW': 'WRITTEN OFF AGAINST PROVISION (L)',
-        'SP': 'CLOSING BAL AS AT RPT DATE (I+J-K-L)',
-    },
-)
-
-SP2_SPEC = dict(
-    titles=[
-        "PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)",
-        "MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING",
-        "(BASED ON DEPRECIATED PP FOR UNSCHEDULED GOODS) AS AT : {rdate}",
-        "REPORT ID : EIFMNPP1",
-    ],
-    vars=['ACCTNO', 'NAME', 'VINNO', 'DAYS', 'BORSTAT', 'NETPROC', 'CURBAL', 'UHC',
-          'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE', 'MARKETVL', 'NETEXP', 'SPP2',
-          'SPPL', 'RECOVER', 'SPPW', 'SP'],
-    commas=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE',
-            'MARKETVL', 'NETEXP', 'SPP2', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
-    sums=['NETPROC', 'CURBAL', 'UHC', 'NETBAL', 'IIS', 'OSPRIN', 'OTHERFEE',
-          'MARKETVL', 'NETEXP', 'SPP2', 'SPPL', 'RECOVER', 'SPPW', 'SP'],
-    labels={
-        'ACCTNO': 'MNI ACCOUNT NO',
-        'VINNO': 'AA NUMBER',
-        'DAYS': 'NO OF DAYS PAST DUE',
-        'BORSTAT': "BORROWER'S STATUS",
-        'NETPROC': 'LIMIT',
-        'CURBAL': 'CURRENT BAL (A)',
-        'UHC': 'UNEARNED HIRING CHARGES (B)',
-        'NETBAL': 'NET BAL (A-B=C)',
-        'IIS': 'IIS (E)',
-        'OSPRIN': 'PRINCIPAL OUTSTANDING (C-D-E=F)',
-        'OTHERFEE': 'OTHER FEES',
-        'MARKETVL': 'REALISABLE VALUE (G)',
-        'NETEXP': 'NET EXPOSURE (F-G=H)',
-        'SPP2': 'OPENING BAL FOR FINANCIAL YEAR (I)',
-        'SPPL': 'PROVISION MADE AGAINST PROFIT & LOSS (J)',
-        'RECOVER': 'WRITTEN BACK TO PROFIT & LOSS (K)',
-        'SPPW': 'WRITTEN OFF AGAINST PROVISION (L)',
-        'SP': 'CLOSING BAL AS AT RPT DATE (I+J-K-L)',
-    },
-)
+# CAC code -> output file, in the order the SAS combine steps run
+CAC_FILES = [('911', OUTFIL01), ('912', OUTFIL02), ('916', OUTFIL03),
+             ('915', OUTFIL04), ('914', OUTFIL05), ('913', OUTFIL06)]
 
 
-# ----------------------------------------------------------------------------
-# INPUT HELPER  (pyreadstat -> polars)
-# ----------------------------------------------------------------------------
-def read_sas7bdat_pl(path):
-    """Read a .sas7bdat with pyreadstat; upper-case column names, trim trailing blanks."""
-    pdf, _meta = pyreadstat.read_sas7bdat(str(path), dates_as_pandas_datetime=True)
-    df = pl.from_pandas(pdf)
-    df = df.rename({c: c.upper() for c in df.columns})
-    str_cols = [c for c in df.columns if df.schema[c] == pl.Utf8]
-    if str_cols:
-        df = df.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
-    return df
+def _to_num(s):
+    """BRCHNUM = BRANCH  (character -> numeric; blank / non-numeric -> missing)"""
+    try:
+        return int(str(s).strip())
+    except ValueError:
+        return None
 
 
-# ----------------------------------------------------------------------------
-# LISTING WRITER (PROC PRINTTO PRINT=... NEW)
-# ----------------------------------------------------------------------------
-class ListingWriter:
-    """Writes plain 134-byte records (no carriage control, no date/page line)."""
-
-    def __init__(self, f, titles):
-        self.f = f
-        self.titles = titles
-        self.page = 0
-        self.lines = 0
-
-    def _write(self, text):
-        self.f.write(text[:LINESIZE].ljust(LRECL_RPS) + '\n')
-        self.lines += 1
-
-    def line(self, text=''):
-        self._write(text)
-
-    def room(self, n):
-        return self.lines + n <= PAGESIZE
-
-    def new_page(self):
-        self.page += 1
-        self.lines = 0
-        for t in self.titles:                       # TITLE1..n  (record 1 starts 'PUBLIC')
-            self._write(t)
-        self._write('')                             # blank line before the BY line
+def _cacbrch(brchnum):
+    """CAC = PUT(BRCHNUM, CACBRCH.)"""
+    if brchnum is None:
+        return '000'
+    res = format_cacbrch(brchnum)
+    return str(res).strip() if res else '000'
 
 
-# ----------------------------------------------------------------------------
-# PROC PRINT EMULATION
-# ----------------------------------------------------------------------------
-def _best(v):
-    """BEST12.-style value as text; missing -> '.'"""
-    if v is None:
-        return '.'
-    if isinstance(v, float):
-        if v != v:
-            return '.'
-        return str(int(v)) if v.is_integer() else f"{v:.10g}"
-    return str(v)
+def _put(fh, text):
+    """PUT to a CAC file (FB, LRECL=138); nothing is written if no file is current."""
+    if fh is not None:
+        fh.write(text.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
 
 
-def _cell(v, s):
-    if s['num']:
-        if v is None or (isinstance(v, float) and v != v):
-            txt = '.'
-        elif s['comma']:
-            txt = f"{v:,.2f}"                     # COMMA14.2
-        else:
-            txt = _best(v)                        # BEST12.
-        return txt.rjust(s['width'])
-    return ('' if v is None else str(v)).ljust(s['width'])
-
-
-def _col_specs(df, vars_, labels, commas):
-    specs = []
-    for v in vars_:
-        is_num = df.schema[v].is_numeric()
-        label = labels.get(v, v)
-        longest_word = max(len(w) for w in label.split())
-        if is_num:
-            width = 14 if v in commas else 12
-        else:
-            width = max([len(str(x)) for x in df[v].drop_nulls()] or [1])
-        width = max(width, longest_word)
-        specs.append(dict(name=v, num=is_num, comma=v in commas, width=width,
-                          hdr=textwrap.wrap(label, width=width,
-                                            break_long_words=False) or ['']))
-    return specs
-
-
-def _split_sections(specs, obs_w):
-    """Columns that do not fit in LINESIZE wrap into further sections."""
-    budget = LINESIZE - obs_w
-    sections, cur, used = [], [], 0
-    for s in specs:
-        need = s['width'] + COL_SEP
-        if cur and used + need > budget:
-            sections.append(cur)
-            cur, used = [], 0
-        cur.append(s)
-        used += need
-    if cur:
-        sections.append(cur)
-    return sections
-
-
-def _sum_row_text(sec, obs_w, sum_vals):
-    txt = ' ' * obs_w
-    for s in sec:
-        txt += ' ' * COL_SEP
-        txt += _cell(sum_vals[s['name']], s) if s['name'] in sum_vals else ' ' * s['width']
-    return txt.rstrip()
-
-
-def _sum_sep_text(sec, obs_w, sum_vals, ch):
-    txt = ' ' * obs_w
-    for s in sec:
-        txt += ' ' * COL_SEP
-        txt += ch * s['width'] if s['name'] in sum_vals else ' ' * s['width']
-    return txt.rstrip()
-
-
-def _col_sum(series):
-    vals = series.drop_nulls()
-    return vals.sum() if len(vals) else None
-
-
-def _by_line(g):
-    """
-    BY line, left-justified.  Cols 1-7 = 'BRANCH=' and the branch number sits in
-    cols 12-14, which is where EIFMNPP2/3/4 read it (@12 BRANCH $3.).
-    """
-    parts = []
-    for b in BY_VARS:
-        v = _best(g[b][0])
-        parts.append(f"{b}={v:>7}" if b == 'BRANCH' else f"{b}={v}")
-    return ' '.join(parts)
-
-
-def _print_group(w, g, sec, obs_w, sums):
-    hdr_h = max(len(s['hdr']) for s in sec)
-    by_text = _by_line(g)
-
-    def header():
-        w.line(by_text)
-        w.line('')
-        for i in range(hdr_h):
-            txt = ('Obs' if i == hdr_h - 1 else '').ljust(obs_w)
-            for s in sec:
-                lines = [''] * (hdr_h - len(s['hdr'])) + s['hdr']      # bottom-aligned
-                txt += ' ' * COL_SEP + (lines[i].rjust(s['width']) if s['num']
-                                        else lines[i].ljust(s['width']))
-            w.line(txt.rstrip())
-
-    if not w.room(2 + hdr_h + 1):
-        w.new_page()
-    header()
-
-    for r in g.iter_rows(named=True):
-        if not w.room(1):
-            w.new_page()
-            header()
-        txt = str(r['_OBS']).rjust(obs_w)
-        for s in sec:
-            txt += ' ' * COL_SEP + _cell(r[s['name']], s)
-        w.line(txt.rstrip())
-
-    # SUMBY RISK (= end of every BY group) + N
-    sum_vals = {s['name']: _col_sum(g[s['name']]) for s in sec if s['name'] in sums}
-    if not w.room(5):
-        w.new_page()
-        header()
-    if sum_vals:
-        w.line(_sum_sep_text(sec, obs_w, sum_vals, '-'))
-        w.line(_sum_row_text(sec, obs_w, sum_vals))
-    w.line(f"N = {g.height}")
-    w.line('')
-
-
-def proc_print(w, df, vars_, labels, commas, sums):
-    """PROC PRINT DATA=... LABEL N; BY BRANCH LOANTYP RISK; PAGEBY BRANCH;
-       SUMBY RISK; SUM ...;  (df must already be sorted)"""
-    for c in set(vars_ + BY_VARS):
-        if c not in df.columns:
-            df = df.with_columns(pl.lit(None).alias(c))
-
-    df = df.with_row_index('_OBS', offset=1)
-    specs = _col_specs(df, vars_, labels, commas)
-    obs_w = max(3, len(str(df.height)))
-    sections = _split_sections(specs, obs_w)
-
-    branches = {}
-    for g in df.partition_by(BY_VARS, maintain_order=True):
-        branches.setdefault(g[PAGEBY][0], []).append(g)
-    keys = list(branches)
-
-    for bi, bk in enumerate(keys):
-        last_branch = (bi == len(keys) - 1)
-        for sec in sections:
-            w.new_page()                                   # PAGEBY BRANCH
-            for g in branches[bk]:
-                _print_group(w, g, sec, obs_w, sums)
-            if last_branch:                                # grand total (SUM)
-                sum_vals = {s['name']: _col_sum(df[s['name']])
-                            for s in sec if s['name'] in sums}
-                if not w.room(4):
-                    w.new_page()
-                if sum_vals:
-                    w.line(_sum_sep_text(sec, obs_w, sum_vals, '='))
-                    w.line(_sum_row_text(sec, obs_w, sum_vals))
-                w.line(f"TOTAL N = {df.height}")
-
-
-# ----------------------------------------------------------------------------
-# MAIN
-# ----------------------------------------------------------------------------
-def _run_report(spec, input_path, output_path, rdate, name):
-    """PROC PRINTTO PRINT=<RPSxxx> NEW; PROC SORT; PROC PRINT"""
-    input_path, output_path = Path(input_path), Path(output_path)
-    titles = [t.format(rdate=rdate) for t in spec['titles']]
-    df = read_sas7bdat_pl(input_path) if input_path.exists() else None
-
-    with open(output_path, 'w') as f:                      # NEW -> start empty
-        if df is not None and df.height > 0:
-            df = df.sort(SORT_BY, maintain_order=True)
-            w = ListingWriter(f, titles)
-            proc_print(w, df, spec['vars'], spec['labels'], spec['commas'],
-                       spec['sums'])
-            print(f"Generated: {output_path}")
-        else:
-            print(f"{name}: no input data - empty file {output_path}")
-
-
-def process_eifmnpp1(rdate=None,
-                     output_iis_rps=OUTPUT_PATH_IIS_RPS,
-                     output_sp1_rps=OUTPUT_PATH_SP1_RPS,
-                     output_sp2_rps=OUTPUT_PATH_SP2_RPS):
+def process_eifmnpp2(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
     print("=" * 80)
-    print("EIFMNPP1 - Generating IIS, SP1, SP2 Reports (HP)")
+    print("EIFMNPP2 - Converting IIS RPS to CAC Format")
     print("=" * 80)
 
-    if rdate is None:                                      # REPTDATE = today - 1 day
-        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')   # DDMMYY8.
+    input_file, output_file = Path(input_file), Path(output_file)
 
-    # GETTING IIS ACCOUNTS FROM HP   (PRINTTO RPSIIS)
-    _run_report(IIS_SPEC, INPUT_PATH_IIS, output_iis_rps, rdate, 'IIS')
-    # GETTING SP1 ACCOUNTS FROM HP   (PRINTTO RPSSP1)
-    _run_report(SP1_SPEC, INPUT_PATH_SP1, output_sp1_rps, rdate, 'SP1')
-    # GETTING SP2 ACCOUNTS FROM HP   (PRINTTO RPSSP2)
-    _run_report(SP2_SPEC, INPUT_PATH_SP2, output_sp2_rps, rdate, 'SP2')
+    if input_file.exists():
+        with open(input_file, 'r', errors='replace') as inf:
+            lines = [ln.rstrip('\r\n') for ln in inf]
+    else:
+        print(f"Input file {input_file} not found - empty output.")
+        lines = []
 
-    print("EIFMNPP1 processing complete")
+    def rec(k):                                  # $CHAR134. (blank padded)
+        return lines[k].ljust(LRECL_RPS)[:LRECL_RPS]
+
+    # ------------------------------------------------------------------ DATA A
+    handles = {code: open(path, 'w') for code, path in CAC_FILES}   # DISP=NEW
+    brch, cacind, cac = '   ', 0, '000'          # RETAIN BRCH '   ' CACIND 0 CAC '000'
+    cur = None                           # current FILE
+    n = len(lines)
+    i = 0
+    try:
+        while i < n:
+            line1 = rec(i)
+            i += 1
+            if line1[:6] == 'PUBLIC':
+                if i + 4 > n:                    # LOST CARD: header cut short
+                    break
+                hdr = [line1] + [rec(i + k) for k in range(4)]
+                i += 4
+                brchtag = hdr[-1][:7]                # @1 BRCHTAG $7.
+                if brchtag != 'BRANCH=':
+                    branch = brch                    # BRANCH = BRCH
+                else:
+                    branch = hdr[-1][11:14]          # INPUT @12 BRANCH $3.
+                brchnum = _to_num(branch)            # BRCHNUM = BRANCH
+                cac = _cacbrch(brchnum)              # CAC = PUT(BRCHNUM,CACBRCH.)
+                cacind = 0 if cac == '000' else 1
+                if cacind == 1:
+                    cur = handles.get(cac, cur)      # IF CAC = '9nn' THEN FILE OUTFILnn
+                    if brch != branch:
+                        brch = branch
+                    _put(cur, 'E255')
+                    _put(cur, 'P000REPORT NO :  SANPLRPS REPORTS')
+                    for h in hdr:                    # LINK NEWPAGE
+                        _put(cur, 'P001' + h)
+            else:
+                cur = handles.get(cac, cur)          # IF CAC = '9nn' THEN FILE OUTFILnn
+                if cacind == 1:
+                    _put(cur, 'P001' + line1)        # INPUT; PUT @1 'P001' @5 _INFILE_
+    finally:
+        for fh in handles.values():
+            fh.close()
+
+    # ------------------------------------------------------- combine (DATA _NULL_)
+    with open(output_file, 'w') as out:          # OUTFIL0X: freshly created, DISP=MOD
+        for code, path in CAC_FILES:
+            with open(path, 'r') as fin:
+                recs = [ln.rstrip('\n') for ln in fin]
+            data = recs[2:]                      # FIRSTOBS=3
+            if data:                             # IF _N_ = 1 only when a record is read
+                out.write('E255'.ljust(LRECL_CAC) + '\n')
+                out.write(('P000PBBEDPPBBEDP'.ljust(132) + 'B' + code).ljust(LRECL_CAC) + '\n')
+                out.write('P000REPORT NO :  SANPLRPS REPORTS'.ljust(LRECL_CAC) + '\n')
+                for r in data:
+                    out.write(r.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
+
+    for _code, path in CAC_FILES:                # DISP=(NEW,DELETE,DELETE)
+        path.unlink(missing_ok=True)
+
+    print(f"Generated: {output_file}")
+    print("EIFMNPP2 processing complete")
 
 
 if __name__ == "__main__":
-    process_eifmnpp1()
+    process_eifmnpp2()
