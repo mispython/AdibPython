@@ -1,6 +1,6 @@
 # !/usr/bin/env python3
 """
-Program: EIFMNPP2
+Program: EIFMNPP3
 Function: Convert RPS format to CAC format by branch
 """
 
@@ -26,12 +26,12 @@ def get_cac_from_branch(branch_num):
     return CACBRCH_MAP.get(branch_num, '000')
 
 
-def process_eifmnpp2(input_file, output_file):
+def process_eifmnpp3(input_file, output_file):
     """
     Convert RPS format to CAC format, splitting by CAC branch code.
     """
     print("=" * 80)
-    print("EIFMNPP2 - Converting RPS to CAC Format")
+    print("EIFMNPP3 - Converting RPS to CAC Format")
     print("=" * 80)
 
     if not Path(input_file).exists():
@@ -96,12 +96,14 @@ def process_eifmnpp2(input_file, output_file):
                         fout.write(line)
 
     print(f"Generated: {output_file}")
-    print("EIFMNPP2 processing complete")
+    print("EIFMNPP3 processing complete")
 
 
 if __name__ == "__main__":
     # Example usage - will be called from EIFMNPLP
     pass
+
+
 
 
 
@@ -112,6 +114,7 @@ OPTIONS YEARCUTOFF=1950 NOCENTER NODATE NONUMBER MISSING=0;
 
 DATA A;
    INFILE INFIL01;
+   FILE OUTFIL01;
    RETAIN BRCH '   ' CACIND 0 CAC '000';
    LENGTH BRCHNUM 3.;
    INPUT @1 LINE1 $CHAR134. @;
@@ -119,9 +122,10 @@ DATA A;
       INPUT / @1 LINE2 $CHAR134./
               @1 LINE3 $CHAR134./
               @1 LINE4 $CHAR134./
-              @1 LINE5 $CHAR134. @1 BRCHTAG $7. @;
+              @1 LINE5 $CHAR134./
+              @1 LINE6 $CHAR134. @1 BRCHTAG $7. @;
       IF BRCHTAG NE 'BRANCH=' THEN BRANCH = BRCH;
-      IF BRCHTAG = 'BRANCH=' THEN
+      IF BRCHTAG = 'BRANCH=' THEN DO;
          INPUT @12 BRANCH $3. ;
          BRCHNUM = BRANCH;
          CAC = PUT(BRCHNUM,CACBRCH.);
@@ -135,13 +139,12 @@ DATA A;
                IF CAC = '915' THEN FILE OUTFIL04;
                IF CAC = '914' THEN FILE OUTFIL05;
                IF CAC = '913' THEN FILE OUTFIL06;
-
             IF BRCH NE BRANCH THEN BRCH = BRANCH;
             PUT @1 'E255';
             PUT @1 'P000REPORT NO :  SANPLRPS REPORTS';
             LINK NEWPAGE;
          END;
-
+      END;
    END;
    ELSE DO;
       IF CAC = '911' THEN FILE OUTFIL01;
@@ -161,7 +164,8 @@ DATA A;
        @1 'P001' @5 LINE2 $CHAR134./
        @1 'P001' @5 LINE3 $CHAR134./
        @1 'P001' @5 LINE4 $CHAR134./
-       @1 'P001' @5 LINE5 $CHAR134.;
+       @1 'P001' @5 LINE5 $CHAR134./
+       @1 'P001' @5 LINE6 $CHAR134.;
    RETURN;
 RUN;
 DATA _NULL_;
