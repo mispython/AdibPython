@@ -1,6 +1,6 @@
 # !/usr/bin/env python3
 """
-Program: EIFMNPP5
+Program: EIFMNPP6
 Function: Convert RPS format to CAC format by branch
 """
 
@@ -26,12 +26,12 @@ def get_cac_from_branch(branch_num):
     return CACBRCH_MAP.get(branch_num, '000')
 
 
-def process_eifmnpp5(input_file, output_file):
+def process_eifmnpp6(input_file, output_file):
     """
     Convert RPS format to CAC format, splitting by CAC branch code.
     """
     print("=" * 80)
-    print("EIFMNPP5 - Converting RPS to CAC Format")
+    print("EIFMNPP6 - Converting RPS to CAC Format")
     print("=" * 80)
 
     if not Path(input_file).exists():
@@ -96,12 +96,13 @@ def process_eifmnpp5(input_file, output_file):
                         fout.write(line)
 
     print(f"Generated: {output_file}")
-    print("EIFMNPP5 processing complete")
+    print("EIFMNPP6 processing complete")
 
 
 if __name__ == "__main__":
     # Example usage - will be called from EIFMNPLP
     pass
+
 
 
 
