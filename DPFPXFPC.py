@@ -1,797 +1,300 @@
-# !/usr/bin/env python3
+#!/usr/bin/env python3
 """
-PROGRAM  : LNICDW10.py
-FUNCTION : DETAILS FOR WRITTEN-OFF A/CS FOR 983 & 993
-           HP ONLY
-           (A MONTHLY REPORT)
+Program: EIFMNPLP - NPL Report Generation Job
+Job: JOB02042
+Purpose: Orchestrates NPL report generation in the SAME ORDER and with the
+         SAME active/inactive steps as the original SAS/JCL stream.
+
+Original SAS flow (active steps only):
+    DATA REPTDATE                       (derive NOWK/RDATE/REPTYEAR/REPTMON/REPTDAY)
+    /* %INC PGM(LNCCD006) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDN10)                  <-- ACTIVE   (-> HP.RPS)
+    PROC DATASETS LIB=WORK KILL
+    /* %INC PGM(LNCCDR10) */            <-- COMMENTED OUT in original
+    %INC PGM(LNCCDQ10)                  <-- ACTIVE   (-> ARREARS.RPS)
+    PROC DATASETS LIB=WORK KILL
+    %INC PGM(LNCCDW10)                  <-- ACTIVE   (-> WOFFHP.RPS)
+    PROC DATASETS LIB=WORK KILL
+
+Original JCL flow:
+    DELETE/CREATE IIS.RPS, SP1.RPS, SP2.RPS   (LRECL=134)
+    EIFMNPP1  (NPL6 = NPL.HP.SASDATA -> IIS/SP1/SP2 RPS)
+    DELETE/CREATE IIS.CAC    ; EIFMNPP2 (IIS.RPS     -> IIS.CAC)
+    DELETE/CREATE SP1.CAC    ; EIFMNPP3 (SP1.RPS     -> SP1.CAC)
+    DELETE/CREATE SP2.CAC    ; EIFMNPP4 (SP2.RPS     -> SP2.CAC)
+    DELETE/CREATE ARREARS.CAC; EIFMNPP5 (ARREARS.RPS -> ARREARS.CAC)
+    DELETE/CREATE WOFFHP.CAC ; EIFMNPP6 (WOFFHP.RPS  -> WOFFHP.CAC)
+    DELETE/CREATE HP.CAC     ; EIFMNPP7 (HP.RPS      -> HP.CAC)
+
+Notes:
+  * LNCCD006 and LNCCDR10 are intentionally NOT executed (commented out in SAS).
+  * LOAN.REPTDATE is NOT read.  REPTDATE = today - timedelta(days=1).
+  * PREPTDTE is a Python-only helper passed to LNCCDQ10 (SAS derives it itself
+    from BNM.REPTDATE).
+  * None of these programs writes a SAS dataset (sas7bdat), so saspy is not needed.
 """
 
-import duckdb
-import polars as pl
-import os
-from datetime import date
-from collections import defaultdict
+import sys
+from datetime import datetime, date, timedelta
+from pathlib import Path
 
-from PBBLNFMT import (
-    HP_ALL,
-)
-from PBBELF import (
-    format_brchcd,
-    format_cacname,
-)
+# --- Active subordinate programs (matches JCL SYSIN / %INC) -----------------
+import LNCCDN10
+import LNCCDQ10
+import LNCCDW10
+import EIFMNPP1
+import EIFMNPP2
+import EIFMNPP3
+import EIFMNPP4
+import EIFMNPP5
+import EIFMNPP6
+import EIFMNPP7
 
-# ─────────────────────────────────────────────
-# PATH CONFIGURATION
-# ─────────────────────────────────────────────
-BRHFILE_PATH  = Path("sasdata/rawdata/lookup/LKP_BRANCH")
-OUTWOFF_PATH  = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10.txt")
-PRINT_PATH    = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_NONCAC.txt")
-SUMMARY_PATH  = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_SUMMARY.txt")
+# --- Inactive programs: commented out in original SAS -----------------------
+# import LNCCD006   # /* %INC PGM(LNCCD006); ... */  -> NOT run
+# import LNCCDR10   # /* %INC PGM(LNCCDR10); ... */  -> NOT run
 
-# RDATE macro – supplied via environment variable or defaults to today
-RDATE = os.environ.get("RDATE", date.today().strftime("%d/%m/%Y"))
 
-con = duckdb.connect()
+# ============================================================================
+# CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
+# ============================================================================
 
-# ─────────────────────────────────────────────
-# BRHDATA  –  INFILE BRHFILE LRECL=80
-#   @2  BRANCH  3.
-#   @6  BRHCODE $3.
-# ─────────────────────────────────────────────
-brhdata_rows = []
-if os.path.exists(BRHFILE_PATH):
-    with open(BRHFILE_PATH, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.rstrip("\n").ljust(80)
-            try:
-                branch  = int(line[1:4].strip())   # @2, width 3
-                brhcode = line[5:8]                 # @6, width 3
-                brhdata_rows.append({"BRANCH": branch, "BRHCODE": brhcode})
-            except (ValueError, IndexError):
-                continue
+# RPS files (LRECL=134 in JCL)
+# IIS/SP1/SP2 are DELETEd + CREATEd by this job and written by EIFMNPP1.
+OUTPUT_PATH_IIS_RPS     = Path("SAP_PBB_NPL_IIS_RPS.txt")
+OUTPUT_PATH_SP1_RPS     = Path("SAP_PBB_NPL_SP1_RPS.txt")
+OUTPUT_PATH_SP2_RPS     = Path("SAP_PBB_NPL_SP2_RPS.txt")
+# written by the LNCCD* programs
+OUTPUT_PATH_ARREARS_RPS = Path("SAP_PBB_NPL_ARREARS_RPS.txt")   # LNCCDQ10
+OUTPUT_PATH_WOFFHP_RPS  = Path("SAP_PBB_NPL_WOFFHP_RPS.txt")    # LNCCDW10
+OUTPUT_PATH_HP_RPS      = Path("SAP_PBB_NPL_HP_RPS.txt")        # LNCCDN10
 
-brhdata_df = (
-    pl.DataFrame(brhdata_rows).sort("BRANCH")
-    if brhdata_rows
-    else pl.DataFrame(schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8})
-)
+# CAC outputs (written by EIFMNPP2..7; LRECL=138 in JCL)
+OUTPUT_PATH_IIS_CAC     = Path("SAP_PBB_NPL_IIS_CAC.txt")
+OUTPUT_PATH_SP1_CAC     = Path("SAP_PBB_NPL_SP1_CAC.txt")
+OUTPUT_PATH_SP2_CAC     = Path("SAP_PBB_NPL_SP2_CAC.txt")
+OUTPUT_PATH_ARREARS_CAC = Path("SAP_PBB_NPL_ARREARS_CAC.txt")
+OUTPUT_PATH_WOFFHP_CAC  = Path("SAP_PBB_NPL_WOFFHP_CAC.txt")
+OUTPUT_PATH_HP_CAC      = Path("SAP_PBB_NPL_HP_CAC.txt")
 
-# +---------------------------------------------------------------+
-# |  THIS PART IS FOR HP PRODUCT CODE 983 & 993                   |
-# +---------------------------------------------------------------+
 
-# ─────────────────────────────────────────────
-# LOAN1 – BNM.LOANTEMP filtered for products 983,993,678,679,698,699
-# ─────────────────────────────────────────────
-loantemp_path = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")
-loantemp_df   = con.execute(f"SELECT * FROM '{loantemp_path}'").pl()
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
 
-loan1_df = loantemp_df.filter(
-    pl.col("PRODUCT").is_in([983, 993, 678, 679, 698, 699]) &
-    (pl.col("BORSTAT") != "E")
-)
+def get_report_date_info():
+    """
+    Equivalent to the DATA REPTDATE step.
+    LOAN.REPTDATE is replaced by: today - timedelta(days=1).
+    """
+    reptdate = datetime.combine(date.today() - timedelta(days=1),
+                                datetime.min.time())
 
-# CATGY classification
-def get_catgy(borstat: str) -> str:
-    mapping = {
-        "F": "DEFICIT",
-        "I": "IRREGULAR",
-        "R": "REPO",
-        "T": "TOT LOSS",
-        "E": "B.STATUS=E",
+    day = reptdate.day
+
+    # ---- SELECT(DAY(REPTDATE)) ------------------------------------------
+    if day == 8:
+        wk = '1'
+    elif day == 15:
+        wk = '2'
+    elif day == 22:
+        wk = '3'
+    else:
+        wk = '4'
+
+    # ---- PREPTDTE: first day of PREVIOUS month (Python-only helper) ------
+    if reptdate.month == 1:
+        pmth, pyear = 12, reptdate.year - 1
+    else:
+        pmth, pyear = reptdate.month - 1, reptdate.year
+    preptdte = datetime(pyear, pmth, 1)
+
+    # ---- CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.)) -------------------
+    # DDMMYY8. => dd/mm/yy  (e.g. 08/03/24)
+    rdate = f"{reptdate.day:02d}/{reptdate.month:02d}/{str(reptdate.year)[2:]}"
+
+    return {
+        'NOWK':      wk,                                  # CALL SYMPUT('NOWK')
+        'RDATE':     rdate,                               # CALL SYMPUT('RDATE')
+        'REPTYEAR':  f"{reptdate.year:04d}",              # CALL SYMPUT('REPTYEAR')
+        'REPTMON':   f"{reptdate.month:02d}",             # CALL SYMPUT('REPTMON')
+        'REPTDAY':   f"{reptdate.day:02d}",               # CALL SYMPUT('REPTDAY')
+        'REPTDATE':  reptdate,
+        'PREPTDTE':  preptdte,
     }
-    return mapping.get(borstat, "NON REPO")
 
-catgy_list = [get_catgy(str(v or "")) for v in loan1_df["BORSTAT"].to_list()]
-loan1_df   = loan1_df.with_columns(pl.Series("CATGY", catgy_list))
 
-# * BALANCE = SUM(BALANCE, FEEDUE);  -- commented out in original, not applied
+def _kill_work_like_sas():
+    """
+    Placeholder for 'PROC DATASETS LIB=WORK KILL NOLIST; RUN;'
+    Each SAS step drops its WORK datasets before the next step.
+    If your Python modules keep intermediate dataframes in module globals,
+    reset them here.  Safe no-op otherwise.
+    """
+    return
 
-# Sort BY BRANCH then merge BRHDATA
-loan1_df = loan1_df.sort("BRANCH")
-loan1_df = loan1_df.join(brhdata_df, on="BRANCH", how="left")
 
-# ─────────────────────────────────────────────
-# Merge LOAN1 ← LOAN.LNNOTE  (KEEP=ACCTNO NOTENO MODELDES)
-# ─────────────────────────────────────────────
-lnnote_path = Path("/sas/ln/dwh/enrichment/enrh_ln_note.sas7bdat")
-lnnote_df   = con.execute(f"""
-    SELECT ACCTNO, NOTENO, MODELDES FROM '{lnnote_path}'
-""").pl()
+def _jcl_delete(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(MOD,DELETE,DELETE) -> delete if exists."""
+    Path(path).unlink(missing_ok=True)
 
-loan1_df = (
-    loan1_df
-    .sort(["ACCTNO", "NOTENO"])
-    .join(lnnote_df.sort(["ACCTNO", "NOTENO"]), on=["ACCTNO", "NOTENO"], how="left")
-)
 
-# ─────────────────────────────────────────────
-# MERGER WITH HARD CODE DATA
-# Merge LOAN1 ← WOFF.HPWOFF  (sorted BY ACCTNO)
-# ─────────────────────────────────────────────
-hpwoff_path = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/wofftot.sas7bdat")
-hpwoff_df   = con.execute(f"SELECT * FROM '{hpwoff_path}'").pl().sort("ACCTNO")
+def _jcl_create(path):
+    """JCL: EXEC PGM=IEFBR14 with DISP=(NEW,CATLG,DELETE) -> new empty file."""
+    Path(path).write_text('')
 
-loan1_df = (
-    loan1_df
-    .sort("ACCTNO")
-    .join(hpwoff_df, on="ACCTNO", how="left")
-)
 
-# TOTWOFF = SUM(SPALLOW, IIS)
-# IF CAPBAL > 0 THEN TOTWOFF = CAPBAL;  /* WEF Q3-2014 REPLACE IIS/SP */
-def compute_totwoff(spallow, iis, capbal) -> float:
-    spallow = float(spallow or 0.0)
-    iis     = float(iis     or 0.0)
-    capbal  = float(capbal  or 0.0)
-    totwoff = spallow + iis
-    if capbal > 0:
-        totwoff = capbal
-    return totwoff
+def _jcl_delete_create(*paths):
+    """DELETE step followed by CREATE step for each dataset."""
+    for p in paths:
+        _jcl_delete(p)
+    for p in paths:
+        _jcl_create(p)
 
-totwoff_list = [
-    compute_totwoff(r.get("SPALLOW"), r.get("IIS"), r.get("CAPBAL"))
-    for r in loan1_df.iter_rows(named=True)
-]
-loan1_df = loan1_df.with_columns(pl.Series("TOTWOFF", totwoff_list, dtype=pl.Float64))
 
-# CAC = PUT(BRANCH, CACNAME.)
-# BRABBR = PUT(BRANCH, BRCHCD.)
-cac_list    = [format_cacname(int(b)) if b is not None else "" for b in loan1_df["BRANCH"].to_list()]
-brabbr_list = [format_brchcd(int(b))  if b is not None else "" for b in loan1_df["BRANCH"].to_list()]
-loan1_df = loan1_df.with_columns([
-    pl.Series("CAC",    cac_list),
-    pl.Series("BRABBR", brabbr_list),
-])
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
 
-# ─────────────────────────────────────────────
-# Report helpers – shared by all output sections
-# ─────────────────────────────────────────────
-PAGE_LINES = 56
-LINE_WIDTH  = 140
+def main():
+    print("\n" + "=" * 80)
+    print("EIFMNPLP - NPL REPORT GENERATION JOB")
+    print("JOB02042")
+    print("=" * 80)
+    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print()
 
-ASA_PAGE = "1"
-ASA_NORM = " "
-
-def wr_to(lines_list: list, text: str = "", asa: str = ASA_NORM):
-    lines_list.append(asa + text)
-
-def fmt_comma(val, width: int, decimals: int = 0) -> str:
-    if val is None:
-        return " " * width
     try:
-        s = f"{float(val):,.{decimals}f}" if decimals else f"{int(val):,}"
-        return f"{s:>{width}}"[:width]
-    except (TypeError, ValueError):
-        return " " * width
-
-def fmt_plain(val, width: int, decimals: int = 0) -> str:
-    """Right-justified fixed-decimal without commas (SAS 12.2 / 10.2 format)."""
-    if val is None:
-        return " " * width
-    try:
-        s = f"{float(val):.{decimals}f}" if decimals else f"{int(val)}"
-        return f"{s:>{width}}"[:width]
-    except (TypeError, ValueError):
-        return " " * width
-
-def fmt_date_ddmmyy(val) -> str:
-    if val is None:
-        return "        "
-    if isinstance(val, date):
-        return val.strftime("%d/%m/%y")
-    try:
-        return date.fromordinal(int(val)).strftime("%d/%m/%y")
-    except Exception:
-        return "        "
-
-def make_buf(width: int = LINE_WIDTH) -> list:
-    return [" "] * width
-
-def place(text: str, col: int, buf: list):
-    for i, ch in enumerate(str(text)):
-        pos = col - 1 + i
-        if 0 <= pos < len(buf):
-            buf[pos] = ch
-
-def render(buf: list) -> str:
-    return "".join(buf)
-
-SEP91 = "-" * 91
-
-def sep91_line() -> str:
-    b = make_buf()
-    place(SEP91, 41, b)
-    return render(b)
-
-SEP134 = "-" * 134
-
-def sep134_line() -> str:
-    return " " + SEP134
-
-def newpage_detail(branch, brabbr, catgy, rdate, pagecnt, lines_out) -> int:
-    """
-    Emit page header for detail reports (OUTWOFF / PRINT).
-    Returns reset LINECNT = 6.
-    """
-    b = make_buf()
-    place(f"PROGRAM-ID : LNICDW10 - BRANCH : {branch:3d}", 1, b)
-    place(f"({str(brabbr):<3})", 38, b)
-    place("P U B L I C   B A N K   B E R H A D", 45, b)
-    place(f"PAGE NO.: {pagecnt}", 110, b)
-    wr_to(lines_out, render(b), ASA_PAGE)
-
-    b = make_buf()
-    place("WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) ", 40, b)
-    place(f"{str(catgy):<10}"[:10], 89, b)
-    place(f" AS AT {rdate}", 99, b)
-    wr_to(lines_out, render(b))
-
-    wr_to(lines_out, " ")
-
-    # Header line 1
-    b = make_buf()
-    place("NOTE                           ISSUE",      12, b)
-    place("WRITTEN   SPECIFIC  INT.IN     TOT.WOFF",  71, b)
-    place("LASTTRAN TRN  AKPK",                       115, b)
-    wr_to(lines_out, render(b))
-
-    # Header line 2
-    b = make_buf()
-    place("ACCTNO",      1,   b)
-    place("NUM   NAME",  12,  b)
-    place("DATE",        44,  b)
-    place("DAYS    BALANCE",  52,  b)
-    place("-OFF DT   ALLOW(A)", 71, b)
-    place("SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG", 91, b)
-    wr_to(lines_out, render(b))
-
-    wr_to(lines_out, sep134_line())
-    return 6
-
-
-# ─────────────────────────────────────────────
-# %MACRO PRNRPT – parameterised report renderer
-# Shared by OUTWOFF (all branches) and PRINT (non-CAC only)
-# ─────────────────────────────────────────────
-def render_detail_report(data_df: pl.DataFrame, rdate: str) -> list[str]:
-    """
-    Render the detail report equivalent to the %PRNRPT macro.
-    Returns list of ASA output lines.
-    """
-    lines_out: list[str] = []
-
-    TOTBRBAL = 0.0
-    TOTBRSA  = 0.0
-    TOTBRIIS = 0.0
-    TOTBRWOF = 0.0
-    TOTBRAC  = 0
-
-    BRBAL   = 0.0
-    BRSA    = 0.0
-    BRIIS   = 0.0
-    BRWOFF  = 0.0
-    BRAC    = 0
-    LINECNT = 6
-    PAGECNT = 0
-
-    prev_branch = None
-    prev_catgy  = None
-
-    rows   = data_df.to_dicts()
-    n_rows = len(rows)
-
-    for idx, row in enumerate(rows):
-        branch   = row.get("BRANCH")
-        catgy    = row.get("CATGY")    or ""
-        acctno   = row.get("ACCTNO")   or ""
-        noteno   = row.get("NOTENO")   or ""
-        name     = row.get("NAME")     or ""
-        issdte   = row.get("ISSDTE")
-        daydiff  = row.get("DAYDIFF")
-        balance  = row.get("BALANCE")  or 0.0
-        woffdt   = row.get("WOFFDT")
-        spallow  = row.get("SPALLOW")  or 0.0
-        iis      = row.get("IIS")      or 0.0
-        totwoff  = row.get("TOTWOFF")  or 0.0
-        lastran  = row.get("LASTRAN")
-        lsttrncd = row.get("LSTTRNCD") or ""
-        modeldes = row.get("MODELDES") or ""
-        brabbr   = row.get("BRABBR")   or ""
-
-        first_branch = (branch != prev_branch)
-        first_catgy  = (catgy  != prev_catgy) or first_branch
-
-        is_last  = (idx == n_rows - 1)
-        next_row = rows[idx + 1] if not is_last else None
-        last_catgy   = is_last or (next_row["CATGY"]  != catgy  or
-                                   next_row["BRANCH"] != branch)
-        last_branch  = is_last or (next_row["BRANCH"] != branch)
-
-        # ── FIRST.BRANCH ──────────────────────
-        if first_branch:
-            PAGECNT = 0
-            BRBAL   = 0.0
-            BRSA    = 0.0
-            BRIIS   = 0.0
-            BRWOFF  = 0.0
-            BRAC    = 0
-            PAGECNT += 1
-            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
-
-        # ── FIRST.CATGY (not FIRST.BRANCH) ────
-        elif first_catgy:
-            PAGECNT = 0
-            BRBAL   = 0.0
-            BRSA    = 0.0
-            BRIIS   = 0.0
-            BRWOFF  = 0.0
-            BRAC    = 0
-            PAGECNT += 1
-            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
-
-        # ── Detail line ───────────────────────
-        # PUT @1 ACCTNO @12 NOTENO @18 NAME $24.
-        #     @43 ISSDTE DDMMYY8. @52 DAYDIFF 5.
-        #     @58 BALANCE 12.2 @71 WOFFDT @80 SPALLOW 10.2
-        #     @91 IIS 10.2 @102 TOTWOFF 12.2
-        #     @115 LASTRAN DDMMYY8. @124 LSTTRNCD $3. @128 MODELDES $6.
-        b = make_buf()
-        place(str(acctno),                    1,   b)
-        place(str(noteno),                    12,  b)
-        place(f"{str(name):<24}"[:24],        18,  b)
-        place(fmt_date_ddmmyy(issdte),        43,  b)
-        place(f"{int(daydiff or 0):>5}",      52,  b)
-        place(fmt_plain(balance, 12, 2),      58,  b)
-        place(str(woffdt or ""),              71,  b)
-        place(fmt_plain(spallow, 10, 2),      80,  b)
-        place(fmt_plain(iis, 10, 2),          91,  b)
-        place(fmt_plain(totwoff, 12, 2),      102, b)
-        place(fmt_date_ddmmyy(lastran),       115, b)
-        place(f"{str(lsttrncd):<3}"[:3],      124, b)
-        place(f"{str(modeldes):<6}"[:6],      128, b)
-        wr_to(lines_out, render(b))
-
-        LINECNT  += 1
-        BRBAL    += balance
-        BRSA     += spallow
-        BRIIS    += iis
-        BRWOFF   += totwoff
-        BRAC     += 1
-        TOTBRBAL += balance
-        TOTBRSA  += spallow
-        TOTBRIIS += iis
-        TOTBRWOF += totwoff
-        TOTBRAC  += 1
-
-        if LINECNT > PAGE_LINES:
-            PAGECNT += 1
-            LINECNT  = newpage_detail(branch, brabbr, catgy, rdate, PAGECNT, lines_out)
-
-        # ── LAST.CATGY ────────────────────────
-        if last_catgy:
-            wr_to(lines_out, sep91_line())
-
-            b = make_buf()
-            place("CATEGORY TOTAL",           1,   b)
-            place("NO OF A/C : ",             29,  b)
-            place(f"{BRAC:>8}",              43,  b)
-            place(fmt_plain(BRBAL,  12, 2),   59,  b)
-            place(fmt_plain(BRSA,   10, 2),   82,  b)
-            place(fmt_plain(BRIIS,  10, 2),   93,  b)
-            place(fmt_plain(BRWOFF, 12, 2),   107, b)
-            wr_to(lines_out, render(b))
-
-            wr_to(lines_out, sep91_line())
-            wr_to(lines_out, " ")
-
-        # ── LAST.BRANCH ───────────────────────
-        if last_branch:
-            b = make_buf()
-            place("BRANCH TOTAL",              1,   b)
-            place("NO OF A/C : ",              29,  b)
-            place(f"{TOTBRAC:>10}",           41,  b)
-            place(fmt_plain(TOTBRBAL, 12, 2),  59,  b)
-            place(fmt_plain(TOTBRSA,  10, 2),  82,  b)
-            place(fmt_plain(TOTBRIIS, 10, 2),  93,  b)
-            place(fmt_plain(TOTBRWOF, 12, 2),  107, b)
-            wr_to(lines_out, render(b))
-
-            wr_to(lines_out, sep91_line())
-            wr_to(lines_out, " ")
-
-            TOTBRBAL = 0.0
-            TOTBRSA  = 0.0
-            TOTBRIIS = 0.0
-            TOTBRWOF = 0.0
-            TOTBRAC  = 0
-
-        prev_branch = branch
-        prev_catgy  = catgy
-
-    return lines_out
-
-
-# ─────────────────────────────────────────────
-# OUTPUT FOR RPS – all branches
-# PROC SORT BY BRANCH CATGY DESCENDING BALANCE
-# ─────────────────────────────────────────────
-loan2_df = loan1_df.sort(
-    ["BRANCH", "CATGY", "BALANCE"],
-    descending=[False, False, True]
-)
-
-outwoff_lines = render_detail_report(loan2_df, RDATE)
-
-with open(OUTWOFF_PATH, "w", encoding="utf-8") as f:
-    for line in outwoff_lines:
-        f.write(line + "\n")
-
-print(f"Detail report (all branches) written to : {OUTWOFF_PATH}")
-
-# ─────────────────────────────────────────────
-# DETAIL REPORT FOR NON CAC BRANCH
-# WHERE SUBSTR(CAC,1,3) = 'NON'
-# ─────────────────────────────────────────────
-noncac_df = loan1_df.filter(
-    pl.col("CAC").str.slice(0, 3) == "NON"
-).sort(
-    ["BRANCH", "CATGY", "BALANCE"],
-    descending=[False, False, True]
-)
-
-print_lines = render_detail_report(noncac_df, RDATE)
-
-with open(PRINT_PATH, "w", encoding="utf-8") as f:
-    for line in print_lines:
-        f.write(line + "\n")
-
-print(f"Detail report (non-CAC branches) written to : {PRINT_PATH}")
-
-# ─────────────────────────────────────────────
-# SUMMARY REPORT  (PROC TABULATE equivalent)
-# BY CAC
-# CLASS BRABBR CATGY
-# VAR BALANCE
-# TABLE BRABBR ALL='TOTAL',
-#       (CATGY ALL='TOTAL') * (BALANCE) * (N SUM)
-# BOX='BRANCH' RTS=7
-# ─────────────────────────────────────────────
-loan2_sum_df = loan1_df.sort("CAC")
-
-summary_lines: list[str] = []
-
-def wr_sum(text: str = "", asa: str = ASA_NORM):
-    summary_lines.append(asa + text)
-
-# Collect unique CAC values preserving order
-cac_values = loan2_sum_df["CAC"].unique(maintain_order=True).to_list()
-
-for cac_val in cac_values:
-    cac_data = loan2_sum_df.filter(pl.col("CAC") == cac_val)
-
-    # Titles
-    wr_sum("REPORT NO : LNICDW10", ASA_PAGE)
-    wr_sum("PUBLIC BANK BERHAD")
-    wr_sum(
-        "SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)"
-        f" AS AT {RDATE}"
-    )
-    wr_sum(" ")
-
-    # Collect all CATGY and BRABBR values
-    catgy_vals  = sorted(cac_data["CATGY"].unique().to_list())
-    brabbr_vals = sorted(cac_data["BRABBR"].unique().to_list())
-
-    # Build aggregation: group by BRABBR x CATGY
-    agg_df = (
-        cac_data
-        .group_by(["BRABBR", "CATGY"])
-        .agg([
-            pl.col("BALANCE").count().alias("N"),
-            pl.col("BALANCE").sum().alias("SUM"),
-        ])
-    )
-
-    # Build lookup dict: (brabbr, catgy) → (n, sum)
-    cell: dict = {}
-    for r in agg_df.iter_rows(named=True):
-        cell[(r["BRABBR"], r["CATGY"])] = (r["N"], r["SUM"])
-
-    # Column width
-    COL_W  = 22    # each CATGY sub-block (N=6 + SUM=15 + sep)
-    RTS    = 7     # row title space (BOX='BRANCH')
-    N_W    = 6
-    SUM_W  = 15
-
-    # ── Header ────────────────────────────────
-    # Row 1: CATGY names + TOTAL
-    col_headers = catgy_vals + ["TOTAL"]
-    header_row1 = f"{'BRANCH':<{RTS}}"
-    for ch in col_headers:
-        header_row1 += f" {ch:^{COL_W - 1}}"
-    wr_sum(header_row1)
-
-    # Row 2: NO.OF A/C | AMOUNT(RM) sub-headers
-    header_row2 = " " * RTS
-    for _ in col_headers:
-        header_row2 += f" {'NO.OF A/C':>{N_W}} {'AMOUNT(RM)':>{SUM_W - 1}}"
-    wr_sum(header_row2)
-
-    sep_hdr = "-" * (RTS + len(col_headers) * COL_W)
-    wr_sum(sep_hdr)
-
-    # ── Data rows (per BRABBR) ────────────────
-    total_n:   dict[str, int]   = defaultdict(int)
-    total_sum: dict[str, float] = defaultdict(float)
-    grand_n   = 0
-    grand_sum = 0.0
-
-    for brabbr in brabbr_vals:
-        row_n   = 0
-        row_sum = 0.0
-        data_row = f"{str(brabbr):<{RTS}}"
-        for catgy in catgy_vals:
-            n, s = cell.get((brabbr, catgy), (0, 0.0))
-            data_row += f" {fmt_comma(n, N_W)} {fmt_comma(s, SUM_W - 1, 2)}"
-            row_n    += n
-            row_sum  += s
-            total_n[catgy]   += n
-            total_sum[catgy] += s
-        # TOTAL column
-        data_row += f" {fmt_comma(row_n, N_W)} {fmt_comma(row_sum, SUM_W - 1, 2)}"
-        grand_n   += row_n
-        grand_sum += row_sum
-        wr_sum(data_row)
-
-    wr_sum(sep_hdr)
-
-    # ── TOTAL row ─────────────────────────────
-    total_row = f"{'TOTAL':<{RTS}}"
-    for catgy in catgy_vals:
-        total_row += f" {fmt_comma(total_n[catgy], N_W)} {fmt_comma(total_sum[catgy], SUM_W - 1, 2)}"
-    total_row += f" {fmt_comma(grand_n, N_W)} {fmt_comma(grand_sum, SUM_W - 1, 2)}"
-    wr_sum(total_row)
-
-    wr_sum(sep_hdr)
-    wr_sum(" ")
-
-with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
-    for line in summary_lines:
-        f.write(line + "\n")
-
-print(f"Summary report written to : {SUMMARY_PATH}")
-
-# PROC DATASETS LIB=WORK NOLIST; DELETE LOAN1 LOAN2; RUN;
-# (DataFrames go out of scope; no explicit cleanup needed in Python)
-
-print(f"Total records processed : {loan1_df.height}")
-
-
-
-*+---------------------------------------------------------------+
- |  PROGRAM  : LNICDW10                                          |
- |  FUNCTION : DETAILS FOR WRITTEN-OFF A/CS FOR 983 & 993        |
- |             HP ONLY                                           | 
- |             (A MONTHLY REPORT)                                |
- +---------------------------------------------------------------+
-%INC PGM(PBBLNFMT);
-%INC PGM(PBBELF);
-
-TITLE;
-OPTIONS NONUMBER NODATE NOCENTER;
-
-DATA BRHDATA;
-   INFILE BRHFILE LRECL=80;
-   INPUT @2 BRANCH  3.
-         @6 BRHCODE $3.;
-RUN;
-
-*+---------------------------------------------------------------+
- |  THIS PART IS FOR HP PRODUCT CODE 983 & 993                   |
- +---------------------------------------------------------------+;
-DATA LOAN1;
-  FORMAT  CATGY  $10.;
-  SET BNM.LOANTEMP;
-  IF PRODUCT IN (983,993,678,679,698,699);
-  IF BORSTAT NE 'E';
-  SELECT(BORSTAT);
-     WHEN ('F') CATGY = 'DEFICIT';
-     WHEN ('I') CATGY = 'IRREGULAR';
-     WHEN ('R') CATGY = 'REPO';
-     WHEN ('T') CATGY = 'TOT LOSS';
-     WHEN ('E') CATGY = 'B.STATUS=E';
-     OTHERWISE CATGY = 'NON REPO';
-  END;
-  * BALANCE = SUM(BALANCE, FEEDUE);
-RUN;
-PROC SORT DATA=LOAN1; BY BRANCH; RUN;
-
-DATA LOAN1;
-  MERGE LOAN1(IN=PRESENT) BRHDATA;
-  BY BRANCH;
-  IF PRESENT=1 THEN OUTPUT LOAN1;
-RUN;
-PROC SORT DATA=LOAN1;BY ACCTNO NOTENO; RUN;
-*;
-DATA LNNOTE(KEEP=ACCTNO NOTENO MODELDES);
-  SET LOAN.LNNOTE;
-RUN;
-PROC SORT DATA=LNNOTE; BY ACCTNO NOTENO; RUN;
-*;
-DATA LOAN1;
-  MERGE LOAN1(IN=A) LNNOTE(IN=B); BY ACCTNO NOTENO;
-  IF A;
-RUN;
-
-*-------------------------------------*
-* MERGER WITH HARD CODE DATA          *
-*-------------------------------------*;
-PROC SORT DATA=LOAN1; BY ACCTNO; RUN;
-PROC SORT DATA=WOFF.HPWOFF OUT=HPWOFF; BY ACCTNO; RUN;
-
-DATA LOAN1;
-  MERGE LOAN1(IN=A) HPWOFF;
-  BY ACCTNO;
-  TOTWOFF = SUM(SPALLOW, IIS);
-  IF CAPBAL > 0 THEN TOTWOFF = CAPBAL; /* WEF Q3-2014 REPLACE IIS/SP */
-  CAC = PUT(BRANCH,CACNAME.);
-  BRABBR = PUT(BRANCH,BRCHCD.);
-  IF A;
-RUN;
-
-*-------------------------------------*
-* REPORT FORMAT                       *
-*-------------------------------------*;
-%MACRO PRNRPT;
-  IF _N_=1 THEN DO;
-     TOTBRBAL=0;
-     TOTBRSA=0;
-     TOTBRIIS=0;
-     TOTBRWOF=0;
-     TOTBRAC=0;
-  END;
-
-  IF FIRST.BRANCH THEN DO;
-     PAGECNT=0;
-     BRBAL=0;
-     BRSA=0;
-     BRIIS=0;
-     BRWOFF=0;
-     BRAC=0;
-     LINK NEWPAGE;
-  END;
-
-  IF FIRST.CATGY THEN DO;
-     PAGECNT=0;
-     BRBAL=0;
-     BRSA=0;
-     BRIIS=0;
-     BRWOFF=0;
-     BRAC=0;
-     IF NOT FIRST.BRANCH THEN DO;
-        LINK NEWPAGE;
-     END;
-  END;
-
-  PUT  @1   ACCTNO              @12  NOTENO
-       @18  NAME $24.           @43  ISSDTE DDMMYY8.
-       @52  DAYDIFF  5.         @58  BALANCE 12.2
-       @71  WOFFDT              @80  SPALLOW 10.2
-       @91  IIS 10.2            @102 TOTWOFF 12.2
-       @115  LASTRAN   DDMMYY8. @124 LSTTRNCD $3.
-       @128  MODELDES  $6.;
-
-  LINECNT + 1;
-  BRBAL + BALANCE;
-  BRSA + SPALLOW;
-  BRIIS + IIS;
-  BRWOFF + TOTWOFF;
-  BRAC + 1;
-  TOTBRBAL + BALANCE;
-  TOTBRSA + SPALLOW;
-  TOTBRIIS + IIS;
-  TOTBRWOF + TOTWOFF;
-  TOTBRAC + 1;
-
-  IF LINECNT > 56 THEN DO;
-     LINK NEWPAGE;
-  END;
-
-  IF LAST.CATGY THEN DO;
-     PUT  @41  91*'-';
-     PUT  @1   'CATEGORY TOTAL'     @29   'NO OF A/C : '
-          @43   BRAC   8.           @59   BRBAL 12.2
-          @82   BRSA   10.2         @93   BRIIS 10.2
-          @107  BRWOFF 12.2;
-     PUT  @41  91*'-';
-     PUT;
-  END;
-
-  IF LAST.BRANCH  THEN DO;
-     PUT  @1   'BRANCH TOTAL'          @29  'NO OF A/C : '
-          @41   TOTBRAC   10.          @59  TOTBRBAL 12.2
-          @82   TOTBRSA   10.2         @93  TOTBRIIS 10.2
-          @107  TOTBRWOF  12.2;
-     PUT  @41  91*'-';
-     PUT;
-     TOTBRBAL = 0;
-     TOTBRSA = 0;
-     TOTBRIIS = 0;
-     TOTBRWOF = 0;
-     TOTBRAC = 0;
-  END;
-  RETURN;
-
-  NEWPAGE:
-    PUT _PAGE_;
-    PAGECNT+1;
-    LINECNT=6;
-    PUT @1   'PROGRAM-ID : LNICDW10 - BRANCH : ' BRANCH  3.
-        @38  '(' BRABBR $3. ')'
-        @45  'P U B L I C   B A N K   B E R H A D'
-        @110 'PAGE NO.: ' PAGECNT;
-    PUT @040 'WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) '
-              CATGY   $10. " AS AT " "&RDATE";
-    PUT @1   ' ';
-    PUT @12  'NOTE                           ISSUE'
-        @71  'WRITTEN   SPECIFIC  INT.IN     TOT.WOFF'
-        @115 'LASTTRAN TRN  AKPK';
-    PUT @01  'ACCTNO     NUM   NAME                     DATE'
-        @52  'DAYS    BALANCE    -OFF DT   ALLOW(A)'
-        @091 'SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG';
-    PUT @1   134*'-';
-  RETURN;
-%MEND;
-
-*-------------------------------------*
-* OUTPUT FOR RPS                      *
-*-------------------------------------*;
-PROC SORT DATA=LOAN1 OUT=LOAN2;
-  BY BRANCH CATGY DESCENDING BALANCE;
-RUN;
-
-DATA _NULL_;
-  SET LOAN2 END=LAST;
-  BY BRANCH CATGY;
-  FILE OUTWOFF;
-  %PRNRPT;
-RUN;
-
-*-------------------------------------*
-* DETAIL REPORT FOR NON CAC BRANCH
-*-------------------------------------*;
-PROC SORT DATA=LOAN1 OUT=LOAN2;
-  WHERE SUBSTR(CAC,1,3) = 'NON';
-  BY BRANCH CATGY DESCENDING BALANCE;
-
-DATA _NULL_;
-  SET LOAN2 END=LAST;
-  BY BRANCH CATGY;
-  FILE PRINT;
-  %PRNRPT;
-RUN;
-
-*-------------------------------------*
-* SUMMARY REPORT
-*-------------------------------------*;
-PROC SORT DATA=LOAN1 OUT=LOAN2;
-   BY CAC;
-
-PROC TABULATE DATA=LOAN2 MISSING;
-   BY CAC;
-   CLASS BRABBR CATGY;
-   VAR BALANCE;
-   TABLE BRABBR=' ' ALL='TOTAL',
-         (CATGY=' ' ALL='TOTAL')*
-         (BALANCE=' ')*
-         (N='NO.OF A/C'*F=COMMA6. SUM='AMOUNT(RM)'*F=COMMA15.2)
-         / BOX='BRANCH' RTS=7;
-   TITLE1 'REPORT NO : LNICDW10';
-   TITLE2 'PUBLIC BANK BERHAD';
-   TITLE3 'SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)'
-          ' AS AT' &RDATE ;
-   TITLE4;
-RUN;
-
-PROC DATASETS LIB=WORK NOLIST; DELETE LOAN1 LOAN2; RUN;
+        # --------------------------------------------------------------
+        # DATA REPTDATE  (REPTDATE = today - 1 day)
+        # --------------------------------------------------------------
+        print("Initializing report parameters (REPTDATE = today - 1 day)...")
+        mv       = get_report_date_info()
+        rdate    = mv['RDATE']
+        preptdte = mv['PREPTDTE']
+        print(f"Report Date : {rdate}  (REPTYEAR={mv['REPTYEAR']} "
+              f"REPTMON={mv['REPTMON']} REPTDAY={mv['REPTDAY']})")
+        print(f"Report Week : {mv['NOWK']}")
+        print()
+
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCD006); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCD006.process_lnccd006(rdate)   # DO NOT CALL
+
+        # --------------------------------------------------------------
+        # LOANS IN NPL REPORT - BY CAC  ->  HP.RPS
+        # %INC PGM(LNCCDN10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDN10 - Loans in NPL Report by CAC")
+        print("=" * 80)
+        LNCCDN10.process_lnccdn10(rdate, OUTPUT_PATH_HP_RPS)
+        _kill_work_like_sas()
+        print()
+
+        # --------------------------------------------------------------
+        # /* %INC PGM(LNCCDR10); PROC DATASETS ... */  -> COMMENTED OUT
+        # --------------------------------------------------------------
+        # LNCCDR10.process_lnccdr10(rdate)   # DO NOT CALL
+
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT -> ARREARS.RPS
+        # %INC PGM(LNCCDQ10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDQ10 - Monthly Detail Listing for NPL 3 Months & Above")
+        print("=" * 80)
+        LNCCDQ10.process_lnccdq10(rdate, preptdte, OUTPUT_PATH_ARREARS_RPS)
+        _kill_work_like_sas()
+        print()
+
+        # --------------------------------------------------------------
+        # MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT -> WOFFHP.RPS
+        # %INC PGM(LNCCDW10);  PROC DATASETS LIB=WORK KILL NOLIST;
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: LNCCDW10 - Monthly Detail Listing for Written Off HP")
+        print("=" * 80)
+        LNCCDW10.process_lnccdw10(rdate, OUTPUT_PATH_WOFFHP_RPS)
+        _kill_work_like_sas()
+        print()
+
+        # /* PROC DATASETS LIB=BNM NOLIST; DELETE LOANTEMP; RUN; */ -> COMMENTED OUT
+
+        # --------------------------------------------------------------
+        # JCL: DELETE / CREATE IIS.RPS, SP1.RPS, SP2.RPS (LRECL=134)
+        # JCL: EIFMNPP1 - PRINT IIS, SP1, SP2 INTO RPS TEXT FILES
+        #      NPL6 = SAP.PBB.NPL.HP.SASDATA (read inside EIFMNPP1)
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEP: EIFMNPP1 - Write IIS / SP1 / SP2 in RPS format")
+        print("=" * 80)
+        _jcl_delete_create(OUTPUT_PATH_IIS_RPS,
+                           OUTPUT_PATH_SP1_RPS,
+                           OUTPUT_PATH_SP2_RPS)
+        EIFMNPP1.process_eifmnpp1(
+            rdate          = rdate,
+            output_iis_rps = OUTPUT_PATH_IIS_RPS,
+            output_sp1_rps = OUTPUT_PATH_SP1_RPS,
+            output_sp2_rps = OUTPUT_PATH_SP2_RPS,
+        )
+        print()
+
+        # --------------------------------------------------------------
+        # EIFMNPP2..EIFMNPP7: each is its own JCL block:
+        #   DELETE <x>.CAC -> CREATE <x>.CAC (LRECL=138) -> run SAS step
+        # (CAC911..CAC916 are temp datasets, DISP=(NEW,DELETE,DELETE),
+        #  handled inside each EIFMNPPn module.)
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("STEPS: EIFMNPP2..7 - Convert RPS to CAC format")
+        print("=" * 80)
+
+        print("  EIFMNPP2 - IIS     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_IIS_CAC)
+        EIFMNPP2.process_eifmnpp2(OUTPUT_PATH_IIS_RPS,     OUTPUT_PATH_IIS_CAC)
+
+        print("  EIFMNPP3 - SP1     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP1_CAC)
+        EIFMNPP3.process_eifmnpp3(OUTPUT_PATH_SP1_RPS,     OUTPUT_PATH_SP1_CAC)
+
+        print("  EIFMNPP4 - SP2     -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_SP2_CAC)
+        EIFMNPP4.process_eifmnpp4(OUTPUT_PATH_SP2_RPS,     OUTPUT_PATH_SP2_CAC)
+
+        print("  EIFMNPP5 - ARREARS -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_ARREARS_CAC)
+        EIFMNPP5.process_eifmnpp5(OUTPUT_PATH_ARREARS_RPS, OUTPUT_PATH_ARREARS_CAC)
+
+        print("  EIFMNPP6 - WOFFHP  -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_WOFFHP_CAC)
+        EIFMNPP6.process_eifmnpp6(OUTPUT_PATH_WOFFHP_RPS,  OUTPUT_PATH_WOFFHP_CAC)
+
+        print("  EIFMNPP7 - HP      -> CAC")
+        _jcl_delete_create(OUTPUT_PATH_HP_CAC)
+        EIFMNPP7.process_eifmnpp7(OUTPUT_PATH_HP_RPS,      OUTPUT_PATH_HP_CAC)
+
+        print()
+
+        # --------------------------------------------------------------
+        # Done
+        # --------------------------------------------------------------
+        print("=" * 80)
+        print("JOB COMPLETED SUCCESSFULLY")
+        print("=" * 80)
+        print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print("Outputs: RPS (LRECL=134) + CAC (LRECL=138) files as per JCL.")
+
+    except Exception as e:
+        print("\n" + "=" * 80)
+        print("JOB FAILED")
+        print("=" * 80)
+        print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)          # mirrors JCL step ABEND
+
+
+if __name__ == "__main__":
+    main()
