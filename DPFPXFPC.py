@@ -1,303 +1,225 @@
-OPTION NOCENTER;
+*+---------------------------------------------------------------+
+ |  PROGRAM  : LNCCDQ10                                          |
+ |  DATE     : 31.07.01                                          |
+ |  FUNCTION : DETAILS FOR NPL ACCOUNTS FOR CCD PFB.             |
+ |             (A MONTHLY REPORT)                                |
+ |  MODIFY   : 22 FEB 2006 ESMR 2005-610                         |
+ +---------------------------------------------------------------+;
+%INC PGM(PBBLNFMT);
 
-DATA REPTDATE;
-   SET NPL6.REPTDATE;
-   CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
+TITLE;
+OPTIONS NONUMBER NODATE;
 
- *--------------------------------------------------------------------*
- *  GETTING IIS ACCOUNTS FROM HP                                      *
- *--------------------------------------------------------------------*;
+DATA _NULL_;
+  SET BNM.REPTDATE;
+  IF MONTH(REPTDATE) EQ 1 THEN DO;
+     PMTH = 12;
+     PYEAR = YEAR(REPTDATE) - 1;
+  END;
+  ELSE DO;
+     PMTH = MONTH(REPTDATE) - 1;
+     PYEAR = YEAR(REPTDATE);
+  END;
+  PDATE = MDY(PMTH,1,PYEAR);
+  CALL SYMPUT('PREPTDTE',PDATE);
+  CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.));
+  CALL SYMPUT('REPTYEAR', PUT(REPTDATE, YEAR4.));
+  CALL SYMPUT('REPTMON', PUT(MONTH(REPTDATE), Z2.));
+  CALL SYMPUT('REPTDAY', PUT(DAY(REPTDATE), Z2.));
+RUN;
 
-PROC PRINTTO PRINT=RPSIIS NEW;
-*;
-PROC SORT DATA=NPL6.IIS OUT=NPLIIS;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPLIIS LABEL N;
-   FORMAT NETPROC CURBAL UHC NETBAL IISP SUSPEND RECOVER
-          RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI
-          TOTIIS COMMA14.2;
-   LABEL ACCTNO  = 'MNI ACCOUNT NO'
-         DAYS    = 'NO OF DAYS PAST DUE'
-         BORSTAT = 'BORROWER''S STATUS'
-         NETPROC = 'LIMIT'
-         CURBAL  = 'CURRENT BAL (A)'
-         UHC     = 'UNEARNED HIRING CHARGES (B)'
-         NETBAL  = 'NET BAL (A-B=C)'
-         IISP    = 'OPENING BAL FOR FINANCIAL YEAR (D)'
-         SUSPEND = 'INTEREST SUSPENDED DURING THE PERIOD (E)'
-         RECOVER = 'WRITTEN BACK TO PROFIT & LOSS (F)'
-         RECC    = 'REVERSAL OF CURRENT YEAR IIS (G)'
-         IISPW   = 'WRITTEN OFF (H)'
-         IIS     = 'IIS CLOSING BAL (D+E-F-G-H=I)'
-         OIP     = 'OPENING BAL FOR FINANCIAL YEAR (J)'
-         OISUSP  = 'OI SUSPENDED DURING THE PERIOD (K)'
-         OIRECV  = 'WRITTEN BACK TO PROFIT & LOSS (L)'
-         OIRECC  = 'REVERSAL OF CURRENT YEAR OI (M)'
-         OIW     = 'WRITTEN OFF (N)'
-         OI      = 'OI CLOSING BAL (J+K-L-M-N=O)'
-         TOTIIS  = 'TOTAL CLOSING BAL AS AT RPT DATE (I+O)';
-   VAR ACCTNO NAME DAYS BORSTAT NETPROC CURBAL UHC NETBAL
-       IISP SUSPEND RECOVER RECC IISPW IIS OIP OISUSP OIRECV
-       OIRECC OIW OI TOTIIS;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURBAL UHC NETBAL IISP SUSPEND RECOVER
-       RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI TOTIIS;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF INTEREST IN SUSPENSE FOR THE MONTH ENDING '
-          'AS AT : '&RDATE;
-   TITLE3 'REPORT ID : EIFMNPP1';
-*;
-  /* STOP  FR SEP 04
- *--------------------------------------------------------------------*
- *  GETTING IIS ACCOUNTS FROM HL & FL                                 *
- *--------------------------------------------------------------------*;
+PROC SORT DATA=BNM.LOANTEMP OUT=LNTEMP;
+  WHERE BALANCE > 0 AND BORSTAT NE 'Z' AND
+        PRODUCT IN &HPD;
+  BY BRANCH;
+RUN;
 
-PROC SORT DATA=NPOL6.IIS OUT=NPOLIIS;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-   PROC PRINT DATA=NPOLIIS LABEL N;
-      FORMAT NETPROC CURRBAL INTEREST NETBAL IISP SUSPEND RECOVER
-             RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI
-             TOTIIS COMMA14.2;
-      LABEL ACCTNO  = 'MNI ACCOUNT NO'
-            DAYS    = 'NO OF DAYS PAST DUE'
-            BORSTAT = 'BORROWER''S STATUS'
-            NETPROC = 'LIMIT'
-            CURRBAL  = 'CURRENT BAL (A)'
-            INTEREST= 'INTEREST (B)'
-            NETBAL  = 'NET BAL (A+B=C)'
-            IISP    = 'OPENING BAL FOR FINANCIAL YEAR (D)'
-            SUSPEND = 'INTEREST SUSPENDED DURING THE PERIOD (E)'
-            RECOVER = 'WRITTEN BACK TO PROFIT & LOSS (F)'
-            RECC    = 'REVERSAL OF CURRENT YEAR IIS (G)'
-            IISPW   = 'WRITTEN OFF (H)'
-            IIS     = 'IIS CLOSING BAL (D+E-F-G-H=I)'
-            OIP     = 'OPENING BAL FOR FINANCIAL YEAR (J)'
-            OISUSP  = 'OI SUSPENDED DURING THE PERIOD (K)'
-            OIRECV  = 'WRITTEN BACK TO PROFIT & LOSS (L)'
-            OIRECC  = 'REVERSAL OF CURRENT YEAR OI (M)'
-            OIW     = 'WRITTEN OFF (N)'
-            OI      = 'OI CLOSING BAL (J+K-L-M-N=O)'
-            TOTIIS  = 'TOTAL CLOSING BAL AS AT RPT DATE (I+O)';
-      VAR ACCTNO NAME DAYS BORSTAT NETPROC CURRBAL INTEREST NETBAL
-          IISP SUSPEND RECOVER RECC IISPW IIS OIP OISUSP OIRECV
-          OIRECC OIW OI TOTIIS;
-      BY BRANCH LOANTYP RISK;
-      PAGEBY BRANCH;
-      SUMBY RISK;
-      SUM NETPROC CURRBAL INTEREST NETBAL IISP SUSPEND RECOVER
-          RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI TOTIIS;
-      TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-      TITLE2 'MOVEMENTS OF INTEREST IN SUSPENSE FOR THE MONTH ENDING '
-             'AS AT : '&RDATE;
-      TITLE3 'REPORT ID : EIFMNPP1';
-*;
- *--------------------------------------------------------------------*
- *  GETTING IIS ACCOUNTS FROM ISLAMIC LOANS                           *
- *--------------------------------------------------------------------*;
-PROC SORT DATA=NPIL6.IIS OUT=NPILIIS;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPILIIS LABEL N;
-   FORMAT NETPROC CURRBAL INTEREST NETBAL IISP SUSPEND RECOVER
-         RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI
-         TOTIIS COMMA14.2;
-   LABEL ACCTNO  = 'MNI ACCOUNT NO'
-         DAYS    = 'NO OF DAYS PAST DUE'
-         BORSTAT = 'BORROWER''S STATUS'
-         NETPROC = 'LIMIT'
-         CURRBAL = 'CURRENT BAL (A)'
-         INTEREST='UNEARNED HIRING CHGES(UHC)/INTEREST(B)'
-         NETBAL  ='NET BAL (A-B=C)'
-         IISP    = 'OPENING BAL FOR FINANCIAL YEAR (D)'
-         SUSPEND = 'INTEREST SUSPENDED DURING THE PERIOD (E)'
-         RECOVER = 'WRITTEN BACK TO PROFIT & LOSS (F)'
-         RECC    = 'REVERSAL OF CURRENT YEAR IIS (G)'
-         IISPW   = 'WRITTEN OFF (H)'
-         IIS     = 'IIS CLOSING BAL (ACTUARIAL)'
-         OIP     = 'OPENING BAL FOR FINANCIAL YEAR (J)'
-         OISUSP  = 'OI SUSPENDED DURING THE PERIOD (K)'
-         OIRECV  = 'WRITTEN BACK TO PROFIT & LOSS (L)'
-         OIRECC  = 'REVERSAL OF CURRENT YEAR OI (M)'
-         OIW     = 'WRITTEN OFF (N)'
-         OI      = 'OI CLOSING BAL (J+K-L-M-N=O)'
-         TOTIIS  = 'TOTAL CLOSING BAL AS AT RPT DATE (I+O)';
-   VAR ACCTNO NAME DAYS BORSTAT NETPROC CURRBAL INTEREST NETBAL
-       IISP SUSPEND RECOVER RECC IISPW IIS OIP OISUSP OIRECV
-       OIRECC OIW OI TOTIIS;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURRBAL INTEREST NETBAL IISP SUSPEND RECOVER
-       RECC IISPW IIS OIP OISUSP OIRECV OIRECC OIW OI TOTIIS;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF INTEREST IN SUSPENSE FOR ISLAMIC LOANS '
-          'FOR THE MONTH ENDING AS AT : '&RDATE;
-   TITLE3 'REPORT ID : EIFMNPP1';
-*;
-  STOP */
- *--------------------------------------------------------------------*
- *  GETTING SP1 ACCOUNTS FROM HP                                      *
- *--------------------------------------------------------------------*;
+DATA BRHDATA;
+   INFILE BRHFILE LRECL=80;
+   INPUT @2 BRANCH  3.
+         @6 BRHCODE $3.;
+RUN;
+PROC SORT DATA=BRHDATA; BY BRANCH; RUN;
+DATA LNTEMP;
+  MERGE LNTEMP(IN=PRESENT) BRHDATA;
+  BY BRANCH;
+  IF PRESENT=1 THEN OUTPUT LNTEMP;
+RUN;
 
-PROC PRINTTO PRINT=RPSSP1 NEW;
-*;
-PROC SORT DATA=NPL6.SP1 OUT=NPLSP1;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPLSP1 LABEL N;
-   FORMAT NETPROC CURBAL UHC NETBAL IIS OSPRIN MARKETVL
-          NETEXP SPP1 SPPL RECOVER SPPW SP COMMA14.2;
-   LABEL ACCTNO   = 'MNI ACCOUNT NO'
-         DAYS     = 'NO OF DAYS PAST DUE'
-         BORSTAT  = 'BORROWER''S STATUS'
-         NETPROC  = 'LIMIT'
-         CURBAL   = 'CURRENT BAL (A)'
-         UHC      = 'UNEARNED HIRING CHARGES (B)'
-         NETBAL   = 'NET BAL (A-B=C)'
-         IIS      = 'IIS (E)'
-         OSPRIN   = 'PRINCIPAL OUTSTANDING (C-D-E=F)'
-         MARKETVL = 'REALISABLE VALUE (G)'
-         NETEXP   = 'NET EXPOSURE (F-G=H)'
-         SPP1     = 'OPENING BAL FOR FINANCIAL YEAR (I)'
-         SPPL     = 'PROVISION MADE AGAINST PROFIT & LOSS (J)'
-         RECOVER  = 'WRITTEN BACK TO PROFIT & LOSS (K)'
-         SPPW     = 'WRITTEN OFF AGAINST PROVISION (L)'
-         SP       = 'CLOSING BAL AS AT RPT DATE (I+J-K-L)';
-   VAR ACCTNO NAME DAYS BORSTAT NETPROC CURBAL UHC NETBAL
-       IIS OSPRIN MARKETVL NETEXP SPP1 SPPL RECOVER SPPW SP;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURBAL UHC NETBAL IIS OSPRIN MARKETVL
-       NETEXP SPP1 SPPL RECOVER SPPW SP;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING';
-   TITLE3 '(BASED ON PURCHASE PRICE LESS DEPRECIATION) '
-          'AS AT : '&RDATE;
-   TITLE4 'REPORT ID : EIFMNPP1';
-   /* STOP  FR SEP 04
- *--------------------------------------------------------------------*
- *  GETTING SP1 ACCOUNTS FROM HL & FL                                 *
- *--------------------------------------------------------------------*;
+*+---------------------------------------------------------------+
+ |  ONLY FOR HP PRODUCT,                                         |
+ |  PLUS IT IS NOT UNDER CAC BRANCHES....                        |
+ +---------------------------------------------------------------+;
+DATA LOAN;
+  SET LNTEMP;
+  IF ARREAR2 GE 3  OR BORSTAT = 'R' OR BORSTAT = 'I' OR
+     BORSTAT = 'T'  OR BORSTAT = 'F' OR BORSTAT = 'Y'
+     THEN OUTPUT;
+  IF ISSDTE GE &PREPTDTE AND DAYDIFF >= 8 THEN OUTPUT;
+RUN;
 
-PROC SORT DATA=NPOL6.SP1 OUT=NPOLSP1;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPOLSP1 LABEL N;
-   FORMAT NETPROC CURRBAL NETBAL OSPRIN REALISVL INTEREST
-          NETEXP SPP1 SPPL RECOVER SPPW SP COMMA14.2;
-   LABEL ACCTNO   = 'MNI ACCOUNT NO'
-         DAYS     = 'NO OF DAYS PAST DUE'
-         BORSTAT  = 'BORROWER''S STATUS'
-         NETPROC  = 'LIMIT'
-         CURRBAL  = 'CURRENT BAL (A)'
-         INTEREST = 'INTEREST (B)'
-         NETBAL   = 'NET BAL (A+B=C)'
-         OSPRIN   = 'PRINCIPAL OUTSTANDING (D=A)'
-         REALISVL = 'REALISABLE VALUE (G)'
-         NETEXP   = 'NET EXPOSURE (F-G=H)'
-         SPP1     = 'OPENING BAL FOR FINANCIAL YEAR (I)'
-         SPPL     = 'PROVISION MADE AGAINST PROFIT & LOSS (J)'
-         RECOVER  = 'WRITTEN BACK TO PROFIT & LOSS (K)'
-         SPPW     = 'WRITTEN OFF AGAINST PROVISION (L)'
-         SP       = 'CLOSING BAL AS AT RPT DATE (I+J-K-L)';
-   VAR ACCTNO NAME DAYS BORSTAT NETPROC CURRBAL INTEREST NETBAL
-       OSPRIN REALISVL NETEXP SPP1 SPPL RECOVER SPPW SP
-       LIABCODE;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURRBAL INTEREST NETBAL OSPRIN REALISVL
-       NETEXP SPP1 SPPL RECOVER SPPW SP;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING';
-   TITLE3 '(BASED ON PURCHASE PRICE LESS DEPRECIATION)';
-   TITLE4 'AS AT : '&RDATE;
-*;
- *--------------------------------------------------------------------*
- *  GETTING SP1 ACCOUNTS FROM ISLAMIC LOANS                           *
- *--------------------------------------------------------------------*;
-PROC SORT DATA=NPIL6.SP1 OUT=NPILSP1;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPILSP1 LABEL N;
-   FORMAT NETPROC CURRBAL NETBAL INTINSUS OSPRIN REALISVL INTEREST
-          NETEXP SPP1 SPPL RECOVER SPPW SP COMMA14.2;
-   LABEL ACCTNO   = 'MNI ACCOUNT NO'
-         DAYS     = 'NO OF DAYS PAST DUE'
-         BORSTAT  = 'BORROWER''S STATUS'
-         NETPROC  = 'LIMIT'
-         CURRBAL  = 'CURRENT BAL (A)'
-         INTEREST = 'UNEARNED HIRING CHGES(UHC)/INTEREST(B)'
-         NETBAL   = 'NET BAL (A-B=C)'
-         INTINSUS = 'INTEREST IN SUSPENSE (I+O=D)'
-         OSPRIN   = 'PRINCIPAL OUTSTANDING (D=A)'
-         REALISVL = 'REALISABLE VALUE (G)'
-         NETEXP   = 'NET EXPOSURE (F-G=H)'
-         SPP1     = 'OPENING BAL FOR FINANCIAL YEAR (I)'
-         SPPL     = 'PROVISION MADE AGAINST PROFIT & LOSS (J)'
-         RECOVER  = 'WRITTEN BACK TO PROFIT & LOSS (K)'
-         SPPW     = 'WRITTEN OFF AGAINST PROVISION (L)'
-         SP       = 'CLOSING BAL AS AT RPT DATE (I+J-K-L)';
-   VAR ACCTNO NAME DAYS BORSTAT NETPROC CURRBAL INTEREST NETBAL
-       INTINSUS OSPRIN REALISVL NETEXP SPP1 SPPL RECOVER SPPW SP
-       LIABCODE;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURRBAL INTEREST NETBAL INTINSUS OSPRIN REALISVL
-       NETEXP SPP1 SPPL RECOVER SPPW SP;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF SPECIFIC PROVISION FOR THE ISLAMIC LOANS';
-   TITLE3 '(BASED ON PURCHASE PRICE LESS DEPRECIATION)';
-   TITLE4 'FOR MONTH ENDING AS AT : '&RDATE;
-*;
-    STOP */
- *--------------------------------------------------------------------*
- *  GETTING SP2 ACCOUNTS FROM HP                                      *
- *--------------------------------------------------------------------*;
+DATA LOAN1;
+  FORMAT  TYPE  $53.;
+  SET LOAN;
+  IF BORSTAT = 'F' THEN ARREAR2 = 15;
+  ARREARS=PUT(ARREAR2, ARRCLASS.);
+  BLDATE2 =PUT(BLDATE,MMDDYY8.);
+  IF PRODUCT IN (380,381,700,705,720,725) THEN DO;
+     CAT  = 'A';
+     TYPE = 'HP DIRECT(CONV) ';
+     OUTPUT;
+  END;
+  IF PRODUCT IN (380,381) THEN DO;
+     CAT  = 'B';
+     TYPE = 'HP (380,381) ';
+     OUTPUT;
+  END;
+  IF PRODUCT IN (128,130,131,132) THEN DO;
+     CAT  = 'C';
+     TYPE = 'AITAB ';
+     OUTPUT;
+  END;
+RUN;
 
-PROC PRINTTO PRINT=RPSSP2 NEW;
+PROC SORT DATA=LOAN1; BY BRANCH;
 
-PROC SORT DATA=NPL6.SP2 OUT=NPLSP2;
-   BY BRANCH LOANTYP RISK DAYS ACCTNO;
-*;
-PROC PRINT DATA=NPLSP2 LABEL N;
-   FORMAT NETPROC CURBAL UHC NETBAL IIS OSPRIN OTHERFEE MARKETVL
-          NETEXP SPP2 SPPL RECOVER SPPW SP COMMA14.2;
-   LABEL ACCTNO   = 'MNI ACCOUNT NO'
-         VINNO    = 'AA NUMBER'
-         DAYS     = 'NO OF DAYS PAST DUE'
-         BORSTAT  = 'BORROWER''S STATUS'
-         NETPROC  = 'LIMIT'
-         CURBAL   = 'CURRENT BAL (A)'
-         UHC      = 'UNEARNED HIRING CHARGES (B)'
-         NETBAL   = 'NET BAL (A-B=C)'
-         IIS      = 'IIS (E)'
-         OSPRIN   = 'PRINCIPAL OUTSTANDING (C-D-E=F)'
-         OTHERFEE = 'OTHER FEES'
-         MARKETVL = 'REALISABLE VALUE (G)'
-         NETEXP   = 'NET EXPOSURE (F-G=H)'
-         SPP2     = 'OPENING BAL FOR FINANCIAL YEAR (I)'
-         SPPL     = 'PROVISION MADE AGAINST PROFIT & LOSS (J)'
-         RECOVER  = 'WRITTEN BACK TO PROFIT & LOSS (K)'
-         SPPW     = 'WRITTEN OFF AGAINST PROVISION (L)'
-         SP       = 'CLOSING BAL AS AT RPT DATE (I+J-K-L)';
-   VAR ACCTNO NAME VINNO DAYS BORSTAT NETPROC CURBAL UHC
-       NETBAL IIS OSPRIN OTHERFEE MARKETVL NETEXP SPP2
-       SPPL RECOVER SPPW SP;
-   BY BRANCH LOANTYP RISK;
-   PAGEBY BRANCH;
-   SUMBY RISK;
-   SUM NETPROC CURBAL UHC NETBAL IIS OSPRIN OTHERFEE MARKETVL
-       NETEXP SPP2 SPPL RECOVER SPPW SP;
-   TITLE1 'PUBLIC BANK - (NPL FROM 3 MONTHS & ABOVE)';
-   TITLE2 'MOVEMENTS OF SPECIFIC PROVISION FOR THE MONTH ENDING';
-   TITLE3 '(BASED ON DEPRECIATED PP FOR UNSCHEDULED GOODS) '
-          'AS AT : '&RDATE;
-   TITLE4 'REPORT ID : EIFMNPP1';
+DATA LOAN1;
+  MERGE LOAN1(IN=PRESENT) BRHDATA;
+  BY BRANCH;
+  IF PRESENT=1 THEN OUTPUT LOAN1;
+RUN;
 
+PROC SORT DATA=LOAN1 OUT=LOAN1;
+  BY CAT BRANCH ARREAR2 DAYDIFF;
+RUN;
+
+DATA _NULL_;
+  SET LOAN1 END=LAST;
+  BY CAT BRANCH ARREAR2 DAYDIFF;
+  FILE OUTFILE;
+
+  IF _N_=1 THEN DO;
+     TOTAL=0;
+  END;
+
+  IF FIRST.CAT    THEN DO;
+     PAGECNT=0;
+     BRHARR=0;
+     BRHAMT=0;
+     BRHCAP=0;
+     BRHCAPB=0;
+     LINK NEWPAGE;
+  END;
+
+  IF FIRST.BRANCH THEN DO;
+     PAGECNT=0;
+     BRHAMT=0;
+     BRHCAPB=0;
+     IF NOT FIRST.CAT THEN DO;
+        LINK NEWPAGE;
+     END;
+  END;
+
+  IF FIRST.ARREAR2 THEN DO;
+     BRHARR=0;
+     BRHCAP=0;
+  END;
+
+  PUT  @1   BRHCODE
+       @5   ACCTNO              @16  NAME
+       @41  NOTENO              @54  PRODUCT
+       @59  BORSTAT             @68  ISSDTE   DDMMYY8.
+       @79  DAYDIFF             @84  ARREARS
+       @98  BALANCE  COMMA17.2  @116 NOISTLPD COMMA7.
+       @127 DELQCD   $5. ;
+  PUT  @5   LASTRAN  DDMMYY8.   @16  MATURDT  DDMMYY8.
+       @29  LSTTRNAM COMMA17.2  @46  PAYAMT   COMMA11.2
+       @59  COLLDESC;
+  PUT  @35   CAP COMMA16.2;
+  PUT  @1   ' ';
+  LINECNT + 4;
+  BRHARR + BALANCE;
+  BRHAMT + BALANCE;
+  BRHCAP + CAP;
+  BRHCAPB + CAP;
+  TOTALCAP + CAP;
+  TOTAL + BALANCE;
+
+  IF LINECNT > 56 THEN DO;
+     LINK NEWPAGE;
+  END;
+
+  IF LAST.ARREAR2 THEN DO;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT  @5   'SUBTOTAL'         @35 BRHCAP COMMA16.2
+                                 @100 BRHARR COMMA17.2;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT;
+     LINECNT + 4;
+  END;
+
+  IF LINECNT > 56 THEN DO;
+     LINK NEWPAGE;
+  END;
+
+  IF LAST.BRANCH THEN DO;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT  @5   'BRANCH TOTAL'    @35 BRHCAPB COMMA16.2
+                                 @100 BRHAMT COMMA17.2;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT;
+  END;
+
+  IF LAST.CAT   THEN DO;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT  @5   'GRAND TOTAL'     @35 TOTALCAP COMMA16.2
+                                   @100 TOTAL COMMA17.2;
+     PUT  @41  '----------------------------------------'
+          @81  '----------------------------------------'
+          @121 '----------';
+     PUT;
+     TOTAL = 0;
+  END;
+  RETURN;
+
+  NEWPAGE:
+    PUT _PAGE_;
+    PAGECNT+1;
+    LINECNT=6;
+    PUT @1   'PROGRAM-ID : LNCCDQ10 - BRANCH : ' BRANCH  3.
+        @43  'P U B L I C   B A N K   B E R H A D'
+        @118 'PAGE NO.: ' PAGECNT;
+    PUT @39  TYPE '2 MTHS & ABOVE AND NEW A/C WITH ARREAR '
+             'AS AT ' "&RDATE";
+    PUT @1   ' ';
+    PUT @1   'BRH'
+        @5   'ACCTNO'           @16 'NAME'
+        @40  'NOTENO'           @50 'PRODUCT'
+        @59  'BORSTAT'          @68 'ISSUE DT'
+        @78  'DAYS'             @84 'ARREARS'
+        @108 'BALANCE'          @116 'NO ISTL'
+        @127 'DELQ';
+    PUT @1   ' '
+        @5   'LST TR DT'        @16  'MAT. DATE'
+        @36  'LST TR AMT'       @49  'ISTL AMT'
+        @69  'COLLATERAL DESCRIPTION'
+        @116 '   PAID'          @127 'CODE';
+    PUT @35   'CAPCLOSE';
+    PUT @1   '----------------------------------------'
+        @41  '----------------------------------------'
+        @81  '----------------------------------------'
+        @121 '----------';
+  RETURN;
+RUN;
+
+PROC DATASETS LIB=WORK NOLIST; DELETE LOAN1; RUN;
