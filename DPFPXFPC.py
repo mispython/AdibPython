@@ -1,300 +1,765 @@
-#!/usr/bin/env python3
-"""
-Program: EIFMNPLP - NPL Report Generation Job
-Job: JOB02042
-Purpose: Orchestrates NPL report generation in the SAME ORDER and with the
-         SAME active/inactive steps as the original SAS/JCL stream.
+//EIBMTLCR JOB MSGCLASS=X,MSGLEVEL=(1,1),REGION=64M,NOTIFY=&SYSUID
+/*JOBPARM S=S1M1
+//*---------------------------------------------------------------------
+//* PROGRAM  : EIBMTLCR
+//* ESMR     : 2015-1410 (AAB)
+//* DESC     : CREATE NEW REPORT TO CATER FOR LIQUIDITY COVERAGE RATIO
+//*            (LCR) MONITORING TOOLS ON CONCENTRATION OF FUNDING
+//*            (LIABILITIES) IN LARGEST 100 EXPOSURES TO COUNTERPARTIES
+//*---------------------------------------------------------------------
+//DELETE   EXEC PGM=IEFBR14
+//DD1      DD DISP=(MOD,DELETE,DELETE),
+//            SPACE=(TRK,(1,10)),
+//            DSN=SAP.PBB.LCR.COF100T1.TEXT
+//DD2      DD DISP=(MOD,DELETE,DELETE),
+//            SPACE=(TRK,(1,10)),
+//            DSN=SAP.PBB.LCR.COF100T2.TEXT
+//DD3      DD DISP=(MOD,DELETE,DELETE),
+//            SPACE=(TRK,(1,10)),
+//            DSN=SAP.PBB.LCR.COF100T3.TEXT
+//DD4      DD DISP=(MOD,DELETE,DELETE),
+//            SPACE=(TRK,(1,10)),
+//            DSN=SAP.PBB.LCR.COFTOPTI.TEXT
+//DD5      DD DISP=(MOD,DELETE,DELETE),
+//            SPACE=(TRK,(1,10)),
+//            DSN=SAP.PBB.LCR.COFTOPTC.TEXT
+//*
+//EIBMTLCR EXEC SAS609
+//PGM      DD DSN=SAP.BNM.PROGRAM,DISP=SHR
+//LCR      DD DSN=SAP.PBB.LCR.SASDATA,DISP=SHR
+//LIST     DD DSN=SAP.PBB.LCR.LISTDATA,DISP=OLD
+//TEMPL    DD DSN=SAP.PBB.LCR.COF100.TEMPLATE,DISP=SHR
+//COFOUT1  DD DSN=SAP.PBB.LCR.COF100T1.TEXT,
+//            DISP=(NEW,CATLG,DELETE),
+//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
+//            SPACE=(TRK,(10,5)),UNIT=SYSDA
+//COFOUT2  DD DSN=SAP.PBB.LCR.COF100T2.TEXT,
+//            DISP=(NEW,CATLG,DELETE),
+//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
+//            SPACE=(TRK,(10,5)),UNIT=SYSDA
+//COFOUT3  DD DSN=SAP.PBB.LCR.COF100T3.TEXT,
+//            DISP=(NEW,CATLG,DELETE),
+//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
+//            SPACE=(TRK,(10,5)),UNIT=SYSDA
+//COFOUTI  DD DSN=SAP.PBB.LCR.COFTOPTI.TEXT,
+//            DISP=(NEW,CATLG,DELETE),
+//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
+//            SPACE=(TRK,(10,5)),UNIT=SYSDA
+//COFOUTC  DD DSN=SAP.PBB.LCR.COFTOPTC.TEXT,
+//            DISP=(NEW,CATLG,DELETE),
+//            DCB=(RECFM=FB,LRECL=2000,BLKSIZE=20000),
+//            SPACE=(TRK,(10,5)),UNIT=SYSDA
+//SFTPFL   DD DSN=&&FTPPUT,DISP=(NEW,PASS),
+//            SPACE=(TRK,(1)),UNIT=SYSDA,RECFM=FB,LRECL=80
+//SASLIST  DD SYSOUT=*
+//SYSIN    DD *
 
-Original SAS flow (active steps only):
-    DATA REPTDATE                       (derive NOWK/RDATE/REPTYEAR/REPTMON/REPTDAY)
-    /* %INC PGM(LNCCD006) */            <-- COMMENTED OUT in original
-    %INC PGM(LNCCDN10)                  <-- ACTIVE   (-> HP.RPS)
-    PROC DATASETS LIB=WORK KILL
-    /* %INC PGM(LNCCDR10) */            <-- COMMENTED OUT in original
-    %INC PGM(LNCCDQ10)                  <-- ACTIVE   (-> ARREARS.RPS)
-    PROC DATASETS LIB=WORK KILL
-    %INC PGM(LNCCDW10)                  <-- ACTIVE   (-> WOFFHP.RPS)
-    PROC DATASETS LIB=WORK KILL
+OPTIONS YEARCUTOFF=1960 NOCENTER NODATE NONUMBER MISSING=' ';
 
-Original JCL flow:
-    DELETE/CREATE IIS.RPS, SP1.RPS, SP2.RPS   (LRECL=134)
-    EIFMNPP1  (NPL6 = NPL.HP.SASDATA -> IIS/SP1/SP2 RPS)
-    DELETE/CREATE IIS.CAC    ; EIFMNPP2 (IIS.RPS     -> IIS.CAC)
-    DELETE/CREATE SP1.CAC    ; EIFMNPP3 (SP1.RPS     -> SP1.CAC)
-    DELETE/CREATE SP2.CAC    ; EIFMNPP4 (SP2.RPS     -> SP2.CAC)
-    DELETE/CREATE ARREARS.CAC; EIFMNPP5 (ARREARS.RPS -> ARREARS.CAC)
-    DELETE/CREATE WOFFHP.CAC ; EIFMNPP6 (WOFFHP.RPS  -> WOFFHP.CAC)
-    DELETE/CREATE HP.CAC     ; EIFMNPP7 (HP.RPS      -> HP.CAC)
+%INC PGM(PBBLNFMT);
 
-Notes:
-  * LNCCD006 and LNCCDR10 are intentionally NOT executed (commented out in SAS).
-  * LOAN.REPTDATE is NOT read.  REPTDATE = today - timedelta(days=1).
-  * PREPTDTE is a Python-only helper passed to LNCCDQ10 (SAS derives it itself
-    from BNM.REPTDATE).
-  * None of these programs writes a SAS dataset (sas7bdat), so saspy is not needed.
-"""
+PROC FORMAT;
+   VALUE $BICTAG
+      '95311'                        = 'A1.01'
+      '95312'                        = 'A1.02'
+      '95313'                        = 'A1.03'
+      '95810'                        = 'A1.04'
+      '95820'                        = 'A1.05'
+      '95830','9583X'                = 'A1.06'
+      '95840'                        = 'A1.07'
+      '95329'                        = 'A1.08'
+      '953XX'                        = 'A1.09'
+      '9531X'                        = 'A1.10'
+      '96311'                        = 'B1.01'
+      '96313'                        = 'B1.02'
+      '96810'                        = 'B1.03'
+      '96820'                        = 'B1.04'
+      '96830','9683X'                = 'B1.05'
+      '96840'                        = 'B1.06'
+      '96329'                        = 'B1.07'
+       OTHER                         = '     '
+       ;
+RUN;
 
-import sys
-from datetime import datetime, date, timedelta
-from pathlib import Path
+DATA _NULL_;
+   SET LCR.REPTDATE;
+   CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
+   CALL SYMPUT('REPTMON',PUT(MONTH(REPTDATE),Z2.));
+   CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
+   CALL SYMPUT('RPTDT',PUT(REPTDATE,YYMMDDN6.));
+   CALL SYMPUT('FILDT',PUT(REPTDATE,DDMMYYN6.));
+   CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY10.));
+RUN;
 
-# --- Active subordinate programs (matches JCL SYSIN / %INC) -----------------
-import LNCCDN10
-import LNCCDQ10
-import LNCCDW10
-import EIFMNPP1
-import EIFMNPP2
-import EIFMNPP3
-import EIFMNPP4
-import EIFMNPP5
-import EIFMNPP6
-import EIFMNPP7
+%LET EXCLCIS=%STR();
+PROC SQL NOPRINT;
+   SELECT DISTINCT CUSTNO INTO :EXCLCIS SEPARATED BY ','
+     FROM LIST.KEEP_TOP_DEP_EXCL_PBB
+    WHERE CUSTNO > 0;
+QUIT;
 
-# --- Inactive programs: commented out in original SAS -----------------------
-# import LNCCD006   # /* %INC PGM(LNCCD006); ... */  -> NOT run
-# import LNCCDR10   # /* %INC PGM(LNCCDR10); ... */  -> NOT run
+PROC SORT DATA=LCR.VOSTRO OUT=VOSTRO; BY ACCTNO; RUN;
 
+DATA VOSTRO;
+   MERGE VOSTRO(IN=A) LCR.CISINFO;
+   BY ACCTNO;
+   IF A;
+   CMMCODE = '953XX';  *VOSTRO;
+   KEEP CMMCODE BRANCH ACCTNO CUSTCD CUSTNAME PRODUCT CURCODE
+        AMOUNT CUSTNO NEWIC CUSTNAME;
+RUN;
 
-# ============================================================================
-# CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
-# ============================================================================
+DATA CMM;
+   SET LCR.CMM&REPTMON VOSTRO;
+RUN;
+PROC SORT DATA=CMM; BY NEWIC; RUN;
 
-# RPS files (LRECL=134 in JCL)
-# IIS/SP1/SP2 are DELETEd + CREATEd by this job and written by EIFMNPP1.
-OUTPUT_PATH_IIS_RPS     = Path("SAP_PBB_NPL_IIS_RPS.txt")
-OUTPUT_PATH_SP1_RPS     = Path("SAP_PBB_NPL_SP1_RPS.txt")
-OUTPUT_PATH_SP2_RPS     = Path("SAP_PBB_NPL_SP2_RPS.txt")
-# written by the LNCCD* programs
-OUTPUT_PATH_ARREARS_RPS = Path("SAP_PBB_NPL_ARREARS_RPS.txt")   # LNCCDQ10
-OUTPUT_PATH_WOFFHP_RPS  = Path("SAP_PBB_NPL_WOFFHP_RPS.txt")    # LNCCDW10
-OUTPUT_PATH_HP_RPS      = Path("SAP_PBB_NPL_HP_RPS.txt")        # LNCCDN10
+PROC SORT DATA=LIST.COF_MNI_DEPOSITOR_LIST
+           OUT=COF_MNI_IDNO(KEEP=DEPID DEPGRP BUSSREG) NODUPKEY;
+   BY BUSSREG;
+RUN;
 
-# CAC outputs (written by EIFMNPP2..7; LRECL=138 in JCL)
-OUTPUT_PATH_IIS_CAC     = Path("SAP_PBB_NPL_IIS_CAC.txt")
-OUTPUT_PATH_SP1_CAC     = Path("SAP_PBB_NPL_SP1_CAC.txt")
-OUTPUT_PATH_SP2_CAC     = Path("SAP_PBB_NPL_SP2_CAC.txt")
-OUTPUT_PATH_ARREARS_CAC = Path("SAP_PBB_NPL_ARREARS_CAC.txt")
-OUTPUT_PATH_WOFFHP_CAC  = Path("SAP_PBB_NPL_WOFFHP_CAC.txt")
-OUTPUT_PATH_HP_CAC      = Path("SAP_PBB_NPL_HP_CAC.txt")
+DATA MNISRC1 XMNISRC(DROP=DEPID DEPGRP);
+   MERGE CMM(IN=A) COF_MNI_IDNO(RENAME=(BUSSREG=NEWIC));
+   BY NEWIC;
+   IF A;
+   IF CUSTNO IN (&EXCLCIS) THEN EXCL = 'Y';
+   IF DEPID > 0 THEN OUTPUT MNISRC1;
+   ELSE              OUTPUT XMNISRC;
+RUN;
 
+PROC SORT DATA=XMNISRC OUT=CMM; BY CUSTNO; RUN;
+PROC SORT DATA=LIST.COF_MNI_DEPOSITOR_LIST
+           OUT=COF_MNI_CUST(KEEP=DEPID DEPGRP CUSTNO) NODUPKEY;
+   BY CUSTNO;
+RUN;
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
+DATA MNISRC2 XMNISRC(DROP=DEPID);
+   MERGE CMM(IN=A) COF_MNI_CUST;
+   BY CUSTNO;
+   IF A;
+   IF DEPID > 0 THEN OUTPUT MNISRC2;
+   ELSE              OUTPUT XMNISRC;
+RUN;
 
-def get_report_date_info():
-    """
-    Equivalent to the DATA REPTDATE step.
-    LOAN.REPTDATE is replaced by: today - timedelta(days=1).
-    """
-    reptdate = datetime.combine(date.today() - timedelta(days=1),
-                                datetime.min.time())
+DATA XMNISRC;
+   SET XMNISRC;
+   BY CUSTNO;
+   RETAIN DEPID;
+   IF _N_ = 1 THEN DEPID = 5000;
+   IF FIRST.CUSTNO THEN DEPID = DEPID + 1;
+   DEPGRP = CUSTNAME;
+RUN;
 
-    day = reptdate.day
+DATA MNISRC;
+   SET MNISRC1 MNISRC2 XMNISRC;
+   BIC = SUBSTR(CMMCODE,1,5);
+   SELECT(BIC);
+      WHEN('95311','96311') FD   = AMOUNT;
+      WHEN('95312')         SA   = AMOUNT;
+      WHEN('95313','96313') CA   = AMOUNT;
+      WHEN('953XX'        ) VOST = AMOUNT;
+      WHEN('9531X'        ) GOLD = AMOUNT;
+      WHEN('95840','96840') RNID = AMOUNT;
+      OTHERWISE             DELETE;
+   END;
+   IF EXCL NE 'Y' THEN DO; *19-3747;
+      FD2   = FD  ;
+      SA2   = SA  ;
+      CA2   = CA  ;
+      RNID2 = RNID;
+   END;
+   IF CUSTCD IN ('77','78','95','96') THEN CUSTYPE = 'I';
+   ELSE                                    CUSTYPE = 'C';
+RUN;
+PROC SORT; BY DEPID DEPGRP CUSTYPE; RUN;
+PROC SUMMARY DATA=MNISRC NWAY;
+   BY DEPID DEPGRP CUSTYPE;
+   VAR FD SA CA VOST GOLD RNID FD2 SA2 CA2 RNID2;
+   OUTPUT OUT=LIST.MNITOT(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
 
-    # ---- SELECT(DAY(REPTDATE)) ------------------------------------------
-    if day == 8:
-        wk = '1'
-    elif day == 15:
-        wk = '2'
-    elif day == 22:
-        wk = '3'
-    else:
-        wk = '4'
+%LET EXCLEQU=%STR();
+PROC SQL NOPRINT;
+   SELECT COMPRESS(CAT("'",CUSTNO,"'")) INTO :EXCLEQU SEPARATED BY ','
+     FROM LIST.KEEP_TOP_DEP_EXCL_EQU_PBB
+    WHERE CUSTNO NE '';
+QUIT;
 
-    # ---- PREPTDTE: first day of PREVIOUS month (Python-only helper) ------
-    if reptdate.month == 1:
-        pmth, pyear = 12, reptdate.year - 1
-    else:
-        pmth, pyear = reptdate.month - 1, reptdate.year
-    preptdte = datetime(pyear, pmth, 1)
+DATA CMM;
+   SET LCR.EQU&REPTMON;
+   WHERE CUSTNO NE '';
+   IF CUSTNO IN (&EXCLEQU) THEN EXCL = 'Y';
+RUN;
+PROC SORT; BY CUSTNO; RUN;
 
-    # ---- CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.)) -------------------
-    # DDMMYY8. => dd/mm/yy  (e.g. 08/03/24)
-    rdate = f"{reptdate.day:02d}/{reptdate.month:02d}/{str(reptdate.year)[2:]}"
+PROC SORT DATA=LIST.COF_EQU_DEPOSITOR_LIST
+           OUT=COF_EQU_CUST(KEEP=DEPID DEPGRP CUSTNO LINKID) NODUPKEY;
+   BY CUSTNO;
+RUN;
 
-    return {
-        'NOWK':      wk,                                  # CALL SYMPUT('NOWK')
-        'RDATE':     rdate,                               # CALL SYMPUT('RDATE')
-        'REPTYEAR':  f"{reptdate.year:04d}",              # CALL SYMPUT('REPTYEAR')
-        'REPTMON':   f"{reptdate.month:02d}",             # CALL SYMPUT('REPTMON')
-        'REPTDAY':   f"{reptdate.day:02d}",               # CALL SYMPUT('REPTDAY')
-        'REPTDATE':  reptdate,
-        'PREPTDTE':  preptdte,
-    }
+DATA EQUSRC XEQUSRC(DROP=DEPID);
+   MERGE CMM(IN=A) COF_EQU_CUST;
+   BY CUSTNO;
+   IF A;
+   IF DEPID > 0 THEN OUTPUT EQUSRC;
+   ELSE              OUTPUT XEQUSRC;
+RUN;
 
+DATA XEQUSRC;
+   SET XEQUSRC;
+   BY CUSTNO;
+   RETAIN DEPID;
+   IF _N_ = 1 THEN DEPID = 50005000;
+   IF FIRST.CUSTNO THEN DEPID = DEPID + 1;
+   IF DEPGRP = '' THEN DEPGRP = CUSTNAME;
+   IF DEPGRP = '' THEN DEPGRP = CUSTNO;
+RUN;
 
-def _kill_work_like_sas():
-    """
-    Placeholder for 'PROC DATASETS LIB=WORK KILL NOLIST; RUN;'
-    Each SAS step drops its WORK datasets before the next step.
-    If your Python modules keep intermediate dataframes in module globals,
-    reset them here.  Safe no-op otherwise.
-    """
-    return
+DATA EQUSRC;
+   SET EQUSRC(IN=A) XEQUSRC;
+   BIC = SUBSTR(CMMCODE,1,5);
+   SELECT(BIC);
+      WHEN('95830','96830','9583X','9683X') STD  = AMOUNT;
+      WHEN('95840','96840')                 NID  = AMOUNT;
+      WHEN('95810','96810')                 IBB  = AMOUNT;
+      WHEN('95820','96820')                 REPO = AMOUNT;
+      WHEN('95329','96329')                 DCI  = AMOUNT;
+      OTHERWISE                             DELETE;
+   END;
+   IF EXCL NE 'Y' THEN DO; *19-3747;
+      STD2  = STD;
+      NID2  = NID;
+      DCI2  = DCI;
+   END;
+   IF BIC IN ('95850','96850') THEN DELETE; *N/A;
+   IF A & LINKID = . THEN LINKID = 50000000+DEPID;
+   IF LINKID = . THEN LINKID = DEPID;
+   IF CUSTFISS IN ('77','78','95','96') THEN CUSTYPE = 'I';
+   ELSE                                      CUSTYPE = 'C';
+RUN;
+PROC SORT; BY LINKID DEPGRP CUSTYPE; RUN;
 
+PROC SUMMARY DATA=EQUSRC NWAY;
+   BY LINKID DEPGRP CUSTYPE;
+   VAR STD NID IBB REPO DCI STD2 NID2 DCI2;
+   OUTPUT OUT=LIST.EQUTOT(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
 
-def _jcl_delete(path):
-    """JCL: EXEC PGM=IEFBR14 with DISP=(MOD,DELETE,DELETE) -> delete if exists."""
-    Path(path).unlink(missing_ok=True)
+DATA ALLSRC;
+   MERGE LIST.MNITOT LIST.EQUTOT(RENAME=(LINKID=DEPID CUSTYPE=CUSTYPEQ
+                                         DEPGRP=DEPGRPEQ));
+   BY DEPID;
+   IF DEPGRP = '' THEN DEPGRP = DEPGRPEQ;
+   IF CUSTYPE= '' THEN CUSTYPE= CUSTYPEQ;
+   NID = SUM(NID,RNID); *17-766;
+   TOT = SUM(FD,SA,GOLD,CA,STD,NID,IBB,REPO,DCI,VOST);
+   *19-3747;
+   MNI = SUM(FD2,SA2,CA2,RNID2);
+   EQU = SUM(STD2,NID2,DCI2);
+   TOT2= SUM(MNI,EQU);
+RUN;
+PROC SORT; BY DEPID DEPGRP CUSTYPE; RUN;
 
+PROC SUMMARY DATA=ALLSRC NWAY;
+   BY DEPID DEPGRP CUSTYPE;
+   VAR TOT2 MNI EQU;
+   OUTPUT OUT=ALLTOT2(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
+PROC SORT DATA=ALLTOT2; BY CUSTYPE DESCENDING TOT2; RUN;
 
-def _jcl_create(path):
-    """JCL: EXEC PGM=IEFBR14 with DISP=(NEW,CATLG,DELETE) -> new empty file."""
-    Path(path).write_text('')
+%MACRO REPORT(CTYPE,DESC);
+DATA ALLTOT;
+   SET ALLTOT2(WHERE=(CUSTYPE="&CTYPE") OBS=50);
+   RANK = _N_;
+   DLM='05'X;
+   FILE COFOUT&CTYPE;
+   IF _N_=1 THEN DO;
+      PUT @001 'PUBLIC BANK BERHAD'
+          /    "TOP 50 LARGEST DEPOSITORS AS AT &RDATE"
+          /
+          /    "(i) Top 50 &DESC Depositors by Sources"
+          /
+          ;
+      PUT @001                                    DLM
+                'NOBS'                            DLM
+                'DEPOSITORS'                      DLM
+                'TOTAL BALANCE'                   DLM
+                'M&I'                             DLM
+                'EQUATION'                        DLM
+          ;
+   END;
+   FORMAT TOT2 MNI EQU COMMA20.2;
+   PUT @001                                  DLM
+             _N_                             DLM
+             DEPGRP                          DLM
+             TOT2                            DLM
+             MNI                             DLM
+             EQU                             DLM
+       ;
+RUN;
 
+PROC SORT DATA=ALLTOT; BY DEPID; RUN;
+PROC SORT DATA=MNISRC; BY DEPID; RUN;
+PROC SORT DATA=EQUSRC; BY LINKID; RUN;
 
-def _jcl_delete_create(*paths):
-    """DELETE step followed by CREATE step for each dataset."""
-    for p in paths:
-        _jcl_delete(p)
-    for p in paths:
-        _jcl_create(p)
+DATA ALLMNI;
+   MERGE ALLTOT(IN=A) MNISRC;
+   BY DEPID;
+   IF A;
+   SRC = '1 - M&I';
+RUN;
+DATA ALLEQU;
+   MERGE ALLTOT(IN=A) EQUSRC(DROP=DEPID RENAME=(LINKID=DEPID
+                                                CUSTNO=EQCUSTNO));
+   BY DEPID;
+   IF A;
+   SRC = '2 - EQU';
+RUN;
 
+DATA ALLTOT;
+   SET ALLMNI ALLEQU;
+   WHERE AMOUNT>0 AND EXCL NE 'Y' AND
+         BIC NOT IN ('953XX','9531X','95810','96810','95820','96820');
+RUN;
+PROC SORT; BY RANK SRC ACCTNO; RUN;
 
-# ============================================================================
-# MAIN EXECUTION
-# ============================================================================
+DATA _NULL_;
+   SET ALLTOT END=LAST;
+   BY RANK SRC ACCTNO;
+   DLM='05'X;
+   FILE COFOUT&CTYPE MOD;
+   IF _N_=1 THEN DO;
+      PUT @001
+          /
+          /   "(ii) Detail Accounts Listing for Top 50 &DESC Depositors"
+          /
+          ;
+   END;
+   SRCX = SUBSTR(SRC,5,3);
+   RETAIN CNT;
+   IF FIRST.RANK THEN DO;
+      IF FIRST.SRC THEN CNT=0;
+      PUT @001  RANK                              DLM
+                DEPGRP '(' DEPID ')'              DLM
+          /
+          ;
+   END;
+   IF FIRST.SRC THEN DO;
+      CNT=0;
+      PUT @001                                    DLM
+                'Source: ' SRCX
+          /
+          ;
+      IF SRCX = 'M&I' THEN
+      PUT @001                                    DLM
+                'NO'                              DLM
+                'BRANCH'                          DLM
+                'ACCTNO'                          DLM
+                'CUSTNAME'                        DLM
+                'CUSTNO'                          DLM
+                'BUSSREG'                         DLM
+                'CUSTCD'                          DLM
+                'PRODUCT'                         DLM
+                'BALANCE'                         DLM
+          ;
+      ELSE
+      PUT @001                                    DLM
+                'NO'                              DLM
+                'DEALREF'                         DLM
+                'DEALTYPE'                        DLM
+                'NAME'                            DLM
+                'CUST MNEMONIC'                   DLM
+                'AMOUNT'                          DLM
+          ;
+   END;
+   IF FIRST.ACCTNO THEN CURBAL=0;
+   CURBAL+AMOUNT;
+   IF FIRST.RANK OR FIRST.SRC THEN TOTBAL=0;
+   TOTBAL+AMOUNT;
+   FORMAT CURBAL TOTBAL AMOUNT COMMA20.2;
 
-def main():
-    print("\n" + "=" * 80)
-    print("EIFMNPLP - NPL REPORT GENERATION JOB")
-    print("JOB02042")
-    print("=" * 80)
-    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print()
+   IF LAST.ACCTNO THEN DO;
+      CNT+1;
+   IF SRCX = 'M&I' THEN
+   PUT @001                                    DLM
+             CNT                               DLM
+             BRANCH                            DLM
+             ACCTNO                            DLM
+             CUSTNAME                          DLM
+             CUSTNO                            DLM
+             NEWIC                             DLM
+             CUSTCD                            DLM
+             PRODUCT                           DLM
+             CURBAL                            DLM
+          ;
+   END;
+   IF SRCX NE 'M&I' THEN DO;
+      CNT+1;
+   PUT @001                                    DLM
+             CNT                               DLM
+             DEALREF                           DLM
+             DEALTYPE                          DLM
+             CUSTNAME                          DLM
+             EQCUSTNO                          DLM
+             AMOUNT                            DLM
+          ;
+   END;
+   IF LAST.RANK OR LAST.SRC THEN
+   IF SRCX = 'M&I' THEN
+   PUT @001                                    DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+             TOTBAL                            DLM
+          /
+          ;
+   ELSE
+   PUT @001                                    DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+             TOTBAL                            DLM
+          /
+          ;
+RUN;
+%MEND REPORT;
+%REPORT(I,Individual);
+%REPORT(C,Corporate);
 
-    try:
-        # --------------------------------------------------------------
-        # DATA REPTDATE  (REPTDATE = today - 1 day)
-        # --------------------------------------------------------------
-        print("Initializing report parameters (REPTDATE = today - 1 day)...")
-        mv       = get_report_date_info()
-        rdate    = mv['RDATE']
-        preptdte = mv['PREPTDTE']
-        print(f"Report Date : {rdate}  (REPTYEAR={mv['REPTYEAR']} "
-              f"REPTMON={mv['REPTMON']} REPTDAY={mv['REPTDAY']})")
-        print(f"Report Week : {mv['NOWK']}")
-        print()
+PROC SUMMARY DATA=ALLSRC NWAY;
+   BY DEPID DEPGRP;
+   VAR TOT FD SA GOLD CA STD NID IBB REPO DCI VOST;
+   OUTPUT OUT=ALLTOT(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
+PROC SORT DATA=ALLTOT; BY DESCENDING TOT; RUN;
 
-        # --------------------------------------------------------------
-        # /* %INC PGM(LNCCD006); PROC DATASETS ... */  -> COMMENTED OUT
-        # --------------------------------------------------------------
-        # LNCCD006.process_lnccd006(rdate)   # DO NOT CALL
+DATA ALLTOT;
+   SET ALLTOT(OBS=100);
+   RANK = _N_;
+   DLM='05'X;
+   FILE COFOUT1;
+   IF _N_=1 THEN DO;
+      PUT @001 'PUBLIC BANK BERHAD'
+          /    "TOP 100 LARGEST DEPOSITORS AS AT &RDATE"
+          /
+          /    '(i) Top 100 Depositors by Products'
+          /
+          ;
+      PUT @001                                    DLM
+                'NOBS'                            DLM
+                'DEPOSITORS'                      DLM
+                'TOTAL BALANCE'                   DLM
+                'FIXED DEPOSIT'                   DLM
+                'SAVINGS'                         DLM
+                'DEMAND DEPOSIT'                  DLM
+                'SHORT TERM DEPOSIT'              DLM
+                'NID ISSUED'                      DLM
+                'INTERBANK BORROWING'             DLM
+                'REPOS'                           DLM
+                'DUAL CURRENCY INVESTMENT'        DLM
+                'GOLD INVESTMENT'                 DLM
+                'VOSTRO'                          DLM
+          ;
+   END;
+   FORMAT TOT FD SA CA STD NID IBB REPO DCI GOLD VOST COMMA20.2;
+   PUT @001                                  DLM
+             _N_                             DLM
+             DEPGRP                          DLM
+             TOT                             DLM
+             FD                              DLM
+             SA                              DLM
+             CA                              DLM
+             STD                             DLM
+             NID                             DLM
+             IBB                             DLM
+             REPO                            DLM
+             DCI                             DLM
+             GOLD                            DLM
+             VOST                            DLM
+       ;
+RUN;
 
-        # --------------------------------------------------------------
-        # LOANS IN NPL REPORT - BY CAC  ->  HP.RPS
-        # %INC PGM(LNCCDN10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDN10 - Loans in NPL Report by CAC")
-        print("=" * 80)
-        LNCCDN10.process_lnccdn10(rdate, OUTPUT_PATH_HP_RPS)
-        _kill_work_like_sas()
-        print()
+PROC SORT DATA=ALLTOT; BY DEPID; RUN;
+PROC SORT DATA=MNISRC; BY DEPID; RUN;
+PROC SORT DATA=EQUSRC; BY LINKID; RUN;
 
-        # --------------------------------------------------------------
-        # /* %INC PGM(LNCCDR10); PROC DATASETS ... */  -> COMMENTED OUT
-        # --------------------------------------------------------------
-        # LNCCDR10.process_lnccdr10(rdate)   # DO NOT CALL
+DATA ALLMNI;
+   MERGE ALLTOT(IN=A) MNISRC;
+   BY DEPID;
+   IF A;
+   SRC = '1 - M&I';
+RUN;
+DATA ALLEQU;
+   MERGE ALLTOT(IN=A) EQUSRC(DROP=DEPID RENAME=(LINKID=DEPID
+                                                CUSTNO=EQCUSTNO));
+   BY DEPID;
+   IF A;
+   SRC = '2 - EQU';
+RUN;
 
-        # --------------------------------------------------------------
-        # MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT -> ARREARS.RPS
-        # %INC PGM(LNCCDQ10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDQ10 - Monthly Detail Listing for NPL 3 Months & Above")
-        print("=" * 80)
-        LNCCDQ10.process_lnccdq10(rdate, preptdte, OUTPUT_PATH_ARREARS_RPS)
-        _kill_work_like_sas()
-        print()
+DATA LIST.ALLTOT ALLTOT;
+   SET ALLMNI ALLEQU;
+   WHERE AMOUNT>0;
+RUN;
+PROC SORT; BY RANK SRC ACCTNO; RUN;
 
-        # --------------------------------------------------------------
-        # MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT -> WOFFHP.RPS
-        # %INC PGM(LNCCDW10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDW10 - Monthly Detail Listing for Written Off HP")
-        print("=" * 80)
-        LNCCDW10.process_lnccdw10(rdate, OUTPUT_PATH_WOFFHP_RPS)
-        _kill_work_like_sas()
-        print()
+DATA _NULL_;
+   SET ALLTOT END=LAST;
+   BY RANK SRC ACCTNO;
+   DLM='05'X;
+   FILE COFOUT2;
+   IF _N_=1 THEN DO;
+      PUT @001 'PUBLIC BANK BERHAD'
+          /    "TOP 100 LARGEST DEPOSITORS AS AT &RDATE"
+          /
+          /    '(ii) Detail Accounts Listing for Top 100 Depositors'
+          /
+          ;
+   END;
+   SRCX = SUBSTR(SRC,5,3);
+   RETAIN CNT;
+   IF FIRST.RANK THEN DO;
+      IF FIRST.SRC THEN CNT=0;
+      PUT @001  RANK                              DLM
+                DEPGRP '(' DEPID ')'              DLM
+          /
+          ;
+   END;
+   IF FIRST.SRC THEN DO;
+      CNT=0;
+      PUT @001                                    DLM
+                'Source: ' SRCX
+          /
+          ;
+      IF SRCX = 'M&I' THEN
+      PUT @001                                    DLM
+                'NO'                              DLM
+                'BRANCH'                          DLM
+                'ACCTNO'                          DLM
+                'CUSTNAME'                        DLM
+                'CUSTNO'                          DLM
+                'BUSSREG'                         DLM
+                'CUSTCD'                          DLM
+                'PRODUCT'                         DLM
+                'BALANCE'                         DLM
+          ;
+      ELSE
+      PUT @001                                    DLM
+                'NO'                              DLM
+                'DEALREF'                         DLM
+                'DEALTYPE'                        DLM
+                'NAME'                            DLM
+                'CUST MNEMONIC'                   DLM
+                'AMOUNT'                          DLM
+          ;
+   END;
+   IF FIRST.ACCTNO THEN CURBAL=0;
+   CURBAL+AMOUNT;
+   IF FIRST.RANK OR FIRST.SRC THEN TOTBAL=0;
+   TOTBAL+AMOUNT;
+   FORMAT TOT FD SA CA STD NID IBB REPO DCI GOLD VOST
+          CURBAL TOTBAL AMOUNT COMMA20.2;
+   IF LAST.ACCTNO THEN DO;
+      CNT+1;
+   IF SRCX = 'M&I' THEN
+   PUT @001                                    DLM
+             CNT                               DLM
+             BRANCH                            DLM
+             ACCTNO                            DLM
+             CUSTNAME                          DLM
+             CUSTNO                            DLM
+             NEWIC                             DLM
+             CUSTCD                            DLM
+             PRODUCT                           DLM
+             CURBAL                            DLM
+          ;
+   END;
+   IF SRCX NE 'M&I' THEN DO;
+      CNT+1;
+   PUT @001                                    DLM
+             CNT                               DLM
+             DEALREF                           DLM
+             DEALTYPE                          DLM
+             CUSTNAME                          DLM
+             EQCUSTNO                          DLM
+             AMOUNT                            DLM
+          ;
+   END;
+   IF LAST.RANK OR LAST.SRC THEN
+   IF SRCX = 'M&I' THEN
+   PUT @001                                    DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+             TOTBAL                            DLM
+          /
+          ;
+   ELSE
+   PUT @001                                    DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+                                               DLM
+             TOTBAL                            DLM
+          /
+          ;
+RUN;
+PROC SORT DATA=ALLTOT; BY RANK CMMCODE; RUN;
+PROC SORT DATA=ALLTOT OUT=RANKNM(KEEP=RANK DEPGRP DEPID) NODUPKEY;
+BY RANK; RUN;
 
-        # /* PROC DATASETS LIB=BNM NOLIST; DELETE LOANTEMP; RUN; */ -> COMMENTED OUT
+DATA TEMPLATE;
+   INFILE TEMPL;
+   INPUT @1  ITEM           $5.
+         @11 IDESC     $CHAR50.
+         ;
+   FORMAT AMOUNT BUC1-BUC7 COMMA20.2;
+   DO I=1 TO 100;
+      RANK=I;
+      OUTPUT;
+   END;
+RUN;
+PROC SORT; BY RANK ITEM; RUN;
+DATA TEMPLATE;
+   MERGE TEMPLATE(IN=A) RANKNM;
+   BY RANK;
+   IF A;
+RUN;
 
-        # --------------------------------------------------------------
-        # JCL: DELETE / CREATE IIS.RPS, SP1.RPS, SP2.RPS (LRECL=134)
-        # JCL: EIFMNPP1 - PRINT IIS, SP1, SP2 INTO RPS TEXT FILES
-        #      NPL6 = SAP.PBB.NPL.HP.SASDATA (read inside EIFMNPP1)
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: EIFMNPP1 - Write IIS / SP1 / SP2 in RPS format")
-        print("=" * 80)
-        _jcl_delete_create(OUTPUT_PATH_IIS_RPS,
-                           OUTPUT_PATH_SP1_RPS,
-                           OUTPUT_PATH_SP2_RPS)
-        EIFMNPP1.process_eifmnpp1(
-            rdate          = rdate,
-            output_iis_rps = OUTPUT_PATH_IIS_RPS,
-            output_sp1_rps = OUTPUT_PATH_SP1_RPS,
-            output_sp2_rps = OUTPUT_PATH_SP2_RPS,
-        )
-        print()
+PROC SUMMARY DATA=ALLTOT NWAY;
+   BY RANK CMMCODE;
+   VAR AMOUNT;
+   OUTPUT OUT=LCRCMM(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
 
-        # --------------------------------------------------------------
-        # EIFMNPP2..EIFMNPP7: each is its own JCL block:
-        #   DELETE <x>.CAC -> CREATE <x>.CAC (LRECL=138) -> run SAS step
-        # (CAC911..CAC916 are temp datasets, DISP=(NEW,DELETE,DELETE),
-        #  handled inside each EIFMNPPn module.)
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEPS: EIFMNPP2..7 - Convert RPS to CAC format")
-        print("=" * 80)
+DATA LCRCMM;
+   SET LCRCMM;
+   FORMAT ITEM  $5.;
+   BIC    = SUBSTR(CMMCODE,1,5);
+   REM    = SUBSTR(CMMCODE,8,2);
+   ITEM   = PUT(BIC,$BICTAG.);
+   IF ITEM NE '';
 
-        print("  EIFMNPP2 - IIS     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_IIS_CAC)
-        EIFMNPP2.process_eifmnpp2(OUTPUT_PATH_IIS_RPS,     OUTPUT_PATH_IIS_CAC)
+   /* NO SPECIFIC MATURITY */
+   IF BIC IN ('95312','95313','96313','9531X','953XX') THEN REM = '07';
 
-        print("  EIFMNPP3 - SP1     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_SP1_CAC)
-        EIFMNPP3.process_eifmnpp3(OUTPUT_PATH_SP1_RPS,     OUTPUT_PATH_SP1_CAC)
+   SELECT(REM);
+      WHEN(01) BUC1 = AMOUNT;
+      WHEN(02) BUC2 = AMOUNT;
+      WHEN(03) BUC3 = AMOUNT;
+      WHEN(04) BUC4 = AMOUNT;
+      WHEN(05) BUC5 = AMOUNT;
+      WHEN(06) BUC6 = AMOUNT;
+      WHEN(07) BUC7 = AMOUNT;
+      OTHERWISE;
+   END;
+   PART1 = SUBSTR(ITEM,1,2);     /* GRAND TOTAL RETAIL & NON-RETAIL */
+RUN;
+PROC SORT; BY RANK ITEM; RUN;
 
-        print("  EIFMNPP4 - SP2     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_SP2_CAC)
-        EIFMNPP4.process_eifmnpp4(OUTPUT_PATH_SP2_RPS,     OUTPUT_PATH_SP2_CAC)
+PROC SUMMARY DATA=LCRCMM NWAY;
+   BY RANK ITEM;
+   VAR AMOUNT BUC1-BUC7;
+   OUTPUT OUT=CMM(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
+PROC SORT; BY RANK ITEM; RUN;
 
-        print("  EIFMNPP5 - ARREARS -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_ARREARS_CAC)
-        EIFMNPP5.process_eifmnpp5(OUTPUT_PATH_ARREARS_RPS, OUTPUT_PATH_ARREARS_CAC)
+PROC SUMMARY DATA=LCRCMM NWAY;
+   CLASS RANK PART1;
+   VAR AMOUNT BUC1-BUC7;
+   OUTPUT OUT=P1CMM(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
 
-        print("  EIFMNPP6 - WOFFHP  -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_WOFFHP_CAC)
-        EIFMNPP6.process_eifmnpp6(OUTPUT_PATH_WOFFHP_RPS,  OUTPUT_PATH_WOFFHP_CAC)
+PROC SUMMARY DATA=LCRCMM NWAY;
+   CLASS RANK;
+   VAR AMOUNT BUC1-BUC7;
+   OUTPUT OUT=P2CMM(DROP=_TYPE_ _FREQ_) SUM=;
+RUN;
 
-        print("  EIFMNPP7 - HP      -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_HP_CAC)
-        EIFMNPP7.process_eifmnpp7(OUTPUT_PATH_HP_RPS,      OUTPUT_PATH_HP_CAC)
+DATA TOTCMM;
+   SET P1CMM(IN=A) P2CMM;
+   FORMAT ITEM  $5.;
+   IF A THEN ITEM = COMPRESS(PART1 || '.99');
+   ELSE      ITEM = 'C9.99';
+RUN;
+PROC SORT DATA=TOTCMM; BY RANK ITEM; RUN;
 
-        print()
+DATA _NULL_;
+   MERGE TEMPLATE(IN=A) CMM TOTCMM;
+   BY RANK ITEM;
+   IF A;
+   DLM='05'X;
+   FILE COFOUT3;
+   IF _N_=1 THEN DO;
+      PUT @001 'PUBLIC BANK BERHAD'
+          /    "TOP 100 DEPOSITORS BY CONTRACTUAL MATURITY AS AT &RDATE"
+          /
+          /    '(iii) Top 100 Depositors by Contractual Maturity'
+          ;
+   END;
+   IF FIRST.RANK THEN DO;
+      PUT @001
+          /     RANK                              DLM
+                DEPGRP
+          /                                       DLM
+                'DEPOSIT TYPE'                    DLM
+                'UP TO 1 WEEK'                    DLM
+                '> 1 WK - 1 MTH'                  DLM
+                '> 1 - 3 MTHS'                    DLM
+                '> 3 - 6 MTHS'                    DLM
+                '> 6 MTHS -  1 YR'                DLM
+                '> 1 YEAR'                        DLM
+                'NO SPECIFIC MATURITY'            DLM
+                'TOTAL'                           DLM
+          ;
+   END;
+   FORMAT AMOUNT BUC1-BUC7 COMMA20.2;
+   PUT @001                                  DLM
+             IDESC        $CHAR50.           DLM
+             BUC1                            DLM
+             BUC2                            DLM
+             BUC3                            DLM
+             BUC4                            DLM
+             BUC5                            DLM
+             BUC6                            DLM
+             BUC7                            DLM
+             AMOUNT                          DLM
+       ;
+RUN;
 
-        # --------------------------------------------------------------
-        # Done
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("JOB COMPLETED SUCCESSFULLY")
-        print("=" * 80)
-        print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("Outputs: RPS (LRECL=134) + CAC (LRECL=138) files as per JCL.")
-
-    except Exception as e:
-        print("\n" + "=" * 80)
-        print("JOB FAILED")
-        print("=" * 80)
-        print(f"Error: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)          # mirrors JCL step ABEND
-
-
-if __name__ == "__main__":
-    main()
+DATA _NULL_;
+   FILE SFTPFL;
+   PUT @1 "cd ""FD-BNM REPORTING/PBB/LCR_MT_NSFR/CASH OUTFLOWS"""
+        / "put //SAP.PBB.LCR.COF100T1.TEXT  COF_&FILDT._TBL1.XLS"
+        / "put //SAP.PBB.LCR.COF100T2.TEXT  COF_&FILDT._TBL2.XLS"
+        / "put //SAP.PBB.LCR.COF100T3.TEXT  COF_&FILDT._TBL3.XLS"
+        / "put //SAP.PBB.LCR.COFTOPTI.TEXT  TOP50_&FILDT._IND.XLS"
+        / "put //SAP.PBB.LCR.COFTOPTC.TEXT  TOP50_&FILDT._CORP.XLS"
+        ;
+RUN;
+//*---------------------------------------------------------
+//* FTP HOST DATASETS TO DATA REPORT REPOSITORY SYSTEM (DRR)
+//*---------------------------------------------------------
+//RUNSFTP  EXEC COZBATCH
+//CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(DRR#SFTP)
+//           DD *
+lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
+lzopts linerule=$lr
+//           DD DISP=SHR,DSN=&&FTPPUT
+//           DD *
+EOB
+/*
