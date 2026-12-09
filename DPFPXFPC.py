@@ -1,59 +1,46 @@
 #!/usr/bin/env python3
 """
-Program : LNCCDQ10
-Date    : 31.07.01
-Function: Details for NPL accounts for CCD PFB (a monthly report)
-Modify  : 22 FEB 2006 ESMR 2005-610
+Program : LNICDW10   (included by EIFMNPLP as %INC PGM(LNCCDW10))
+Function: Details for written-off A/Cs for 983 & 993, HP only (a monthly report)
 
-Follows the SAS original, including its quirks:
-  * LOAN step uses two separate IF ... THEN OUTPUT statements, so a row that
-    meets BOTH conditions is output TWICE (no ELSE).
-  * BORSTAT = 'F' sets ARREAR2 = 15 BEFORE the ARREARS label is looked up.
-  * CAT A / B / C are three separate OUTPUTs (380/381 appear in both A and B).
-  * FIRST./LAST. are hierarchical (CAT > BRANCH > ARREAR2).
-  * PAGECNT is reset to 0 at FIRST.BRANCH even after FIRST.CAT already
-    printed page 1 (so the next page in that branch prints PAGE NO.: 1 again).
-  * LINECNT is only incremented for detail (+4) and SUBTOTAL (+4) blocks,
-    NOT for BRANCH TOTAL / GRAND TOTAL; the page-break check comes AFTER the
-    detail lines are written.
-  * TOTALCAP is never reset at LAST.CAT (only TOTAL is).
-  * Every PUT uses the exact @column positions of the SAS program.
+Follows the SAS original:
+  * LOAN1   : PRODUCT IN (983,993,678,679,698,699), BORSTAT NE 'E', CATGY by BORSTAT
+  * merges  : BRHDATA (BRANCH), LNNOTE (MODELDES), WOFF.HPWOFF (ACCTNO)
+  * TOTWOFF = SUM(SPALLOW, IIS); IF CAPBAL > 0 THEN TOTWOFF = CAPBAL
+  * OUTWOFF : detail report, all branches, sorted BRANCH CATGY DESCENDING BALANCE
+              -> WOFFHP RPS, read back by EIFMNPP6 (plain 134-byte records, NO
+              carriage-control byte; 'BRANCH :' in cols 25-32, branch in cols 34-36)
+  * PRINT   : same detail report for CAC names starting 'NON' (print listing)
+  * PROC TABULATE summary by CAC (print listing)
 
-Output (OUTFILE -> ARREARS RPS, read back by EIFMNPP5): plain 134-byte records,
-NO carriage-control byte, so 'BRANCH :' sits in cols 25-32 and the branch in
-cols 34-36 exactly as EIFMNPP5 expects.
+REPTDATE: the SAS gets &RDATE from the calling program; here it defaults to
+today - timedelta(days=1).
 
-REPTDATE: the SAS reads BNM.REPTDATE; here it is today - timedelta(days=1).
+NOTE: the PROC TABULATE summary is an approximation of the SAS layout.
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
 import pyreadstat
 
+from PBBELF import format_brchcd, format_cacname     # CACNAME. / BRCHCD. formats (PBBELF)
+
 # ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
 # ----------------------------------------------------------------------------
-INPUT_PATH_LOANTEMP = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")   # BNM.LOANTEMP
-INPUT_PATH_BRANCH = Path("/sasdata/rawdata/lookup/LKP_BRANCH")                # BRHFILE (text)
-OUTPUT_PATH_ARREARS_RPS = Path("SAP_PBB_NPL_ARREARS_RPS.txt")                 # OUTFILE
+INPUT_PATH_LOANTEMP = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")      # BNM.LOANTEMP
+INPUT_PATH_LNNOTE = Path("/sas/ln/dwh/enrichment/enrh_ln_note.sas7bdat")         # LOAN.LNNOTE
+INPUT_PATH_HPWOFF = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/wofftot.sas7bdat")  # WOFF.HPWOFF
+INPUT_PATH_BRANCH = Path("/sasdata/rawdata/lookup/LKP_BRANCH")                   # BRHFILE (text)
+
+OUTPUT_PATH_WOFFHP_RPS = Path("SAP_PBB_NPL_WOFFHP_RPS.txt")                      # OUTWOFF
+OUTPUT_PATH_PRINT_NONCAC = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_NONCAC.txt")   # PRINT
+OUTPUT_PATH_PRINT_SUMMARY = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_SUMMARY.txt") # PRINT (TABULATE)
+
 LRECL_RPS = 134
-
-# &HPD (defined in PBBLNFMT)
-HPD_PRODUCTS = [380, 381, 700, 705, 720, 725, 128, 130, 131, 132]
-
-# ARRCLASS. format (defined in PBBLNFMT)
-ARRCLASS_MAP = {1: 'CURRENT', 2: '1 MTH', 3: '2 MTHS', 4: '3 MTHS', 5: '4 MTHS',
-                6: '5 MTHS', 7: '6 MTHS', 8: '7 MTHS', 9: '8 MTHS', 10: '9-11 MTHS',
-                11: '1-<2 YRS', 12: '2-<3 YRS', 13: '3-<4 YRS', 14: '>4 YRS',
-                15: 'DEFICIT'}
-
-NPL_BORSTAT = ['R', 'I', 'T', 'F', 'Y']
-CAT_A_PRODUCTS = [380, 381, 700, 705, 720, 725]
-CAT_B_PRODUCTS = [380, 381]
-CAT_C_PRODUCTS = [128, 130, 131, 132]
-
+WOFF_PRODUCTS = [983, 993, 678, 679, 698, 699]
 SAS_EPOCH = date(1960, 1, 1)
 
 
@@ -94,17 +81,16 @@ def read_brhdata(path):
     with open(path, 'r', errors='replace') as fh:
         for line in fh:
             line = line.rstrip('\r\n').ljust(80)
-            b = line[1:4].strip()                         # @2  BRANCH 3.
+            b = line[1:4].strip()
             if not b:
                 continue
             try:
-                rows.append((int(b), line[5:8]))          # @6  BRHCODE $3.
+                rows.append((int(b), line[5:8]))
             except ValueError:
                 continue
     df = pl.DataFrame({'BRANCH': [r[0] for r in rows],
                        'BRHCODE': [r[1] for r in rows]},
                       schema={'BRANCH': pl.Int64, 'BRHCODE': pl.Utf8})
-    # MERGE keeps the last BRHDATA values per BRANCH
     return df.unique(subset=['BRANCH'], keep='last', maintain_order=True)
 
 
@@ -131,7 +117,7 @@ def sas_merge_left(left, right, by):
 # SAS FORMAT HELPERS
 # ----------------------------------------------------------------------------
 def _best(v):
-    """List-style numeric PUT (BEST12., left-aligned); missing -> '.'"""
+    """List-style PUT (BEST12., left-aligned); missing -> '.'"""
     if v is None:
         return '.'
     if isinstance(v, float):
@@ -141,15 +127,27 @@ def _best(v):
     return str(v)
 
 
+def _fixed(v, width, dec):
+    """w.d format (no commas, right-aligned); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return f"{v:.{dec}f}".rjust(width)
+
+
+def _intw(v, width):
+    """w. format (right-aligned integer); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return str(int(round(v))).rjust(width)
+
+
 def _comma(v, width, dec=0):
-    """COMMAw.d (right-aligned); missing -> '.'"""
     if v is None or (isinstance(v, float) and v != v):
         return '.'.rjust(width)
     return f"{v:,.{dec}f}".rjust(width)
 
 
 def _ddmmyy8(v):
-    """DDMMYY8. (dd/mm/yy); missing -> '.' right-aligned"""
     if v is None:
         return '.'.rjust(8)
     return f"{v:%d/%m/%y}"
@@ -157,6 +155,13 @@ def _ddmmyy8(v):
 
 def _str(v):
     return '' if v is None else str(v)
+
+
+def _put_var(v):
+    """List-style PUT of a variable carrying its own format (dates -> dd/mm/yy)."""
+    if hasattr(v, 'strftime'):
+        return _ddmmyy8(v)
+    return _best(v) if not isinstance(v, str) else v
 
 
 class LineBuf:
@@ -176,225 +181,281 @@ class LineBuf:
         return ''.join(self.buf)
 
 
-def _first_of_prev_month(reptdate):
-    """PDATE = MDY(PMTH,1,PYEAR) -> as a date"""
-    if reptdate.month == 1:
-        return date(reptdate.year - 1, 12, 1)
-    return date(reptdate.year, reptdate.month - 1, 1)
-
-
 # ----------------------------------------------------------------------------
 # MAIN PROCESS
 # ----------------------------------------------------------------------------
-def process_lnccdq10(rdate=None, preptdte=None, output_path=OUTPUT_PATH_ARREARS_RPS):
+def process_lnccdw10(rdate=None, output_path=None, print_path=None, summary_path=None):
     print("=" * 80)
-    print("LNCCDQ10 - NPL Accounts (3+ months) Report")
+    print("LNCCDW10 (LNICDW10) - Written Off HP Report")
     print("=" * 80)
 
-    reptdate = date.today() - timedelta(days=1)                 # REPTDATE = timedelta - 1
-    if rdate is None:
-        rdate = reptdate.strftime('%d/%m/%y')                   # PUT(REPTDATE, DDMMYY8.)
-    if preptdte is None:
-        preptdte = _first_of_prev_month(reptdate)               # &PREPTDTE
-    prept_date = preptdte.date() if isinstance(preptdte, datetime) else preptdte
-    output_path = Path(output_path)
+    if rdate is None:                                         # REPTDATE = timedelta - 1
+        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')
+    output_path = Path(output_path or OUTPUT_PATH_WOFFHP_RPS)        # OUTWOFF
+    print_path = Path(print_path or OUTPUT_PATH_PRINT_NONCAC)        # PRINT (non-CAC detail)
+    summary_path = Path(summary_path or OUTPUT_PATH_PRINT_SUMMARY)   # PRINT (TABULATE summary)
 
-    lt = read_sas7bdat_pl(INPUT_PATH_LOANTEMP)
-    for c in ('ISSDTE', 'LASTRAN', 'MATURDT'):
-        lt = sas_date_col(lt, c)
     brh = read_brhdata(INPUT_PATH_BRANCH)
 
-    # PROC SORT DATA=BNM.LOANTEMP OUT=LNTEMP;
-    #   WHERE BALANCE > 0 AND BORSTAT NE 'Z' AND PRODUCT IN &HPD;
-    # (missing BORSTAT is blank in SAS, so NE 'Z' is TRUE for it)
-    df = lt.with_columns(pl.col('BORSTAT').cast(pl.Utf8).fill_null(''))
-    df = df.filter(
-        (pl.col('BALANCE') > 0).fill_null(False)
-        & (pl.col('BORSTAT') != 'Z')
-        & pl.col('PRODUCT').is_in(HPD_PRODUCTS)
+    # DATA LOAN1;  IF PRODUCT IN (...);  IF BORSTAT NE 'E';  SELECT(BORSTAT) -> CATGY
+    lt = read_sas7bdat_pl(INPUT_PATH_LOANTEMP)
+    for c in ('ISSDTE', 'LASTRAN'):
+        lt = sas_date_col(lt, c)
+    bs = pl.col('BORSTAT').cast(pl.Utf8)
+    catgy = (pl.when(bs == 'F').then(pl.lit('DEFICIT'))
+             .when(bs == 'I').then(pl.lit('IRREGULAR'))
+             .when(bs == 'R').then(pl.lit('REPO'))
+             .when(bs == 'T').then(pl.lit('TOT LOSS'))
+             .when(bs == 'E').then(pl.lit('B.STATUS=E'))
+             .otherwise(pl.lit('NON REPO')))
+    loan1 = (lt.filter(pl.col('PRODUCT').is_in(WOFF_PRODUCTS)
+                       & (bs.fill_null('') != 'E'))
+             .with_columns(catgy.alias('CATGY')))
+
+    # PROC SORT BY BRANCH; MERGE BRHDATA
+    brh = brh.with_columns(pl.col('BRANCH').cast(loan1.schema['BRANCH']))
+    loan1 = sas_merge_left(loan1, brh, ['BRANCH'])
+
+    # PROC SORT BY ACCTNO NOTENO; MERGE LNNOTE (KEEP=ACCTNO NOTENO MODELDES)
+    lnnote = read_sas7bdat_pl(INPUT_PATH_LNNOTE)
+    lnnote = lnnote.select([c for c in ('ACCTNO', 'NOTENO', 'MODELDES') if c in lnnote.columns])
+    loan1 = sas_merge_left(loan1, lnnote, ['ACCTNO', 'NOTENO'])
+
+    # MERGER WITH HARD CODE DATA: PROC SORT BY ACCTNO; MERGE WOFF.HPWOFF BY ACCTNO
+    hpwoff = read_sas7bdat_pl(INPUT_PATH_HPWOFF)
+    hpwoff = sas_date_col(hpwoff, 'WOFFDT')
+    loan1 = sas_merge_left(loan1, hpwoff, ['ACCTNO'])
+    for c in ('SPALLOW', 'IIS', 'CAPBAL'):
+        if c not in loan1.columns:
+            loan1 = loan1.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
+
+    # TOTWOFF = SUM(SPALLOW, IIS);  IF CAPBAL > 0 THEN TOTWOFF = CAPBAL
+    sp, iis = pl.col('SPALLOW'), pl.col('IIS')
+    tot = (pl.when(sp.is_null() & iis.is_null()).then(None)
+           .otherwise(sp.fill_null(0) + iis.fill_null(0)))
+    totwoff = pl.when(pl.col('CAPBAL') > 0).then(pl.col('CAPBAL')).otherwise(tot)
+
+    branches = loan1['BRANCH'].to_list()
+    cac_cache, abbr_cache = {}, {}
+    for b in set(x for x in branches if x is not None):
+        cac_cache[b] = format_cacname(int(b))             # CAC = PUT(BRANCH,CACNAME.)
+        abbr_cache[b] = format_brchcd(int(b))             # BRABBR = PUT(BRANCH,BRCHCD.)
+    loan1 = loan1.with_columns(
+        totwoff.alias('TOTWOFF'),
+        pl.Series('CAC', [cac_cache.get(b) for b in branches], dtype=pl.Utf8),
+        pl.Series('BRABBR', [abbr_cache.get(b) for b in branches], dtype=pl.Utf8),
     )
 
-    # DATA LNTEMP; MERGE LNTEMP(IN=PRESENT) BRHDATA; BY BRANCH; IF PRESENT=1
-    brh = brh.with_columns(pl.col('BRANCH').cast(df.schema['BRANCH']))
-    df = sas_merge_left(df, brh, ['BRANCH'])
-    df = df.with_row_index('_ROW')
+    sort_kw = dict(descending=[False, False, True], nulls_last=[False, False, True],
+                   maintain_order=True)
 
-    # DATA LOAN;  two independent IF ... THEN OUTPUT  (a row can be output twice)
-    cond1 = (
-        (pl.col('ARREAR2') >= 3).fill_null(False)
-        | pl.col('BORSTAT').is_in(NPL_BORSTAT)
-    )
-    cond2 = (
-        (pl.col('ISSDTE') >= pl.lit(prept_date)).fill_null(False)
-        & (pl.col('DAYDIFF') >= 8).fill_null(False)
-    )
-    loan = pl.concat([
-        df.filter(cond1).with_columns(pl.lit(0).alias('_COPY')),
-        df.filter(cond2).with_columns(pl.lit(1).alias('_COPY')),
-    ]).sort(['_ROW', '_COPY'], maintain_order=True)
-
-    # DATA LOAN1;  IF BORSTAT='F' THEN ARREAR2=15;  then CAT A / B / C outputs
-    loan = loan.with_columns(
-        pl.when(pl.col('BORSTAT') == 'F').then(pl.lit(15))
-        .otherwise(pl.col('ARREAR2')).alias('ARREAR2')
-    )
-    parts = [
-        loan.filter(pl.col('PRODUCT').is_in(CAT_A_PRODUCTS)).with_columns(
-            pl.lit('A').alias('CAT'), pl.lit('HP DIRECT(CONV) ').alias('TYPE'),
-            pl.lit(0).alias('_CATSEQ')),
-        loan.filter(pl.col('PRODUCT').is_in(CAT_B_PRODUCTS)).with_columns(
-            pl.lit('B').alias('CAT'), pl.lit('HP (380,381) ').alias('TYPE'),
-            pl.lit(1).alias('_CATSEQ')),
-        loan.filter(pl.col('PRODUCT').is_in(CAT_C_PRODUCTS)).with_columns(
-            pl.lit('C').alias('CAT'), pl.lit('AITAB ').alias('TYPE'),
-            pl.lit(2).alias('_CATSEQ')),
-    ]
-    loan1 = pl.concat(parts).sort(['_ROW', '_COPY', '_CATSEQ'], maintain_order=True)
-
-    # PROC SORT DATA=LOAN1 OUT=LOAN1; BY CAT BRANCH ARREAR2 DAYDIFF;
-    loan1 = loan1.sort(['CAT', 'BRANCH', 'ARREAR2', 'DAYDIFF'], maintain_order=True)
-
-    rows = loan1.to_dicts()
-    for r in rows:                      # ARREARS = PUT(ARREAR2, ARRCLASS.)
-        a2 = r['ARREAR2']
-        r['ARREARS'] = ARRCLASS_MAP.get(int(a2), _best(a2)) if a2 is not None else '.'
-
-    # DATA _NULL_; ... FILE OUTFILE;   (empty input -> empty output file)
+    # OUTPUT FOR RPS: PROC SORT BY BRANCH CATGY DESCENDING BALANCE; FILE OUTWOFF
+    loan2 = loan1.sort(['BRANCH', 'CATGY', 'BALANCE'], **sort_kw)
     with open(output_path, 'w') as f:
-        if rows:
-            generate_report_output(f, rows, rdate)
-        else:
-            print("No records found for LNCCDQ10")
-
+        for text, _pg in render_detail_report(loan2.to_dicts(), rdate):
+            f.write(text.ljust(LRECL_RPS)[:LRECL_RPS] + '\n')
     print(f"Generated: {output_path}")
-    print("LNCCDQ10 processing complete")
+
+    # DETAIL REPORT FOR NON CAC BRANCH: WHERE SUBSTR(CAC,1,3)='NON'; FILE PRINT
+    noncac = loan1.filter(pl.col('CAC').str.slice(0, 3) == 'NON').sort(
+        ['BRANCH', 'CATGY', 'BALANCE'], **sort_kw)
+    write_print_listing(print_path, render_detail_report(noncac.to_dicts(), rdate))
+    print(f"Generated: {print_path}")
+
+    # SUMMARY REPORT (PROC TABULATE ... BY CAC)
+    write_print_listing(summary_path, render_summary(loan1, rdate))
+    print(f"Generated: {summary_path}")
+    print("LNCCDW10 processing complete")
+
+
+def write_print_listing(path, lines):
+    """Print stream: ASA carriage control ('1' = new page)."""
+    with open(path, 'w') as f:
+        for text, page_start in lines:
+            f.write(('1' if page_start else ' ') + text.rstrip() + '\n')
 
 
 # ----------------------------------------------------------------------------
-# REPORT (DATA _NULL_ step)
+# %MACRO PRNRPT  (DATA _NULL_; BY BRANCH CATGY)
+# returns [(text, page_start)]
 # ----------------------------------------------------------------------------
-def generate_report_output(f, rows, rdate):
+def render_detail_report(rows, rdate):
+    out_lines = []
     n = len(rows)
 
-    # retained variables
-    total = 0.0
-    totalcap = 0.0
+    totbrbal = totbrsa = totbriis = totbrwof = 0.0
+    totbrac = 0
+    brbal = brsa = briis = brwoff = 0.0
+    brac = 0
     pagecnt = 0
     linecnt = 0
-    brharr = brhamt = brhcap = brhcapb = 0.0
-    sep_line = (LineBuf().put(41, '-' * 40).put(81, '-' * 40)
-                .put(121, '-' * 10).text())
+    sep91 = LineBuf().put(41, '-' * 91).text()
 
-    def out(text=''):
-        f.write(text.ljust(LRECL_RPS)[:LRECL_RPS] + '\n')
+    def out(text='', page=False):
+        out_lines.append((text, page))
 
-    def newpage(row):                                    # NEWPAGE:  (PUT _PAGE_)
+    def newpage(row):                                         # NEWPAGE:  (PUT _PAGE_)
         nonlocal pagecnt, linecnt
         pagecnt += 1
         linecnt = 6
-        out(LineBuf().put(1, 'PROGRAM-ID : LNCCDQ10 - BRANCH : ')
-            .put(34, _comma(row['BRANCH'], 3))                 # BRANCH 3.
-            .put(43, 'P U B L I C   B A N K   B E R H A D')
-            .put(118, 'PAGE NO.: ' + str(pagecnt)).text())
-        out(LineBuf().put(39, _str(row['TYPE'])
-                          + '2 MTHS & ABOVE AND NEW A/C WITH ARREAR '
-                          + 'AS AT ' + rdate).text())
-        out()
-        out(LineBuf().put(1, 'BRH').put(5, 'ACCTNO').put(16, 'NAME')
-            .put(40, 'NOTENO').put(50, 'PRODUCT').put(59, 'BORSTAT')
-            .put(68, 'ISSUE DT').put(78, 'DAYS').put(84, 'ARREARS')
-            .put(108, 'BALANCE').put(116, 'NO ISTL').put(127, 'DELQ').text())
-        out(LineBuf().put(5, 'LST TR DT').put(16, 'MAT. DATE')
-            .put(36, 'LST TR AMT').put(49, 'ISTL AMT')
-            .put(69, 'COLLATERAL DESCRIPTION').put(116, '   PAID')
-            .put(127, 'CODE').text())
-        out(LineBuf().put(35, 'CAPCLOSE').text())
-        out(LineBuf().put(1, '-' * 40).put(41, '-' * 40).put(81, '-' * 40)
-            .put(121, '-' * 10).text())
+        out(LineBuf().put(1, 'PROGRAM-ID : LNICDW10 - BRANCH : ')
+            .put(34, _intw(row['BRANCH'], 3))
+            .put(38, '(' + f"{_str(row.get('BRABBR')):<3}"[:3] + ')')
+            .put(45, 'P U B L I C   B A N K   B E R H A D')
+            .put(110, 'PAGE NO.: ' + str(pagecnt)).text(), True)
+        out(LineBuf().put(40, 'WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) '
+                          + f"{_str(row['CATGY']):<10}"[:10] + ' AS AT ' + rdate).text())
+        out(' ')
+        out(LineBuf().put(12, 'NOTE                           ISSUE')
+            .put(71, 'WRITTEN   SPECIFIC  INT.IN     TOT.WOFF')
+            .put(115, 'LASTTRAN TRN  AKPK').text())
+        out(LineBuf().put(1, 'ACCTNO     NUM   NAME                     DATE')
+            .put(52, 'DAYS    BALANCE    -OFF DT   ALLOW(A)')
+            .put(91, 'SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG').text())
+        out(LineBuf().put(1, '-' * 134).text())
 
     for idx, row in enumerate(rows):
         prev = rows[idx - 1] if idx > 0 else None
         nxt = rows[idx + 1] if idx < n - 1 else None
 
-        # hierarchical FIRST. / LAST. flags for BY CAT BRANCH ARREAR2 DAYDIFF
-        first_cat = prev is None or prev['CAT'] != row['CAT']
-        first_branch = first_cat or prev['BRANCH'] != row['BRANCH']
-        first_arrear2 = first_branch or prev['ARREAR2'] != row['ARREAR2']
-        last_cat = nxt is None or nxt['CAT'] != row['CAT']
-        last_branch = last_cat or nxt['BRANCH'] != row['BRANCH']
-        last_arrear2 = last_branch or nxt['ARREAR2'] != row['ARREAR2']
+        first_branch = prev is None or prev['BRANCH'] != row['BRANCH']
+        first_catgy = first_branch or prev['CATGY'] != row['CATGY']
+        last_branch = nxt is None or nxt['BRANCH'] != row['BRANCH']
+        last_catgy = last_branch or nxt['CATGY'] != row['CATGY']
 
-        if first_cat:
-            pagecnt = 0
-            brharr = brhamt = brhcap = brhcapb = 0.0
-            newpage(row)
+        if idx == 0:                                          # IF _N_=1
+            totbrbal = totbrsa = totbriis = totbrwof = 0.0
+            totbrac = 0
 
         if first_branch:
             pagecnt = 0
-            brhamt = brhcapb = 0.0
-            if not first_cat:
+            brbal = brsa = briis = brwoff = 0.0
+            brac = 0
+            newpage(row)
+
+        if first_catgy:
+            pagecnt = 0
+            brbal = brsa = briis = brwoff = 0.0
+            brac = 0
+            if not first_branch:
                 newpage(row)
 
-        if first_arrear2:
-            brharr = brhcap = 0.0
+        out(LineBuf().put(1, _best(row['ACCTNO'])).put(12, _best(row.get('NOTENO')))
+            .put(18, f"{_str(row.get('NAME')):<24}"[:24])
+            .put(43, _ddmmyy8(row.get('ISSDTE')))
+            .put(52, _intw(row.get('DAYDIFF'), 5))
+            .put(58, _fixed(row.get('BALANCE'), 12, 2))
+            .put(71, _put_var(row.get('WOFFDT')))
+            .put(80, _fixed(row.get('SPALLOW'), 10, 2))
+            .put(91, _fixed(row.get('IIS'), 10, 2))
+            .put(102, _fixed(row.get('TOTWOFF'), 12, 2))
+            .put(115, _ddmmyy8(row.get('LASTRAN')))
+            .put(124, f"{_str(row.get('LSTTRNCD')):<3}"[:3])
+            .put(128, f"{_str(row.get('MODELDES')):<6}"[:6]).text())
 
-        # detail: 4 PUT statements
-        out(LineBuf().put(1, _str(row.get('BRHCODE')))
-            .put(5, _best(row['ACCTNO'])).put(16, _str(row.get('NAME')))
-            .put(41, _best(row.get('NOTENO'))).put(54, _best(row['PRODUCT']))
-            .put(59, _str(row.get('BORSTAT')))
-            .put(68, _ddmmyy8(row.get('ISSDTE')))
-            .put(79, _best(row.get('DAYDIFF'))).put(84, row['ARREARS'])
-            .put(98, _comma(row.get('BALANCE'), 17, 2))
-            .put(116, _comma(row.get('NOISTLPD'), 7, 0))
-            .put(127, _str(row.get('DELQCD'))[:5]).text())
-        out(LineBuf().put(5, _ddmmyy8(row.get('LASTRAN')))
-            .put(16, _ddmmyy8(row.get('MATURDT')))
-            .put(29, _comma(row.get('LSTTRNAM'), 17, 2))
-            .put(46, _comma(row.get('PAYAMT'), 11, 2))
-            .put(59, _str(row.get('COLLDESC'))).text())
-        out(LineBuf().put(35, _comma(row.get('CAP'), 16, 2)).text())
-        out(' ')
-        linecnt += 4
-
-        balance = row.get('BALANCE') or 0.0       # SUM statements ignore missing
-        cap = row.get('CAP') or 0.0
-        brharr += balance
-        brhamt += balance
-        brhcap += cap
-        brhcapb += cap
-        totalcap += cap
-        total += balance
+        linecnt += 1
+        balance = row.get('BALANCE') or 0.0                   # SUM statements ignore missing
+        spallow = row.get('SPALLOW') or 0.0
+        iis = row.get('IIS') or 0.0
+        totwoff = row.get('TOTWOFF') or 0.0
+        brbal += balance
+        brsa += spallow
+        briis += iis
+        brwoff += totwoff
+        brac += 1
+        totbrbal += balance
+        totbrsa += spallow
+        totbriis += iis
+        totbrwof += totwoff
+        totbrac += 1
 
         if linecnt > 56:
             newpage(row)
 
-        if last_arrear2:
-            out(sep_line)
-            out(LineBuf().put(5, 'SUBTOTAL').put(35, _comma(brhcap, 16, 2))
-                .put(100, _comma(brharr, 17, 2)).text())
-            out(sep_line)
+        if last_catgy:
+            out(sep91)
+            out(LineBuf().put(1, 'CATEGORY TOTAL').put(29, 'NO OF A/C : ')
+                .put(43, _intw(brac, 8)).put(59, _fixed(brbal, 12, 2))
+                .put(82, _fixed(brsa, 10, 2)).put(93, _fixed(briis, 10, 2))
+                .put(107, _fixed(brwoff, 12, 2)).text())
+            out(sep91)
             out()
-            linecnt += 4
-
-        if linecnt > 56:
-            newpage(row)
 
         if last_branch:
-            out(sep_line)
-            out(LineBuf().put(5, 'BRANCH TOTAL').put(35, _comma(brhcapb, 16, 2))
-                .put(100, _comma(brhamt, 17, 2)).text())
-            out(sep_line)
+            out(LineBuf().put(1, 'BRANCH TOTAL').put(29, 'NO OF A/C : ')
+                .put(41, _intw(totbrac, 10)).put(59, _fixed(totbrbal, 12, 2))
+                .put(82, _fixed(totbrsa, 10, 2)).put(93, _fixed(totbriis, 10, 2))
+                .put(107, _fixed(totbrwof, 12, 2)).text())
+            out(sep91)
             out()
+            totbrbal = totbrsa = totbriis = totbrwof = 0.0
+            totbrac = 0
 
-        if last_cat:
-            out(sep_line)
-            out(LineBuf().put(5, 'GRAND TOTAL').put(35, _comma(totalcap, 16, 2))
-                .put(100, _comma(total, 17, 2)).text())
-            out(sep_line)
-            out()
-            total = 0.0               # NOTE: TOTALCAP is NOT reset in the SAS
+    return out_lines
+
+
+# ----------------------------------------------------------------------------
+# SUMMARY REPORT  (PROC TABULATE, BY CAC)  - approximation of the SAS layout
+# ----------------------------------------------------------------------------
+def render_summary(df, rdate):
+    out_lines = []
+    RTS, N_W, SUM_W = 7, 6, 15
+
+    d = df.with_columns(pl.col('CAC').fill_null(''), pl.col('BRABBR').fill_null(''),
+                        pl.col('CATGY').fill_null('')).sort('CAC', maintain_order=True)
+
+    for cac_val in d['CAC'].unique(maintain_order=True).to_list():
+        part = d.filter(pl.col('CAC') == cac_val)
+        catgys = sorted(part['CATGY'].unique().to_list())
+        brabbrs = sorted(part['BRABBR'].unique().to_list())
+
+        cell = {}
+        for r in (part.group_by(['BRABBR', 'CATGY'])
+                  .agg(pl.col('BALANCE').count().alias('N'),
+                       pl.col('BALANCE').sum().alias('S')).iter_rows(named=True)):
+            cell[(r['BRABBR'], r['CATGY'])] = (r['N'], r['S'] or 0.0)
+
+        out_lines.append(("REPORT NO : LNICDW10", True))
+        out_lines.append(("PUBLIC BANK BERHAD", False))
+        out_lines.append(("SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)"
+                          f" AS AT {rdate}", False))
+        out_lines.append(("", False))
+        out_lines.append((f"CAC={cac_val}", False))           # BY line
+        out_lines.append(("", False))
+
+        cols = catgys + ['TOTAL']
+        col_w = N_W + 1 + SUM_W + 1
+        h1 = f"{'BRANCH':<{RTS}}" + ''.join(f"{c:^{col_w}}" for c in cols)
+        h2 = ' ' * RTS + ''.join(f"{'NO.OF A/C':>{N_W}} {'AMOUNT(RM)':>{SUM_W}} " for _ in cols)
+        rule = '-' * (RTS + col_w * len(cols))
+        out_lines += [(h1, False), (h2, False), (rule, False)]
+
+        tn = {c: 0 for c in catgys}
+        ts = {c: 0.0 for c in catgys}
+        gn, gs = 0, 0.0
+        for b in brabbrs:
+            rn, rs = 0, 0.0
+            line = f"{b:<{RTS}}"
+            for c in catgys:
+                n_, s_ = cell.get((b, c), (0, 0.0))
+                line += f"{_comma(n_, N_W)} {_comma(s_, SUM_W, 2)} "
+                rn += n_
+                rs += s_
+                tn[c] += n_
+                ts[c] += s_
+            line += f"{_comma(rn, N_W)} {_comma(rs, SUM_W, 2)} "
+            gn += rn
+            gs += rs
+            out_lines.append((line, False))
+        out_lines.append((rule, False))
+        line = f"{'TOTAL':<{RTS}}"
+        for c in catgys:
+            line += f"{_comma(tn[c], N_W)} {_comma(ts[c], SUM_W, 2)} "
+        line += f"{_comma(gn, N_W)} {_comma(gs, SUM_W, 2)} "
+        out_lines += [(line, False), (rule, False), ("", False)]
+
+    return out_lines
 
 
 if __name__ == "__main__":
-    process_lnccdq10()
+    process_lnccdw10()
