@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Program : EIFMNPP3
-Function: Convert the SP1 RPS print file to CAC format, split by CAC
+Program : EIFMNPP4
+Function: Convert the SP2 RPS print file to CAC format, split by CAC
           (911 / 912 / 916 / 915 / 914 / 913), then combine into one CAC file.
 
 Follows the SAS original:
@@ -22,8 +22,8 @@ from PBBELF import format_cacbrch      # PUT(BRCHNUM, CACBRCH.)   (PBBELF)  <- c
 # ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
 # ----------------------------------------------------------------------------
-INPUT_PATH_RPS = Path("SAP_PBB_NPL_SP1_RPS.txt")          # INFIL01
-OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_SP1_CAC.txt")        # OUTFIL0X
+INPUT_PATH_RPS = Path("SAP_PBB_NPL_SP2_RPS.txt")          # INFIL01
+OUTPUT_PATH_CAC = Path("SAP_PBB_NPL_SP2_CAC.txt")        # OUTFIL0X
 OUTFIL01 = Path("SAP_PBB_NPL_CAC911.txt")    # CAC 911
 OUTFIL02 = Path("SAP_PBB_NPL_CAC912.txt")    # CAC 912
 OUTFIL03 = Path("SAP_PBB_NPL_CAC916.txt")    # CAC 916
@@ -61,9 +61,9 @@ def _put(fh, text):
         fh.write(text.ljust(LRECL_CAC)[:LRECL_CAC] + '\n')
 
 
-def process_eifmnpp3(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
+def process_eifmnpp4(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
     print("=" * 80)
-    print("EIFMNPP3 - Converting SP1 RPS to CAC Format")
+    print("EIFMNPP4 - Converting SP2 RPS to CAC Format")
     print("=" * 80)
 
     input_file, output_file = Path(input_file), Path(output_file)
@@ -136,8 +136,8 @@ def process_eifmnpp3(input_file=INPUT_PATH_RPS, output_file=OUTPUT_PATH_CAC):
         path.unlink(missing_ok=True)
 
     print(f"Generated: {output_file}")
-    print("EIFMNPP3 processing complete")
+    print("EIFMNPP4 processing complete")
 
 
 if __name__ == "__main__":
-    process_eifmnpp3()
+    process_eifmnpp4()
