@@ -1,559 +1,608 @@
-#!/usr/bin/env python3
 """
-Program : LNICDW10   (included by EIFMNPLP as %INC PGM(LNCCDW10))
-Function: Details for written-off A/Cs for 983 & 993, HP only (a monthly report)
+EIBDDEPE - Daily Deposit Position Extract
+DuckDB does everything; SAS gets small summaries via SASPy,
+plus DYDP via DATA step + INFILE.
 
-Follows the SAS original:
-  * LOAN1   : PRODUCT IN (983,993,678,679,698,699), BORSTAT NE 'E', CATGY by BORSTAT
-  * merges  : BRHDATA (BRANCH), LNNOTE (MODELDES), WOFF.HPWOFF (ACCTNO)
-              (LNNOTE is read in chunks and filtered WHERE ENTITY_CD != 'PIBB')
-  * TOTWOFF = SUM(SPALLOW, IIS); IF CAPBAL > 0 THEN TOTWOFF = CAPBAL
-  * OUTWOFF : detail report, all branches, sorted BRANCH CATGY DESCENDING BALANCE
-              -> WOFFHP RPS, read back by EIFMNPP6 (plain 134-byte records, NO
-              carriage-control byte; 'BRANCH :' in cols 25-32, branch in cols 34-36)
-  * PRINT   : same detail report for CAC names starting 'NON' (print listing)
-  * PROC TABULATE summary by CAC (print listing)
-
-REPTDATE: the SAS gets &RDATE from the calling program; here it defaults to
-today - timedelta(days=1).
-
-NOTE: the PROC TABULATE summary is an approximation of the SAS layout.
+Input: Hive-partitioned Parquet at
+       /host_pq/dp/parquet/year={YYYY}/month={MM}/day={DD}/DPTRBLGS.parquet
 """
 
-from datetime import date, timedelta
-from pathlib import Path
-
+import duckdb
 import polars as pl
-import pyreadstat
+import saspy
+from datetime import datetime, timedelta
+import os
+import re
+import time
+import warnings
 
-from PBBELF import format_brchcd, format_cacname     # CACNAME. / BRCHCD. formats (PBBELF)
+import PBBDPFMT
+import PBBLNFMT
 
-# ----------------------------------------------------------------------------
-# CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
-# ----------------------------------------------------------------------------
-INPUT_PATH_LOANTEMP = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")      # BNM.LOANTEMP
-INPUT_PATH_LNNOTE = Path("/sas/ln/dwh/enrichment/enrh_ln_note.sas7bdat")         # LOAN.LNNOTE
-INPUT_PATH_HPWOFF = Path("/exdwh/host/ln/npl_hp_sasdata/pibb/wofftot.sas7bdat")  # WOFF.HPWOFF
-INPUT_PATH_BRANCH = Path("/sasdata/rawdata/lookup/LKP_BRANCH")                   # BRHFILE (text)
+warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
 
-OUTPUT_PATH_WOFFHP_RPS = Path("SAP_PBB_NPL_WOFFHP_RPS.txt")                      # OUTWOFF
-OUTPUT_PATH_PRINT_NONCAC = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_NONCAC.txt")   # PRINT
-OUTPUT_PATH_PRINT_SUMMARY = Path("/host_pq/mis/output/report/EIFMNPLPX_LNICDW10_SUMMARY.txt") # PRINT (TABULATE)
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
 
-LRECL_RPS = 134
-WOFF_PRODUCTS = [983, 993, 678, 679, 698, 699]
-# columns of BNM.LOANTEMP this program uses (only these are read)
-LOANTEMP_COLS = ['ACCTNO', 'NOTENO', 'BRANCH', 'PRODUCT', 'BORSTAT', 'NAME', 'ISSDTE',
-                 'DAYDIFF', 'BALANCE', 'LASTRAN', 'LSTTRNCD',
-                 'WOFFDT', 'SPALLOW', 'IIS', 'CAPBAL']   # last 4 only if also in LOANTEMP
+# Hive-partitioned input directory
+INPUT_ROOT = '/host_pq/dp/parquet'
 
-SAS_EPOCH = date(1960, 1, 1)
+# Output base
+BASE_OUT  = '/host_pq/mis/input/depe'
+MIS_PATH  = f'{BASE_OUT}/MIS'
+MISQ_PATH = f'{BASE_OUT}/MISQ'
+TEMP_PATH = f'{BASE_OUT}/TEMP'
 
-# LOAN.LNNOTE is huge: read in chunks and filter  WHERE ENTITY_CD != 'PIBB'
-LNNOTE_CHUNKSIZE = 2_000_000
-LNNOTE_ENTITY_COL = 'ENTITY_CD'
-LNNOTE_EXCLUDE_ENTITY = 'PIBB'
+for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
+    os.makedirs(p, exist_ok=True)
 
+DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
 
-# ----------------------------------------------------------------------------
-# INPUT HELPERS
-# ----------------------------------------------------------------------------
-def read_sas7bdat_pl(path, usecols=None):
-    """
-    Read a .sas7bdat with pyreadstat; upper-case column names, trim trailing blanks.
-    usecols (upper-case names) reads ONLY those columns that exist in the file -
-    much faster and lighter than reading every column of a wide table.
-    """
-    import time
-    t0 = time.time()
-    print(f"  reading {Path(path).name} ...", flush=True)
-    kw = dict(dates_as_pandas_datetime=True)
-    if usecols:
-        _, meta = pyreadstat.read_sas7bdat(str(path), metadataonly=True)
-        actual = {c.upper(): c for c in meta.column_names}
-        kw['usecols'] = [actual[c] for c in usecols if c in actual]
-    pdf, _meta = pyreadstat.read_sas7bdat(str(path), **kw)
-    df = pl.from_pandas(pdf)
-    print(f"  {Path(path).name}: {df.height:,} rows x {df.width} cols "
-          f"in {time.time() - t0:.0f}s", flush=True)
-    df = df.rename({c: c.upper() for c in df.columns})
-    str_cols = [c for c in df.columns if df.schema[c] == pl.Utf8]
-    if str_cols:
-        df = df.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
-    return df
+SAS_LIB_MIS  = 'MIS'
+SAS_LIB_MISQ = 'MISQ'
+SAS_LIB_TEMP = 'TEMP'
 
+ACE_PRODUCTS = sorted(PBBDPFMT.ACE)
+EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
+AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
 
-def sas_date_col(df, col):
-    """Make a column a polars Date (accepts SAS day numbers, datetime or date)."""
-    if col not in df.columns:
-        return df
-    dt = df.schema[col]
-    if dt.is_numeric():
-        expr = (pl.lit(SAS_EPOCH) + pl.duration(days=pl.col(col).cast(pl.Int64))).cast(pl.Date)
-    elif dt == pl.Datetime:
-        expr = pl.col(col).cast(pl.Date)
-    else:
-        return df
-    return df.with_columns(expr.alias(col))
+# ============================================================================
+# SAS SESSION
+# ============================================================================
 
+print("Connecting to SAS...")
+sas = saspy.SASsession(cfgname='default')
+print("SAS session ready")
 
-def read_brhdata(path):
-    """
-    DATA BRHDATA; INFILE BRHFILE LRECL=80;
-       INPUT @2 BRANCH 3.  @6 BRHCODE $3.;
-    """
-    rows = []
-    with open(path, 'r', errors='replace') as fh:
-        for line in fh:
-            line = line.rstrip('\r\n').ljust(80)
-            b = line[1:4].strip()
-            if not b:
-                continue
-            try:
-                rows.append((int(b), line[5:8]))
-            except ValueError:
-                continue
-    df = pl.DataFrame({'BRANCH': [r[0] for r in rows],
-                       'BRHCODE': [r[1] for r in rows]},
-                      schema={'BRANCH': pl.Int64, 'BRHCODE': pl.Utf8})
-    return df.unique(subset=['BRANCH'], keep='last', maintain_order=True)
+sas.submit("""
+    ods html close;
+    ods listing;
+    options nonumber nodate;
+""")
 
+for lib, path in [(SAS_LIB_MIS, MIS_PATH),
+                  (SAS_LIB_MISQ, MISQ_PATH),
+                  (SAS_LIB_TEMP, TEMP_PATH)]:
+    sas.saslib(lib, engine=f'"{path}"')
+    print(f"  libname {lib:<5} -> {path}")
 
-def sas_merge_left(left, right, by):
-    """
-    PROC SORT left BY <by>; DATA x; MERGE left(IN=A) right; BY <by>; IF A;
-    Overlapping non-key columns take the RIGHT value on matched rows.
-    """
-    left = left.sort(by, maintain_order=True).with_row_index('__R0')
-    right = right.with_columns(pl.lit(1).alias('__M'))
-    j = left.join(right, on=by, how='left', suffix='__R', coalesce=True)
-    j = j.sort('__R0', maintain_order=True)
-    for c in right.columns:
-        if c in by or c == '__M':
-            continue
-        rc = c + '__R'
-        if rc in j.columns:
-            j = j.with_columns(pl.when(pl.col('__M').is_not_null())
-                               .then(pl.col(rc)).otherwise(pl.col(c)).alias(c)).drop(rc)
-    return j.drop(['__M', '__R0'])
+rc = sas.submit("""
+    proc sql;
+      select libname, path from dictionary.libnames
+      where libname in ('MIS','MISQ','TEMP');
+    quit;
+""")
+tbl = rc.get('TABLE')
+if tbl is not None and len(tbl) > 0:
+    for _, row in tbl.iterrows():
+        print(f"  ✓ {row['libname']:<5} -> {row['path']}")
 
+# ============================================================================
+# HELPERS
+# ============================================================================
 
-def read_lnnote_filtered(path, keep, keys, by=('ACCTNO', 'NOTENO')):
-    """
-    LOAN.LNNOTE (huge) read in chunks with pyreadstat.
+def parse_date(val):
+    if not val: return None
+    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
+    if len(s) >= 8:
+        try: return datetime.strptime(s[:8], '%Y%m%d').date()
+        except: pass
+    return None
 
-      WHERE ENTITY_CD != 'PIBB'            (blank / missing ENTITY_CD is kept, as in SAS)
+def days_in_month(year, month):
+    if month == 2: return 29 if year % 4 == 0 else 28
+    elif month in [4, 6, 9, 11]: return 30
+    else: return 31
 
-    Each chunk is filtered, reduced to the columns in `keep`, and semi-joined to `keys`
-    (the ACCTNO/NOTENO pairs that exist on the report side), so only rows that can
-    match are held in memory.  Chunk size is LNNOTE_CHUNKSIZE.
-    Diagnostics are printed (ENTITY_CD values, key dtypes/samples, counts after each stage)
-    and a WARNING is printed if nothing matches.
-    """
-    by = list(by)
-    print(f"  reading {Path(path).name} in chunks of {LNNOTE_CHUNKSIZE:,} ...", flush=True)
-    # actual (case-sensitive) column names of the file, without reading any data
-    _, meta = pyreadstat.read_sas7bdat(str(path), metadataonly=True)
-    actual = {c.upper(): c for c in meta.column_names}
-    if LNNOTE_ENTITY_COL not in actual:
-        print(f"  NOTICE: column {LNNOTE_ENTITY_COL} not found in LNNOTE - entity filter NOT applied",
-              flush=True)
-    want = [c for c in list(keep) + [LNNOTE_ENTITY_COL] if c in actual]
-    usecols = [actual[c] for c in want]
+def sas_scalar(sql):
+    rc = sas.submit(sql.rstrip(';') + '; quit;')
+    tbl = rc.get('TABLE')
+    if tbl is not None and len(tbl) > 0:
+        return tbl.iloc[0, 0]
+    return None
 
-    parts = []
-    reader = pyreadstat.read_file_in_chunks(
-        pyreadstat.read_sas7bdat, str(path), chunksize=LNNOTE_CHUNKSIZE,
-        usecols=usecols, dates_as_pandas_datetime=True)
-    n_chunks = n_read = n_ent = n_kept = 0
-    for pdf, _m in reader:
-        n_chunks += 1
-        n_read += len(pdf)
-        ch = pl.from_pandas(pdf)
-        ch = ch.rename({c: c.upper() for c in ch.columns})
-        str_cols = [c for c in ch.columns if ch.schema[c] == pl.Utf8]
-        if str_cols:
-            ch = ch.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
+def build_input_path(reptdate):
+    """Build Hive-partitioned path from a date object."""
+    return (f"{INPUT_ROOT}/year={reptdate.year}"
+            f"/month={reptdate.month:02d}"
+            f"/day={reptdate.day:02d}"
+            f"/DPTRBLGS.parquet")
 
-        if n_chunks == 1 and LNNOTE_ENTITY_COL in ch.columns:
-            top = (ch.group_by(pl.col(LNNOTE_ENTITY_COL).cast(pl.Utf8).fill_null('<blank>')
-                               .alias('v')).agg(pl.len().alias('n'))
-                   .sort('n', descending=True).head(6).rows())
-            print(f"  {LNNOTE_ENTITY_COL} values in chunk 1 (value, rows): {top}", flush=True)
+# ============================================================================
+# LOOKUP TABLES
+# ============================================================================
 
-        if LNNOTE_ENTITY_COL in ch.columns:                    # WHERE ENTITY_CD != 'PIBB'
-            ch = ch.filter(pl.col(LNNOTE_ENTITY_COL).cast(pl.Utf8).fill_null('')
-                           != LNNOTE_EXCLUDE_ENTITY).drop(LNNOTE_ENTITY_COL)
-        n_ent += ch.height
+def _rules_to_pairs(format_name, library):
+    rules = library.FORMATS[format_name]['rules']
+    return [(lo, label) for lo, hi, *_rest, label, _opts in rules
+            if isinstance(lo, int) and isinstance(hi, int) and lo == hi]
 
-        # align the key columns with the report side (non-strict: unconvertible -> null)
-        if n_chunks == 1:
-            print(f"  key dtypes  LNNOTE: { {c: str(ch.schema[c]) for c in by} }"
-                  f"  report: { {c: str(keys.schema[c]) for c in by} }", flush=True)
-            print(f"  sample keys LNNOTE: {ch.select(by).head(3).rows()}"
-                  f"  report: {keys.head(3).rows()}", flush=True)
-        ch = ch.with_columns([pl.col(c).cast(keys.schema[c], strict=False) for c in by])
-        ch = ch.join(keys, on=by, how='semi')
-        n_kept += ch.height
-        parts.append(ch)
-        print(f"  LNNOTE chunk {n_chunks}: {n_read:,} rows read, {n_ent:,} after entity filter, "
-              f"{n_kept:,} matched so far", flush=True)
-    print(f"  LNNOTE: {n_chunks} chunk(s), {n_read:,} rows read, {n_ent:,} after entity filter, "
-          f"{n_kept:,} matched to the report accounts", flush=True)
-    if n_kept == 0:
-        print("  WARNING: NO LNNOTE rows matched the report accounts - LNNOTE fields will be "
-              "blank. Check the ENTITY_CD values / key dtypes printed above.", flush=True)
+SAPROD_DF  = pl.DataFrame(_rules_to_pairs('SAPROD',  PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'SAPROD':  pl.String}, orient='row')
+CAPROD_DF  = pl.DataFrame(_rules_to_pairs('CAPROD',  PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'CAPROD':  pl.String}, orient='row')
+FDPRODD_DF = pl.DataFrame(_rules_to_pairs('FDPRODD', PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'FDPRODD': pl.String}, orient='row')
+ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
+                          schema={'PRODUCT': pl.Int64, 'ODPROD':  pl.String}, orient='row')
 
-    if not parts:
-        return pl.DataFrame({c: [] for c in keep})
-    return pl.concat(parts, how='vertical_relaxed')
+# ============================================================================
+# DETERMINE REPORT DATE
+# ============================================================================
 
+# We need the report date BEFORE we can build the input path.
+# Try reading the latest partition first, or fall back to today.
 
-# ----------------------------------------------------------------------------
-# SAS FORMAT HELPERS
-# ----------------------------------------------------------------------------
-def _best(v):
-    """List-style PUT (BEST12., left-aligned); missing -> '.'"""
-    if v is None:
-        return '.'
-    if isinstance(v, float):
-        if v != v:
-            return '.'
-        return str(int(v)) if v.is_integer() else f"{v:.10g}"
-    return str(v)
+def find_latest_partition(root):
+    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
+    if not os.path.isdir(root):
+        return None
+    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
+    for y in years:
+        ydir = os.path.join(root, y)
+        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
+        for m in months:
+            mdir = os.path.join(ydir, m)
+            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
+            for d in days:
+                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
+                if os.path.isfile(fpath):
+                    return fpath
+    return None
 
+# Read report date from the TBDATE column in the most recent partition
+probe_path = find_latest_partition(INPUT_ROOT)
+if probe_path is None:
+    # Fallback: today's partition
+    probe_path = build_input_path(datetime.now().date())
+    if not os.path.isfile(probe_path):
+        raise FileNotFoundError(f"No DPTRBLGS.parquet found under {INPUT_ROOT}")
 
-def _fixed(v, width, dec):
-    """w.d format (no commas, right-aligned); missing -> '.'"""
-    if v is None or (isinstance(v, float) and v != v):
-        return '.'.rjust(width)
-    return f"{v:.{dec}f}".rjust(width)
+print(f"\nProbing input: {probe_path}")
+_con = duckdb.connect()
+_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
+_con.close()
 
+reptdate = None
+if 'TBDATE' in _rd.columns and len(_rd) > 0:
+    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
 
-def _intw(v, width):
-    """w. format (right-aligned integer); missing -> '.'"""
-    if v is None or (isinstance(v, float) and v != v):
-        return '.'.rjust(width)
-    return str(int(round(v))).rjust(width)
+if not reptdate:
+    # Fallback: infer from the partition path itself
+    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
+    if m:
+        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+if not reptdate:
+    reptdate = datetime.now().date()
 
+INPUT_FILE = build_input_path(reptdate)
+if not os.path.isfile(INPUT_FILE):
+    raise FileNotFoundError(f"Input not found: {INPUT_FILE}")
 
-def _comma(v, width, dec=0):
-    if v is None or (isinstance(v, float) and v != v):
-        return '.'.rjust(width)
-    return f"{v:,.{dec}f}".rjust(width)
+print(f"  Input file: {INPUT_FILE}")
+print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
 
+reptyear, reptmon, reptday = reptdate.year, reptdate.month, reptdate.day
+nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
+reptdat3 = reptdate - timedelta(days=31)
+mth = days_in_month(reptyear, reptmon)
+is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
 
-def _ddmmyy8(v):
-    if v is None:
-        return '.'.rjust(8)
-    return f"{v:%d/%m/%y}"
+print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
+print(f"  DDMV dedupe target (REPTDATE - 31): {reptdat3.strftime('%d/%m/%Y')}")
 
+# ============================================================================
+# PHASE 1: DuckDB
+# ============================================================================
 
-def _str(v):
-    return '' if v is None else str(v)
+print("\n" + "=" * 70)
+print("PHASE 1: DuckDB reads and enriches")
+print("=" * 70)
 
+t0 = time.time()
+con = duckdb.connect()
+con.execute("PRAGMA threads=8;")
+con.execute("PRAGMA memory_limit='8GB';")
+con.execute(f"PRAGMA temp_directory='{TEMP_PATH}';")
 
-def _put_var(v):
-    """List-style PUT of a variable carrying its own format (dates -> dd/mm/yy)."""
-    if hasattr(v, 'strftime'):
-        return _ddmmyy8(v)
-    return _best(v) if not isinstance(v, str) else v
+con.register('saprod_lkp',  SAPROD_DF.to_arrow())
+con.register('caprod_lkp',  CAPROD_DF.to_arrow())
+con.register('fdprodd_lkp', FDPRODD_DF.to_arrow())
+con.register('odprod_lkp',  ODPROD_DF.to_arrow())
 
+ACE_LIST = ','.join(str(p) for p in ACE_PRODUCTS)
 
-class LineBuf:
-    """Builds one print line using SAS-style @column pointers (1-based)."""
+enrich_sql = f"""
+CREATE OR REPLACE TEMP TABLE enriched AS
+WITH base AS (
+    SELECT *,
+        (CREDIT - DEBIT) AS MOVEMENT,
+        CURBAL AS DYDPBAL,
+        DATE '{reptdate.isoformat()}' AS REPTDATE,
+        CASE WHEN BRANCH = 132 THEN 168 ELSE BRANCH END AS BRANCH2
+    FROM read_parquet('{INPUT_FILE}')
+    WHERE BANKNO = 33 AND REPTNO = 1001 AND FMTCODE = 1
+      AND OPENIND NOT IN ('B','C','P')
+      AND PRODUCT NOT IN (297, 298)
+),
+with_year AS (
+    SELECT *,
+        CASE
+            WHEN OPENDT IS NULL OR OPENDT = 0 THEN NULL
+            ELSE CAST(SUBSTR(REGEXP_REPLACE(CAST(OPENDT AS VARCHAR), '[^0-9]', '', 'g'), 1, 8) AS BIGINT) / 10000
+        END AS OPEN_YEAR
+    FROM base
+),
+with_acc AS (
+    SELECT *,
+        CASE WHEN OPEN_YEAR = {reptyear} AND CLOSEDT = 0 THEN 1 ELSE 0 END AS ACCYTD
+    FROM with_year
+),
+with_prod AS (
+    SELECT b.*, s.SAPROD, c.CAPROD, f.FDPRODD, o.ODPROD
+    FROM with_acc b
+    LEFT JOIN saprod_lkp  s ON b.PRODUCT = s.PRODUCT
+    LEFT JOIN caprod_lkp  c ON b.PRODUCT = c.PRODUCT
+    LEFT JOIN fdprodd_lkp f ON b.PRODUCT = f.PRODUCT
+    LEFT JOIN odprod_lkp  o ON b.PRODUCT = o.PRODUCT
+),
+with_prodcd AS (
+    SELECT *,
+        CASE
+            WHEN DEPTYPE = 'S' THEN COALESCE(SAPROD, '42120')
+            WHEN DEPTYPE IN ('D','N') AND CURBAL >= 0 THEN COALESCE(CAPROD, '42110')
+            WHEN DEPTYPE IN ('D','N') AND CURBAL <  0 THEN COALESCE(ODPROD, '34180')
+            WHEN DEPTYPE = 'C' THEN COALESCE(FDPRODD, '42130')
+            ELSE ''
+        END AS PRODCD,
+        CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE
+    FROM with_prod
+),
+with_mvrange AS (
+    SELECT *,
+        CASE
+            WHEN PRODUCT IN ({ACE_LIST}) THEN
+                CASE
+                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
+                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
+                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
+                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
+                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
+                    WHEN ABS(MOVEMENT) <= 100000 THEN 100000
+                    ELSE 200000
+                END
+            ELSE
+                CASE
+                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
+                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
+                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
+                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
+                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
+                    ELSE 80000
+                END
+        END AS MVRANGE
+    FROM with_prodcd
+)
+SELECT
+    REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
+    DPTYPE, PRODUCT, PRODCD, CAPROD, ODPROD,
+    CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
+    MOVEMENT, MVRANGE, CUSTCODE, SECOND
+FROM with_mvrange
+"""
+con.execute(enrich_sql)
+print(f"  Enriched table created  ({time.time()-t0:.1f}s)")
 
-    def __init__(self):
-        self.buf = [' '] * LRECL_RPS
+# ---- DYDP CSV ----
+print("\n" + "=" * 70)
+print("PHASE 1A: Export DYDP to CSV via DuckDB")
+print("=" * 70)
+t0 = time.time()
+con.execute(f"""
+COPY (
+    SELECT CAST(STRFTIME(REPTDATE, '%Y%m%d') AS BIGINT) AS REPTDATE,
+           BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE, DPTYPE, PRODUCT, PRODCD,
+           CURBAL, DYDPBAL, APPRLIMT, ACCYTD,
+           CAST(
+               SUBSTR(
+                   REGEXP_REPLACE(
+                       CAST(COALESCE(OPENDT, 0) AS VARCHAR),
+                       '[^0-9].*', '', 'g'
+                   ),
+                   1, 6
+               ) AS BIGINT
+           ) AS OPENDT,
+           MOVEMENT, MVRANGE, CUSTCODE, SECOND
+    FROM enriched
+    WHERE (DEPTYPE = 'S' AND CURBAL >= 0 AND PRODCD IN ('42120','42320'))
+       OR (DEPTYPE IN ('D','N') AND CURBAL >= 0 AND PRODCD IN ('42110','42180','42310'))
+) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
+""")
+print(f"  ✓ CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
 
-    def put(self, col, text):
-        for i, ch in enumerate(str(text)):
-            idx = col - 1 + i
-            if 0 <= idx < len(self.buf):
-                self.buf[idx] = ch
-        return self
+# ---- Summaries ----
+print("\n" + "=" * 70)
+print("PHASE 1B: Summary aggregates in DuckDB")
+print("=" * 70)
+t0 = time.time()
 
-    def text(self):
-        return ''.join(self.buf)
+ddmv_pl = con.execute("""
+    SELECT REPTDATE, BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE,
+           CAPROD AS PRODCD, PRODUCT, CURBAL
+    FROM enriched
+    WHERE DEPTYPE IN ('D','N') AND CURBAL < 0 AND CAPROD IN ('42110','42310')
+""").pl()
 
+dyposn_pl = con.execute(f"""
+    SELECT DATE '{reptdate.isoformat()}' AS REPTDATE,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42120' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVG,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVGI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD IN ('42110','42180') THEN CURBAL END), 0) AS TOTDMND,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD='42310' THEN CURBAL END), 0) AS TOTDMNDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=105 THEN CURBAL END), 0) AS TOTVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=104 THEN CURBAL END), 0) AS TOTVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=105 THEN CURBAL END), 0) AS OVDVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=104 THEN CURBAL END), 0) AS OVDVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND ODPROD IN ('34180','34240','34380') THEN ABS(CURBAL) END), 0) AS TOTOVFT,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42130' THEN CURBAL END), 0) AS TOTFD,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42132' THEN CURBAL END), 0) AS TOTFDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACESA,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACECA,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 AND CURBAL>=0 THEN CURBAL END), 0) AS TOTMBSA
+    FROM enriched
+""").pl()
 
-# ----------------------------------------------------------------------------
-# MAIN PROCESS
-# ----------------------------------------------------------------------------
-def process_lnccdw10(rdate=None, output_path=None, print_path=None, summary_path=None):
-    print("=" * 80)
-    print("LNCCDW10 (LNICDW10) - Written Off HP Report")
-    print("=" * 80)
+dyibu_pl = con.execute("""
+    SELECT REPTDATE, BRANCH,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN CURBAL END), 0) AS SAI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN CURBAL END)
+               + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN CURBAL END), 0) AS CAIG,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAIH,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN CURBAL END), 0) AS MBS,
+        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN 1 ELSE 0 END) AS SNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN 1 ELSE 0 END)
+        + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN 1 ELSE 0 END) AS CGNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CHNO,
+        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN 1 ELSE 0 END) AS MBSNO
+    FROM enriched
+    GROUP BY REPTDATE, BRANCH
+    HAVING SAI + CAI + CAIG + CAIH + MBS > 0
+""").pl()
 
-    if rdate is None:                                         # REPTDATE = timedelta - 1
-        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')
-    output_path = Path(output_path or OUTPUT_PATH_WOFFHP_RPS)        # OUTWOFF
-    print_path = Path(print_path or OUTPUT_PATH_PRINT_NONCAC)        # PRINT (non-CAC detail)
-    summary_path = Path(summary_path or OUTPUT_PATH_PRINT_SUMMARY)   # PRINT (TABULATE summary)
+dymvnt_pl = con.execute(f"""
+    SELECT REPTDATE, BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE,
+           PRODUCT, CURBAL, APPRLIMT, CUSTCODE, SECOND
+    FROM enriched
+    WHERE (DEPTYPE = 'S' AND ABS(MOVEMENT) >= 50000)
+       OR (DEPTYPE IN ('D','N') AND DPTYPE = 'D' AND (
+              (ABS(MOVEMENT) >= 100000 AND PRODUCT IN ({ACE_LIST}))
+           OR (ABS(MOVEMENT) >= 1000000)))
+""").pl()
 
-    brh = read_brhdata(INPUT_PATH_BRANCH)
+dybrdp_pl = con.execute("""
+    SELECT BRANCH, DPTYPE, REPTDATE, SUM(DYDPBAL) AS BALANCE
+    FROM enriched
+    WHERE PRODCD NOT IN ('42320','42310') AND PRODUCT NOT IN (104, 105)
+    GROUP BY BRANCH, DPTYPE, REPTDATE
+""").pl()
 
-    # DATA LOAN1;  IF PRODUCT IN (...);  IF BORSTAT NE 'E';  SELECT(BORSTAT) -> CATGY
-    lt = read_sas7bdat_pl(INPUT_PATH_LOANTEMP, LOANTEMP_COLS)
-    for c in ('ISSDTE', 'LASTRAN'):
-        lt = sas_date_col(lt, c)
-    bs = pl.col('BORSTAT').cast(pl.Utf8)
-    catgy = (pl.when(bs == 'F').then(pl.lit('DEFICIT'))
-             .when(bs == 'I').then(pl.lit('IRREGULAR'))
-             .when(bs == 'R').then(pl.lit('REPO'))
-             .when(bs == 'T').then(pl.lit('TOT LOSS'))
-             .when(bs == 'E').then(pl.lit('B.STATUS=E'))
-             .otherwise(pl.lit('NON REPO')))
-    loan1 = (lt.filter(pl.col('PRODUCT').is_in(WOFF_PRODUCTS)
-                       & (bs.fill_null('') != 'E'))
-             .with_columns(catgy.alias('CATGY')))
-
-    # PROC SORT BY BRANCH; MERGE BRHDATA
-    brh = brh.with_columns(pl.col('BRANCH').cast(loan1.schema['BRANCH']))
-    loan1 = sas_merge_left(loan1, brh, ['BRANCH'])
-
-    # PROC SORT BY ACCTNO NOTENO; MERGE LNNOTE (KEEP=ACCTNO NOTENO MODELDES)
-    #   (LNNOTE read in chunks, WHERE ENTITY_CD != 'PIBB', only the keys present in loan1)
-    keys = loan1.select(['ACCTNO', 'NOTENO']).unique()
-    lnnote = read_lnnote_filtered(INPUT_PATH_LNNOTE, ['ACCTNO', 'NOTENO', 'MODELDES'], keys)
-    lnnote = lnnote.with_columns([pl.col(c).cast(loan1.schema[c]) for c in ('ACCTNO', 'NOTENO')])
-    loan1 = sas_merge_left(loan1, lnnote, ['ACCTNO', 'NOTENO'])
-
-    # MERGER WITH HARD CODE DATA: PROC SORT BY ACCTNO; MERGE WOFF.HPWOFF BY ACCTNO
-    hpwoff = read_sas7bdat_pl(INPUT_PATH_HPWOFF)
-    hpwoff = sas_date_col(hpwoff, 'WOFFDT')
-    loan1 = sas_merge_left(loan1, hpwoff, ['ACCTNO'])
-    for c in ('SPALLOW', 'IIS', 'CAPBAL'):
-        if c not in loan1.columns:
-            loan1 = loan1.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
-
-    # TOTWOFF = SUM(SPALLOW, IIS);  IF CAPBAL > 0 THEN TOTWOFF = CAPBAL
-    sp, iis = pl.col('SPALLOW'), pl.col('IIS')
-    tot = (pl.when(sp.is_null() & iis.is_null()).then(None)
-           .otherwise(sp.fill_null(0) + iis.fill_null(0)))
-    totwoff = pl.when(pl.col('CAPBAL') > 0).then(pl.col('CAPBAL')).otherwise(tot)
-
-    branches = loan1['BRANCH'].to_list()
-    cac_cache, abbr_cache = {}, {}
-    for b in set(x for x in branches if x is not None):
-        cac_cache[b] = format_cacname(int(b))             # CAC = PUT(BRANCH,CACNAME.)
-        abbr_cache[b] = format_brchcd(int(b))             # BRABBR = PUT(BRANCH,BRCHCD.)
-    loan1 = loan1.with_columns(
-        totwoff.alias('TOTWOFF'),
-        pl.Series('CAC', [cac_cache.get(b) for b in branches], dtype=pl.Utf8),
-        pl.Series('BRABBR', [abbr_cache.get(b) for b in branches], dtype=pl.Utf8),
+dyddcr_pl = con.execute(f"""
+    WITH src AS (
+        SELECT REPTDATE,
+            CASE WHEN CURBAL - (CREDIT - DEBIT) < 0 THEN CURBAL
+                 ELSE CURBAL - (CURBAL - (CREDIT - DEBIT))
+            END AS MOVEMENT_ADJ
+        FROM enriched
+        WHERE DPTYPE = 'D'
+          AND PRODUCT NOT IN ({ACE_LIST})
+          AND PRODCD <> '42310' AND PRODUCT <> 72 AND CURBAL >= 0
     )
+    SELECT REPTDATE,
+        CASE
+            WHEN ABS(MOVEMENT_ADJ) < 300000 THEN 300000
+            WHEN ABS(MOVEMENT_ADJ) < 500000 THEN 500000
+            WHEN ABS(MOVEMENT_ADJ) < 1000000 THEN 1000000
+            WHEN ABS(MOVEMENT_ADJ) < 1500000 THEN 1500000
+            WHEN ABS(MOVEMENT_ADJ) < 2000000 THEN 2000000
+            WHEN ABS(MOVEMENT_ADJ) < 3000000 THEN 3000000
+            WHEN ABS(MOVEMENT_ADJ) < 4000000 THEN 4000000
+            WHEN ABS(MOVEMENT_ADJ) < 5000000 THEN 5000000
+            WHEN ABS(MOVEMENT_ADJ) < 10000000 THEN 10000000
+            ELSE 10000001
+        END AS RANGE,
+        SUM(MOVEMENT_ADJ) AS MOVEMENT
+    FROM src GROUP BY REPTDATE, RANGE
+""").pl()
 
-    sort_kw = dict(descending=[False, False, True], nulls_last=[False, False, True],
-                   maintain_order=True)
+dydps_pl = con.execute(f"""
+    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
+    FROM enriched
+    WHERE DPTYPE='S' AND PRODUCT NOT IN ({ACE_LIST}) AND PRODCD='42120'
+    GROUP BY REPTDATE, MVRANGE
+""").pl()
 
-    # OUTPUT FOR RPS: PROC SORT BY BRANCH CATGY DESCENDING BALANCE; FILE OUTWOFF
-    loan2 = loan1.sort(['BRANCH', 'CATGY', 'BALANCE'], **sort_kw)
-    with open(output_path, 'w') as f:
-        for text, _pg in render_detail_report(loan2.to_dicts(), rdate):
-            f.write(text.ljust(LRECL_RPS)[:LRECL_RPS] + '\n')
-    print(f"Generated: {output_path}")
+dyace_pl = con.execute(f"""
+    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
+    FROM enriched
+    WHERE DPTYPE='D' AND PRODUCT IN ({ACE_LIST})
+    GROUP BY REPTDATE, MVRANGE
+""").pl()
 
-    # DETAIL REPORT FOR NON CAC BRANCH: WHERE SUBSTR(CAC,1,3)='NON'; FILE PRINT
-    noncac = loan1.filter(pl.col('CAC').str.slice(0, 3) == 'NON').sort(
-        ['BRANCH', 'CATGY', 'BALANCE'], **sort_kw)
-    write_print_listing(print_path, render_detail_report(noncac.to_dicts(), rdate))
-    print(f"Generated: {print_path}")
+if is_weekly_or_monthend:
+    sdrnge_pl = con.execute(f"""
+        WITH savg AS (
+            SELECT BRANCH, PRODUCT, PRODCD,
+                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE,
+                CASE
+                    WHEN BDATE IS NULL OR BDATE = 0 THEN 0
+                    ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
+                        {reptyear} - CAST(SUBSTR(REGEXP_REPLACE(CAST(BDATE AS VARCHAR), '[^0-9]', '', 'g'), 1, 4) AS BIGINT)))
+                END AS AGE,
+                CASE
+                    WHEN CURBAL < 500 THEN 500 WHEN CURBAL < 1000 THEN 1000
+                    WHEN CURBAL < 5000 THEN 5000 WHEN CURBAL < 10000 THEN 10000
+                    WHEN CURBAL < 20000 THEN 20000 WHEN CURBAL < 50000 THEN 50000
+                    WHEN CURBAL < 100000 THEN 100000 WHEN CURBAL < 200000 THEN 200000
+                    ELSE 200001
+                END AS RANGE,
+                CASE
+                    WHEN CURBAL < 1000 THEN 1000 WHEN CURBAL < 5000 THEN 5000
+                    WHEN CURBAL < 10000 THEN 10000 WHEN CURBAL < 50000 THEN 50000
+                    WHEN CURBAL < 100000 THEN 100000 ELSE 100001
+                END AS R2NGE,
+                CURBAL, ACCYTD
+            FROM enriched WHERE DEPTYPE = 'S' AND CURBAL >= 0
+        )
+        SELECT BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE, R2NGE,
+               COUNT(*) AS NOACCT, SUM(CURBAL) AS CURBAL, SUM(ACCYTD) AS ACCYTD
+        FROM savg GROUP BY BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE, R2NGE
+    """).pl()
+else:
+    sdrnge_pl = pl.DataFrame([])
 
-    # SUMMARY REPORT (PROC TABULATE ... BY CAC)
-    write_print_listing(summary_path, render_summary(loan1, rdate))
-    print(f"Generated: {summary_path}")
-    print("LNCCDW10 processing complete")
+con.close()
+print(f"  ✓ Summaries computed  ({time.time()-t0:.1f}s)")
+print(f"    DDMV={len(ddmv_pl):,}  DYIBU={len(dyibu_pl):,}  DYMVNT={len(dymvnt_pl):,}  "
+      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
+      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}")
 
+# ============================================================================
+# PHASE 2: Save to SAS
+# ============================================================================
 
-def write_print_listing(path, lines):
-    """Print stream: ASA carriage control ('1' = new page)."""
-    with open(path, 'w') as f:
-        for text, page_start in lines:
-            f.write(('1' if page_start else ' ') + text.rstrip() + '\n')
+print("\n" + "=" * 70)
+print("PHASE 2: Writing SAS datasets")
+print("=" * 70)
 
+def save_sas(df_polars, libref, table):
+    if len(df_polars) == 0:
+        print(f"  ⚠ {libref}.{table}: No data"); return
+    sas.df2sd(df_polars.to_pandas(), table=table, libref=libref, replace=True)
+    print(f"  ✓ {libref}.{table}  ({len(df_polars):,} rows)")
 
-# ----------------------------------------------------------------------------
-# %MACRO PRNRPT  (DATA _NULL_; BY BRANCH CATGY)
-# returns [(text, page_start)]
-# ----------------------------------------------------------------------------
-def render_detail_report(rows, rdate):
-    out_lines = []
-    n = len(rows)
+def upsert_sas(df_new, libref, table):
+    if len(df_new) == 0:
+        print(f"  ⚠ {libref}.{table}: No data"); return
+    pdf = df_new.to_pandas()
+    if reptday == 1:
+        sas.df2sd(pdf, table=table, libref=libref, replace=True)
+        print(f"  ✓ {libref}.{table} (new)"); return
+    if not sas.exist(table, libref=libref):
+        sas.df2sd(pdf, table=table, libref=libref)
+        print(f"  ✓ {libref}.{table} (created)"); return
+    dt_str = reptdate.strftime('%d%b%Y').upper()
+    sas.submit(f"""
+        data {libref}.{table}; set {libref}.{table};
+          if REPTDATE = '{dt_str}'d then delete; run;
+    """)
+    sas.df2sd(pdf, table=table, libref=libref, replace=False)
+    print(f"  ✓ {libref}.{table} (appended)")
 
-    totbrbal = totbrsa = totbriis = totbrwof = 0.0
-    totbrac = 0
-    brbal = brsa = briis = brwoff = 0.0
-    brac = 0
-    pagecnt = 0
-    linecnt = 0
-    sep91 = LineBuf().put(41, '-' * 91).text()
+def append_ddmv(df_new):
+    """SAS MISQ.DDMV: delete REPTDATE = REPTDATE-31, then append."""
+    if len(df_new) == 0:
+        print("  ⚠ MISQ.DDMV: No data"); return
+    pdf = df_new.to_pandas()
+    if not sas.exist('DDMV', libref=SAS_LIB_MISQ):
+        sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ)
+        print(f"  ✓ MISQ.DDMV (created, {len(df_new):,})"); return
+    dt_str = reptdat3.strftime('%d%b%Y').upper()
+    sas.submit(f"""
+        data {SAS_LIB_MISQ}.DDMV; set {SAS_LIB_MISQ}.DDMV;
+          if REPTDATE = '{dt_str}'d then delete; run;
+    """)
+    sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ, replace=False)
+    print(f"  ✓ MISQ.DDMV (appended, {len(df_new):,})")
 
-    def out(text='', page=False):
-        out_lines.append((text, page))
+def import_dydp_via_datastep(csv_path, libref, table):
+    print(f"  Reading {csv_path}")
+    print(f"  Size: {os.path.getsize(csv_path)/1e6:.1f} MB")
 
-    def newpage(row):                                         # NEWPAGE:  (PUT _PAGE_)
-        nonlocal pagecnt, linecnt
-        pagecnt += 1
-        linecnt = 6
-        out(LineBuf().put(1, 'PROGRAM-ID : LNICDW10 - BRANCH : ')
-            .put(34, _intw(row['BRANCH'], 3))
-            .put(38, '(' + f"{_str(row.get('BRABBR')):<3}"[:3] + ')')
-            .put(45, 'P U B L I C   B A N K   B E R H A D')
-            .put(110, 'PAGE NO.: ' + str(pagecnt)).text(), True)
-        out(LineBuf().put(40, 'WRITTEN OFF A/C FOR HP(983,993,678,679,698,699) '
-                          + f"{_str(row['CATGY']):<10}"[:10] + ' AS AT ' + rdate).text())
-        out(' ')
-        out(LineBuf().put(12, 'NOTE                           ISSUE')
-            .put(71, 'WRITTEN   SPECIFIC  INT.IN     TOT.WOFF')
-            .put(115, 'LASTTRAN TRN  AKPK').text())
-        out(LineBuf().put(1, 'ACCTNO     NUM   NAME                     DATE')
-            .put(52, 'DAYS    BALANCE    -OFF DT   ALLOW(A)')
-            .put(91, 'SUSP.(B)   (A+B) / CAP  DATE     CDE   TAG').text())
-        out(LineBuf().put(1, '-' * 134).text())
+    t0 = time.time()
+    rc = sas.submit(f"""
+        data {libref}.{table};
+          length REPTDATE 8 BRANCH 8 ACCTNO 8 NAME $50 DEBIT 8 CREDIT 8
+                 DEPTYPE $1 DPTYPE $1 PRODUCT 8 PRODCD $8 CURBAL 8
+                 DYDPBAL 8 APPRLIMT 8 ACCYTD 8 OPENDT 8 MOVEMENT 8
+                 MVRANGE 8 CUSTCODE 8 SECOND 8;
+          infile "{csv_path}" dlm=',' dsd firstobs=2 lrecl=2000 missover truncover;
+          input REPTDATE BRANCH ACCTNO NAME $ DEBIT CREDIT DEPTYPE $
+                DPTYPE $ PRODUCT PRODCD $ CURBAL DYDPBAL APPRLIMT
+                ACCYTD OPENDT MOVEMENT MVRANGE CUSTCODE SECOND;
+          REPTDATE = input(put(REPTDATE, 8.), yymmdd8.);
+          format REPTDATE yymmdd10.;
+        run;
+    """)
+    elapsed = time.time() - t0
+    print(f"  ✓ DATA step import: {elapsed:.1f}s")
 
-    for idx, row in enumerate(rows):
-        prev = rows[idx - 1] if idx > 0 else None
-        nxt = rows[idx + 1] if idx < n - 1 else None
+    log = rc.get('LOG', '')
+    error_count = 0
+    for line in log.splitlines():
+        if 'ERROR' in line.upper():
+            error_count += 1
+            if error_count <= 5:
+                print(f"  ⚠ {line.strip()}")
+    if error_count > 5:
+        print(f"  ⚠ ... and {error_count - 5} more ERROR lines (suppressed)")
 
-        first_branch = prev is None or prev['BRANCH'] != row['BRANCH']
-        first_catgy = first_branch or prev['CATGY'] != row['CATGY']
-        last_branch = nxt is None or nxt['BRANCH'] != row['BRANCH']
-        last_catgy = last_branch or nxt['CATGY'] != row['CATGY']
+    n = sas_scalar(f"proc sql; select count(*) as N from {libref}.{table}")
+    if n is not None:
+        print(f"  ✓ {libref}.{table} has {int(n):,} rows")
+    return elapsed
 
-        if idx == 0:                                          # IF _N_=1
-            totbrbal = totbrsa = totbriis = totbrwof = 0.0
-            totbrac = 0
+print(f"\nImporting DYDP from {DYDP_CSV} via DATA step...")
+sas.submit(f"proc datasets lib={SAS_LIB_TEMP} nolist; delete DYDP; run;")
+import_dydp_via_datastep(DYDP_CSV, SAS_LIB_TEMP, 'DYDP')
 
-        if first_branch:
-            pagecnt = 0
-            brbal = brsa = briis = brwoff = 0.0
-            brac = 0
-            newpage(row)
+try:
+    os.remove(DYDP_CSV)
+    print(f"  ✓ removed scratch CSV")
+except OSError as e:
+    print(f"  ⚠ {e}")
 
-        if first_catgy:
-            pagecnt = 0
-            brbal = brsa = briis = brwoff = 0.0
-            brac = 0
-            if not first_branch:
-                newpage(row)
+# All monthly MIS files
+save_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
+upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
+upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
+upsert_sas(dyddcr_pl, SAS_LIB_MIS, f'DYDDCR{reptmon:02d}')
+upsert_sas(dybrdp_pl, SAS_LIB_MIS, f'DYBRDP{reptmon:02d}')
+upsert_sas(dydps_pl,  SAS_LIB_MIS, f'DYDPS{reptmon:02d}')
+upsert_sas(dyace_pl,  SAS_LIB_MIS, f'DYACE{reptmon:02d}')
 
-        out(LineBuf().put(1, _best(row['ACCTNO'])).put(12, _best(row.get('NOTENO')))
-            .put(18, f"{_str(row.get('NAME')):<24}"[:24])
-            .put(43, _ddmmyy8(row.get('ISSDTE')))
-            .put(52, _intw(row.get('DAYDIFF'), 5))
-            .put(58, _fixed(row.get('BALANCE'), 12, 2))
-            .put(71, _put_var(row.get('WOFFDT')))
-            .put(80, _fixed(row.get('SPALLOW'), 10, 2))
-            .put(91, _fixed(row.get('IIS'), 10, 2))
-            .put(102, _fixed(row.get('TOTWOFF'), 12, 2))
-            .put(115, _ddmmyy8(row.get('LASTRAN')))
-            .put(124, f"{_str(row.get('LSTTRNCD')):<3}"[:3])
-            .put(128, f"{_str(row.get('MODELDES')):<6}"[:6]).text())
+if is_weekly_or_monthend and len(sdrnge_pl) > 0:
+    save_sas(sdrnge_pl, SAS_LIB_MIS, f'SDRNGE{reptmon:02d}')
 
-        linecnt += 1
-        balance = row.get('BALANCE') or 0.0                   # SUM statements ignore missing
-        spallow = row.get('SPALLOW') or 0.0
-        iis = row.get('IIS') or 0.0
-        totwoff = row.get('TOTWOFF') or 0.0
-        brbal += balance
-        brsa += spallow
-        briis += iis
-        brwoff += totwoff
-        brac += 1
-        totbrbal += balance
-        totbrsa += spallow
-        totbriis += iis
-        totbrwof += totwoff
-        totbrac += 1
+# DDMV rolling 31-day
+append_ddmv(ddmv_pl)
 
-        if linecnt > 56:
-            newpage(row)
+# ============================================================================
+# SUMMARY
+# ============================================================================
 
-        if last_catgy:
-            out(sep91)
-            out(LineBuf().put(1, 'CATEGORY TOTAL').put(29, 'NO OF A/C : ')
-                .put(43, _intw(brac, 8)).put(59, _fixed(brbal, 12, 2))
-                .put(82, _fixed(brsa, 10, 2)).put(93, _fixed(briis, 10, 2))
-                .put(107, _fixed(brwoff, 12, 2)).text())
-            out(sep91)
-            out()
+print("\n" + "=" * 70)
+print("✓ EIBDDEPE Complete")
+print("=" * 70)
+print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
+print(f"Input File  : {INPUT_FILE}")
+print(f"DDMV dedupe : {reptdat3.strftime('%d/%m/%Y')} (REPTDATE - 31)")
+print(f"Output dirs : MIS={MIS_PATH}")
+print(f"              MISQ={MISQ_PATH}")
+print(f"              TEMP={TEMP_PATH}")
+print(f"Records     : DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
+      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
+      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}  "
+      f"DDMV={len(ddmv_pl):,}"
+      + (f"  SDRNGE={len(sdrnge_pl):,}" if is_weekly_or_monthend else ""))
+print("=" * 70)
 
-        if last_branch:
-            out(LineBuf().put(1, 'BRANCH TOTAL').put(29, 'NO OF A/C : ')
-                .put(41, _intw(totbrac, 10)).put(59, _fixed(totbrbal, 12, 2))
-                .put(82, _fixed(totbrsa, 10, 2)).put(93, _fixed(totbriis, 10, 2))
-                .put(107, _fixed(totbrwof, 12, 2)).text())
-            out(sep91)
-            out()
-            totbrbal = totbrsa = totbriis = totbrwof = 0.0
-            totbrac = 0
-
-    return out_lines
-
-
-# ----------------------------------------------------------------------------
-# SUMMARY REPORT  (PROC TABULATE, BY CAC)  - approximation of the SAS layout
-# ----------------------------------------------------------------------------
-def render_summary(df, rdate):
-    out_lines = []
-    RTS, N_W, SUM_W = 7, 6, 15
-
-    d = df.with_columns(pl.col('CAC').fill_null(''), pl.col('BRABBR').fill_null(''),
-                        pl.col('CATGY').fill_null('')).sort('CAC', maintain_order=True)
-
-    for cac_val in d['CAC'].unique(maintain_order=True).to_list():
-        part = d.filter(pl.col('CAC') == cac_val)
-        catgys = sorted(part['CATGY'].unique().to_list())
-        brabbrs = sorted(part['BRABBR'].unique().to_list())
-
-        cell = {}
-        for r in (part.group_by(['BRABBR', 'CATGY'])
-                  .agg(pl.col('BALANCE').count().alias('N'),
-                       pl.col('BALANCE').sum().alias('S')).iter_rows(named=True)):
-            cell[(r['BRABBR'], r['CATGY'])] = (r['N'], r['S'] or 0.0)
-
-        out_lines.append(("REPORT NO : LNICDW10", True))
-        out_lines.append(("PUBLIC BANK BERHAD", False))
-        out_lines.append(("SUMMARY ON WRITTEN OFF A/C FOR HP(983,993,678,679,698,699)"
-                          f" AS AT {rdate}", False))
-        out_lines.append(("", False))
-        out_lines.append((f"CAC={cac_val}", False))           # BY line
-        out_lines.append(("", False))
-
-        cols = catgys + ['TOTAL']
-        col_w = N_W + 1 + SUM_W + 1
-        h1 = f"{'BRANCH':<{RTS}}" + ''.join(f"{c:^{col_w}}" for c in cols)
-        h2 = ' ' * RTS + ''.join(f"{'NO.OF A/C':>{N_W}} {'AMOUNT(RM)':>{SUM_W}} " for _ in cols)
-        rule = '-' * (RTS + col_w * len(cols))
-        out_lines += [(h1, False), (h2, False), (rule, False)]
-
-        tn = {c: 0 for c in catgys}
-        ts = {c: 0.0 for c in catgys}
-        gn, gs = 0, 0.0
-        for b in brabbrs:
-            rn, rs = 0, 0.0
-            line = f"{b:<{RTS}}"
-            for c in catgys:
-                n_, s_ = cell.get((b, c), (0, 0.0))
-                line += f"{_comma(n_, N_W)} {_comma(s_, SUM_W, 2)} "
-                rn += n_
-                rs += s_
-                tn[c] += n_
-                ts[c] += s_
-            line += f"{_comma(rn, N_W)} {_comma(rs, SUM_W, 2)} "
-            gn += rn
-            gs += rs
-            out_lines.append((line, False))
-        out_lines.append((rule, False))
-        line = f"{'TOTAL':<{RTS}}"
-        for c in catgys:
-            line += f"{_comma(tn[c], N_W)} {_comma(ts[c], SUM_W, 2)} "
-        line += f"{_comma(gn, N_W)} {_comma(gs, SUM_W, 2)} "
-        out_lines += [(line, False), (rule, False), ("", False)]
-
-    return out_lines
-
-
-if __name__ == "__main__":
-    process_lnccdw10()
+sas.endsas()
