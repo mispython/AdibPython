@@ -1,400 +1,512 @@
 #!/usr/bin/env python3
 """
-Program: EIFMNPLP - NPL Report Generation Job
-Job: JOB02042
-Purpose: Orchestrates NPL report generation in the SAME ORDER and with the
-         SAME active/inactive steps as the original SAS/JCL stream.
+Program : LNCCDN10
+Function: Details for BORSTAT F/I/R & (S & NOTENO=98010) HP ONLY (a monthly report)
+Modify  : (ESMR) 2006-1048
 
-Original SAS flow (active steps only):
-    DATA REPTDATE                       (derive NOWK/RDATE/REPTYEAR/REPTMON/REPTDAY)
-    /* %INC PGM(LNCCD006) */            <-- COMMENTED OUT in original
-    %INC PGM(LNCCDN10)                  <-- ACTIVE   (-> HP.RPS)
-    PROC DATASETS LIB=WORK KILL
-    /* %INC PGM(LNCCDR10) */            <-- COMMENTED OUT in original
-    %INC PGM(LNCCDQ10)                  <-- ACTIVE   (-> ARREARS.RPS)
-    PROC DATASETS LIB=WORK KILL
-    %INC PGM(LNCCDW10)                  <-- ACTIVE   (-> WOFFHP.RPS)
-    PROC DATASETS LIB=WORK KILL
+Follows the SAS original:
+  * LOANTEM2 : CAT A (F) / B (I) / C (R) for HP products; CAT E (S and NOTENO >= 98010).
+               The CAT E test is OUTSIDE the "ARREAR > 4 OR BORSTAT ..." IF in the SAS,
+               so it applies to every LOANTEMP row.  (CAT D, borstat T, is commented out.)
+               The outer IF is always true for A/B/C (BORSTAT F/I/R is itself in the OR),
+               so CENSUS9 does not change the output and is not computed.
+  * merge BRHDATA, then merge LNNOTE (ISSUEDT, ORGBAL, CURBAL) -> ISTLPAID, ISSDTE
+    (LNNOTE is read in chunks and filtered WHERE ENTITY_CD != 'PIBB')
+  * report  : %PRNRPT with the exact @column positions
 
-Original JCL flow:
-    DELETE/CREATE IIS.RPS, SP1.RPS, SP2.RPS   (LRECL=134)
-    EIFMNPP1  (NPL6 = NPL.HP.SASDATA -> IIS/SP1/SP2 RPS)
-    DELETE/CREATE IIS.CAC    ; EIFMNPP2 (IIS.RPS     -> IIS.CAC)
-    DELETE/CREATE SP1.CAC    ; EIFMNPP3 (SP1.RPS     -> SP1.CAC)
-    DELETE/CREATE SP2.CAC    ; EIFMNPP4 (SP2.RPS     -> SP2.CAC)
-    DELETE/CREATE ARREARS.CAC; EIFMNPP5 (ARREARS.RPS -> ARREARS.CAC)
-    DELETE/CREATE WOFFHP.CAC ; EIFMNPP6 (WOFFHP.RPS  -> WOFFHP.CAC)
-    DELETE/CREATE HP.CAC     ; EIFMNPP7 (HP.RPS      -> HP.CAC)
+Output (OUTHP -> HP RPS, read back by EIFMNPP7): plain 134-byte records, NO
+carriage-control byte, so 'BRANCH :' sits in cols 27-34 and the branch in cols
+36-38 exactly as EIFMNPP7 expects.
 
-Notes:
-  * LNCCD006 and LNCCDR10 are intentionally NOT executed (commented out in SAS).
-  * LOAN.REPTDATE is NOT read.  REPTDATE = today - timedelta(days=1).
-  * PREPTDTE is a Python-only helper passed to LNCCDQ10 (SAS derives it itself
-    from BNM.REPTDATE).
-  * None of these programs writes a SAS dataset (sas7bdat), so saspy is not needed.
+REPTDATE: the SAS gets &RDATE from the calling program; here it defaults to
+today - timedelta(days=1).
 """
 
-import sys
-import time
-from datetime import datetime, date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
+import pyreadstat
 
-# --- Active subordinate programs (matches JCL SYSIN / %INC) -----------------
-import LNCCDN10
-import LNCCDQ10
-import LNCCDW10
-import EIFMNPP1
-import EIFMNPP2
-import EIFMNPP3
-import EIFMNPP4
-import EIFMNPP5
-import EIFMNPP6
-import EIFMNPP7
+from PBBELF import format_brchcd, format_cacname     # CACNAME. / BRCHCD. formats (PBBELF)
 
-# --- Inactive programs: commented out in original SAS -----------------------
-# import LNCCD006   # /* %INC PGM(LNCCD006); ... */  -> NOT run
-# import LNCCDR10   # /* %INC PGM(LNCCDR10); ... */  -> NOT run
-
-
-# ============================================================================
+# ----------------------------------------------------------------------------
 # CONFIGURATION  (every path is its own Path(); nothing is derived from a base dir)
-# ============================================================================
+# ----------------------------------------------------------------------------
+INPUT_PATH_LOANTEMP = Path("/exdwh/host/ln/pibb_ccdtemp/loantemp.sas7bdat")   # BNM.LOANTEMP
+INPUT_PATH_LNNOTE = Path("/sas/ln/dwh/enrichment/enrh_ln_note.sas7bdat")      # LOAN.LNNOTE
+INPUT_PATH_BRANCH = Path("/sasdata/rawdata/lookup/LKP_BRANCH")                # BRHFILE (text)
+OUTPUT_PATH_HP_RPS = Path("SAP_PBB_NPL_HP_RPS.txt")                           # OUTHP
+LRECL_RPS = 134
 
-# RPS files (LRECL=134 in JCL)
-# IIS/SP1/SP2 are DELETEd + CREATEd by this job and written by EIFMNPP1.
-OUTPUT_PATH_IIS_RPS     = Path("SAP_PBB_NPL_IIS_RPS.txt")
-OUTPUT_PATH_SP1_RPS     = Path("SAP_PBB_NPL_SP1_RPS.txt")
-OUTPUT_PATH_SP2_RPS     = Path("SAP_PBB_NPL_SP2_RPS.txt")
-# written by the LNCCD* programs
-OUTPUT_PATH_ARREARS_RPS = Path("SAP_PBB_NPL_ARREARS_RPS.txt")   # LNCCDQ10
-OUTPUT_PATH_WOFFHP_RPS  = Path("SAP_PBB_NPL_WOFFHP_RPS.txt")    # LNCCDW10
-OUTPUT_PATH_HP_RPS      = Path("SAP_PBB_NPL_HP_RPS.txt")        # LNCCDN10
+# &HPD (defined in PBBLNFMT)
+HPD_PRODUCTS = [380, 381, 700, 705, 720, 725, 128, 130, 131, 132]
 
-# CAC outputs (written by EIFMNPP2..7; LRECL=138 in JCL)
-OUTPUT_PATH_IIS_CAC     = Path("SAP_PBB_NPL_IIS_CAC.txt")
-OUTPUT_PATH_SP1_CAC     = Path("SAP_PBB_NPL_SP1_CAC.txt")
-OUTPUT_PATH_SP2_CAC     = Path("SAP_PBB_NPL_SP2_CAC.txt")
-OUTPUT_PATH_ARREARS_CAC = Path("SAP_PBB_NPL_ARREARS_CAC.txt")
-OUTPUT_PATH_WOFFHP_CAC  = Path("SAP_PBB_NPL_WOFFHP_CAC.txt")
-OUTPUT_PATH_HP_CAC      = Path("SAP_PBB_NPL_HP_CAC.txt")
+# columns of BNM.LOANTEMP this program uses (only these are read)
+LOANTEMP_COLS = ['ACCTNO', 'NOTENO', 'BRANCH', 'PRODUCT', 'BORSTAT', 'NAME', 'BLDATE',
+                 'DAYDIFF', 'BALANCE', 'ORGBAL', 'CURBAL']
+# columns of LOAN.LNNOTE this program uses
+LNNOTE_COLS = ['ACCTNO', 'NOTENO', 'ISSUEDT', 'ORGBAL', 'CURBAL']
+
+SAS_EPOCH = date(1960, 1, 1)
+
+# LOAN.LNNOTE is huge: read in chunks and filter  WHERE ENTITY_CD != 'PIBB'
+LNNOTE_CHUNKSIZE = 2_000_000
+LNNOTE_ENTITY_COL = 'ENTITY_CD'
+LNNOTE_EXCLUDE_ENTITY = 'PIBB'     # WHERE ENTITY_CD != 'PIBB'  (set to None to switch the filter OFF, e.g. testing with PIBB data)
 
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
-
-def get_report_date_info():
+# ----------------------------------------------------------------------------
+# INPUT HELPERS
+# ----------------------------------------------------------------------------
+def read_sas7bdat_pl(path, usecols=None):
     """
-    Equivalent to the DATA REPTDATE step.
-    LOAN.REPTDATE is replaced by: today - timedelta(days=1).
+    Read a .sas7bdat with pyreadstat; upper-case column names, trim trailing blanks.
+    usecols (upper-case names) reads ONLY those columns that exist in the file -
+    much faster and lighter than reading every column of a wide table.
     """
-    reptdate = datetime.combine(date.today() - timedelta(days=1),
-                                datetime.min.time())
-
-    day = reptdate.day
-
-    # ---- SELECT(DAY(REPTDATE)) ------------------------------------------
-    if day == 8:
-        wk = '1'
-    elif day == 15:
-        wk = '2'
-    elif day == 22:
-        wk = '3'
-    else:
-        wk = '4'
-
-    # ---- PREPTDTE: first day of PREVIOUS month (Python-only helper) ------
-    if reptdate.month == 1:
-        pmth, pyear = 12, reptdate.year - 1
-    else:
-        pmth, pyear = reptdate.month - 1, reptdate.year
-    preptdte = datetime(pyear, pmth, 1)
-
-    # ---- CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.)) -------------------
-    # DDMMYY8. => dd/mm/yy  (e.g. 08/03/24)
-    rdate = f"{reptdate.day:02d}/{reptdate.month:02d}/{str(reptdate.year)[2:]}"
-
-    return {
-        'NOWK':      wk,                                  # CALL SYMPUT('NOWK')
-        'RDATE':     rdate,                               # CALL SYMPUT('RDATE')
-        'REPTYEAR':  f"{reptdate.year:04d}",              # CALL SYMPUT('REPTYEAR')
-        'REPTMON':   f"{reptdate.month:02d}",             # CALL SYMPUT('REPTMON')
-        'REPTDAY':   f"{reptdate.day:02d}",               # CALL SYMPUT('REPTDAY')
-        'REPTDATE':  reptdate,
-        'PREPTDTE':  preptdte,
-    }
-
-
-def _kill_work_like_sas():
-    """
-    Placeholder for 'PROC DATASETS LIB=WORK KILL NOLIST; RUN;'
-    Each SAS step drops its WORK datasets before the next step.
-    If your Python modules keep intermediate dataframes in module globals,
-    reset them here.  Safe no-op otherwise.
-    """
-    return
-
-
-def _jcl_delete(path):
-    """JCL: EXEC PGM=IEFBR14 with DISP=(MOD,DELETE,DELETE) -> delete if exists."""
-    Path(path).unlink(missing_ok=True)
-
-
-def _jcl_create(path):
-    """JCL: EXEC PGM=IEFBR14 with DISP=(NEW,CATLG,DELETE) -> new empty file."""
-    Path(path).write_text('')
-
-
-def _jcl_delete_create(*paths):
-    """DELETE step followed by CREATE step for each dataset."""
-    for p in paths:
-        _jcl_delete(p)
-    for p in paths:
-        _jcl_create(p)
-
-
-def _check_modules():
-    """
-    Print which file each program is imported from and fail early, with a clear message,
-    if a copy on the Python path is an old version (wrong function signature).
-    """
-    import inspect
-    expected = {
-        LNCCDN10: ('process_lnccdn10', ['rdate', 'output_path', 'loantemp', 'lnnote']),
-        LNCCDQ10: ('process_lnccdq10', ['rdate', 'preptdte', 'output_path', 'loantemp']),
-        LNCCDW10: ('process_lnccdw10', ['rdate', 'output_path', 'loantemp', 'lnnote']),
-    }
-    print("Program files in use:")
-    for m in (LNCCDN10, LNCCDQ10, LNCCDW10, EIFMNPP1, EIFMNPP2, EIFMNPP3,
-              EIFMNPP4, EIFMNPP5, EIFMNPP6, EIFMNPP7):
-        print(f"  {m.__name__:<9} {m.__file__}")
-    print()
-    for m, (func, params) in expected.items():
-        have = list(inspect.signature(getattr(m, func)).parameters)
-        missing = [p for p in params if p not in have]
-        if missing:
-            raise RuntimeError(
-                f"{m.__file__} is an OLD version: {func}{tuple(have)} has no {missing}. "
-                f"Replace it with the latest {m.__name__}.py (or remove the stale copy).")
-
-
-TIMINGS = []          # (step, seconds)
-
-
-def _fmt_secs(sec):
-    sec = int(round(sec))
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}h {m:02d}m {s:02d}s" if h else (f"{m}m {s:02d}s" if m else f"{s}s")
-
-
-def _timed(label, func, *args, **kwargs):
-    """Run one step, print how long it took and remember it for the summary."""
+    import time
     t0 = time.time()
-    result = func(*args, **kwargs)
-    elapsed = time.time() - t0
-    TIMINGS.append((label, elapsed))
-    print(f"  [{label}: {_fmt_secs(elapsed)}]", flush=True)
-    return result
+    print(f"  reading {Path(path).name} ...", flush=True)
+    kw = dict(dates_as_pandas_datetime=True)
+    if usecols:
+        _, meta = pyreadstat.read_sas7bdat(str(path), metadataonly=True)
+        actual = {c.upper(): c for c in meta.column_names}
+        kw['usecols'] = [actual[c] for c in usecols if c in actual]
+        missing = [c for c in usecols if c not in actual]
+        if missing:
+            print(f"  NOTE: columns not in {Path(path).name}: {missing}", flush=True)
+    pdf, _meta = pyreadstat.read_sas7bdat(str(path), **kw)
+    df = pl.from_pandas(pdf)
+    print(f"  {Path(path).name}: {df.height:,} rows x {df.width} cols "
+          f"in {time.time() - t0:.0f}s", flush=True)
+    df = df.rename({c: c.upper() for c in df.columns})
+    str_cols = [c for c in df.columns if df.schema[c] == pl.Utf8]
+    if str_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
+    return df
 
 
-def _prepare_shared_inputs():
+def sas_date_col(df, col):
+    """Make a column a polars Date (accepts SAS day numbers, datetime or date)."""
+    if col not in df.columns:
+        return df
+    dt = df.schema[col]
+    if dt.is_numeric():
+        expr = (pl.lit(SAS_EPOCH) + pl.duration(days=pl.col(col).cast(pl.Int64))).cast(pl.Date)
+    elif dt == pl.Datetime:
+        expr = pl.col(col).cast(pl.Date)
+    else:
+        return df
+    return df.with_columns(expr.alias(col))
+
+
+def read_brhdata(path):
     """
-    Read the big inputs ONCE and share them with the programs that need them:
-      * BNM.LOANTEMP  -> LNCCDN10, LNCCDQ10, LNCCDW10 (one read with the union of their columns)
-      * LOAN.LNNOTE   -> LNCCDN10, LNCCDW10 (one scan, only the rows for both programs' accounts)
-    If the programs point at different files, nothing is shared and each reads its own copy.
+    DATA BRHDATA; INFILE BRHFILE LRECL=80;
+       INPUT @2 BRANCH 3.  @6 BRHCODE $3.;
     """
-    shared = {'loantemp': None, 'lnnote': None}
-
-    lt_paths = {Path(m.INPUT_PATH_LOANTEMP) for m in (LNCCDN10, LNCCDQ10, LNCCDW10)}
-    if len(lt_paths) != 1:
-        print("  LOANTEMP paths differ between the programs - each program reads its own copy")
-        return shared
-    cols = list(dict.fromkeys(LNCCDN10.LOANTEMP_COLS + LNCCDQ10.LOANTEMP_COLS
-                              + LNCCDW10.LOANTEMP_COLS))
-    lt = LNCCDN10.read_sas7bdat_pl(next(iter(lt_paths)), cols)
-    shared['loantemp'] = lt
-
-    ln_paths = {Path(LNCCDN10.INPUT_PATH_LNNOTE), Path(LNCCDW10.INPUT_PATH_LNNOTE)}
-    if len(ln_paths) != 1:
-        print("  LNNOTE paths differ between LNCCDN10 and LNCCDW10 - each reads its own copy")
-        return shared
-    k_n = LNCCDN10.lnnote_keys(lt)
-    k_w = LNCCDW10.lnnote_keys(lt).select([pl.col(c).cast(k_n.schema[c]) for c in k_n.columns])
-    keys = pl.concat([k_n, k_w], how='vertical_relaxed').unique()
-    ln_cols = list(dict.fromkeys(LNCCDN10.LNNOTE_COLS + LNCCDW10.LNNOTE_COLS))
-    print(f"  LNNOTE: one scan for {keys.height:,} accounts "
-          f"(LNCCDN10 {k_n.height:,}, LNCCDW10 {k_w.height:,})", flush=True)
-    shared['lnnote'] = LNCCDN10.read_lnnote_filtered(next(iter(ln_paths)), ln_cols, keys)
-    return shared
+    rows = []
+    with open(path, 'r', errors='replace') as fh:
+        for line in fh:
+            line = line.rstrip('\r\n').ljust(80)
+            b = line[1:4].strip()
+            if not b:
+                continue
+            try:
+                rows.append((int(b), line[5:8]))
+            except ValueError:
+                continue
+    df = pl.DataFrame({'BRANCH': [r[0] for r in rows],
+                       'BRHCODE': [r[1] for r in rows]},
+                      schema={'BRANCH': pl.Int64, 'BRHCODE': pl.Utf8})
+    return df.unique(subset=['BRANCH'], keep='last', maintain_order=True)
 
 
-# ============================================================================
-# MAIN EXECUTION
-# ============================================================================
+def sas_merge_left(left, right, by):
+    """
+    PROC SORT left BY <by>; DATA x; MERGE left(IN=A) right; BY <by>; IF A;
+    Overlapping non-key columns take the RIGHT value on matched rows.
+    """
+    left = left.sort(by, maintain_order=True).with_row_index('__R0')
+    right = right.with_columns(pl.lit(1).alias('__M'))
+    j = left.join(right, on=by, how='left', suffix='__R', coalesce=True)
+    j = j.sort('__R0', maintain_order=True)
+    for c in right.columns:
+        if c in by or c == '__M':
+            continue
+        rc = c + '__R'
+        if rc in j.columns:
+            j = j.with_columns(pl.when(pl.col('__M').is_not_null())
+                               .then(pl.col(rc)).otherwise(pl.col(c)).alias(c)).drop(rc)
+    return j.drop(['__M', '__R0'])
 
-def main():
-    print("\n" + "=" * 80)
-    print("EIFMNPLP - NPL REPORT GENERATION JOB")
-    print("JOB02042")
-    print("=" * 80)
-    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    t_job = time.time()
-    print()
 
+def read_lnnote_filtered(path, keep, keys, by=('ACCTNO', 'NOTENO')):
+    """
+    LOAN.LNNOTE (huge) read in chunks with pyreadstat.
+
+      WHERE ENTITY_CD != 'PIBB'            (blank / missing ENTITY_CD is kept, as in SAS)
+
+    Each chunk is reduced to the columns in `keep` and semi-joined to `keys` (the
+    ACCTNO/NOTENO pairs that exist on the report side); the entity filter is then applied
+    to the matched rows (same result as filtering first, but cheaper).  Only matching rows
+    are held in memory.  Chunk size is LNNOTE_CHUNKSIZE.
+
+    Diagnostics are printed so an empty result can be explained:
+      - key ranges on both sides, key dtypes and sample keys
+      - rows matching the report accounts BEFORE the entity filter, split by ENTITY_CD
+      - rows kept AFTER the entity filter
+    """
+    by = list(by)
+    key0 = by[0]
+    print(f"  reading {Path(path).name} in chunks of {LNNOTE_CHUNKSIZE:,} ...", flush=True)
+    # actual (case-sensitive) column names of the file, without reading any data
+    _, meta = pyreadstat.read_sas7bdat(str(path), metadataonly=True)
+    actual = {c.upper(): c for c in meta.column_names}
+    if LNNOTE_ENTITY_COL not in actual:
+        print(f"  NOTICE: column {LNNOTE_ENTITY_COL} not found in LNNOTE - entity filter NOT applied",
+              flush=True)
+    if not LNNOTE_EXCLUDE_ENTITY:
+        print(f"  NOTICE: entity filter is OFF (LNNOTE_EXCLUDE_ENTITY is None)", flush=True)
+    want = [c for c in list(keep) + [LNNOTE_ENTITY_COL] if c in actual]
+    usecols = [actual[c] for c in want]
+
+    print(f"  report side: {keys.height:,} distinct {by}, {key0} range "
+          f"{keys[key0].min()} - {keys[key0].max()}", flush=True)
+
+    import time
+    t0 = time.time()
+    parts = []
+    reader = pyreadstat.read_file_in_chunks(
+        pyreadstat.read_sas7bdat, str(path), chunksize=LNNOTE_CHUNKSIZE,
+        usecols=usecols, dates_as_pandas_datetime=True)
+    n_chunks = n_read = n_pibb = n_match = n_kept = 0
+    ent_of_match = {}
+    for pdf, _m in reader:
+        n_chunks += 1
+        n_read += len(pdf)
+        ch = pl.from_pandas(pdf)
+        ch = ch.rename({c: c.upper() for c in ch.columns})
+        str_cols = [c for c in ch.columns if ch.schema[c] == pl.Utf8]
+        if str_cols:
+            ch = ch.with_columns([pl.col(c).str.strip_chars_end() for c in str_cols])
+        has_ent = LNNOTE_ENTITY_COL in ch.columns
+        if has_ent:
+            n_pibb += ch.filter(pl.col(LNNOTE_ENTITY_COL).cast(pl.Utf8).fill_null('')
+                                == LNNOTE_EXCLUDE_ENTITY).height
+
+        if n_chunks == 1:
+            print(f"  key dtypes  LNNOTE: { {c: str(ch.schema[c]) for c in by} }"
+                  f"  report: { {c: str(keys.schema[c]) for c in by} }", flush=True)
+            print(f"  sample keys LNNOTE: {ch.select(by).head(3).rows()}"
+                  f"  report: {keys.head(3).rows()}", flush=True)
+
+        # align the key columns with the report side (non-strict: unconvertible -> null)
+        ch = ch.with_columns([pl.col(c).cast(keys.schema[c], strict=False) for c in by])
+        rng = f"{ch[key0].min()} - {ch[key0].max()}"
+        ch = ch.join(keys, on=by, how='semi')                 # rows for the report accounts
+        n_match += ch.height
+
+        if has_ent:
+            for v, n in (ch.group_by(pl.col(LNNOTE_ENTITY_COL).cast(pl.Utf8).fill_null('<blank>')
+                                     .alias('v')).agg(pl.len().alias('n')).rows()):
+                ent_of_match[v] = ent_of_match.get(v, 0) + n
+        if has_ent and LNNOTE_EXCLUDE_ENTITY:
+            ch = ch.filter(pl.col(LNNOTE_ENTITY_COL).cast(pl.Utf8).fill_null('')
+                           != LNNOTE_EXCLUDE_ENTITY)                          # ENTITY_CD != 'PIBB'
+        if has_ent:
+            ch = ch.drop(LNNOTE_ENTITY_COL)
+        n_kept += ch.height
+        parts.append(ch)
+        print(f"  LNNOTE chunk {n_chunks}: {n_read:,} rows read ({key0} {rng}), "
+              f"{n_match:,} match report accounts, {n_kept:,} kept [{time.time() - t0:.0f}s]", flush=True)
+
+    print(f"  LNNOTE: {n_chunks} chunk(s), {n_read:,} rows read in {time.time() - t0:.0f}s, "
+          f"{n_pibb:,} are {LNNOTE_ENTITY_COL}='{LNNOTE_EXCLUDE_ENTITY}'", flush=True)
+    print(f"  LNNOTE rows matching the report accounts BEFORE the entity filter: {n_match:,} "
+          f"{ent_of_match if ent_of_match else ''}", flush=True)
+    print(f"  LNNOTE rows kept AFTER {LNNOTE_ENTITY_COL} != '{LNNOTE_EXCLUDE_ENTITY}': {n_kept:,}",
+          flush=True)
+    if n_match == 0:
+        print("  WARNING: the report accounts are NOT in this LNNOTE file at all (compare the key "
+              "ranges above) - LNNOTE fields will be blank. Check the LNNOTE path / key columns.",
+              flush=True)
+    elif n_kept == 0:
+        print(f"  WARNING: every LNNOTE row for the report accounts has {LNNOTE_ENTITY_COL}="
+              f"'{LNNOTE_EXCLUDE_ENTITY}', so the filter removed them all - LNNOTE fields will be "
+              "blank.", flush=True)
+
+    if not parts:
+        return pl.DataFrame({c: [] for c in keep})
+    return pl.concat(parts, how='vertical_relaxed')
+
+
+# ----------------------------------------------------------------------------
+# SAS FORMAT HELPERS
+# ----------------------------------------------------------------------------
+def _best(v):
+    """List-style numeric PUT (BEST12., left-aligned); missing -> '.'"""
+    if v is None:
+        return '.'
+    if isinstance(v, float):
+        if v != v:
+            return '.'
+        return str(int(v)) if v.is_integer() else f"{v:.10g}"
+    return str(v)
+
+
+def _comma(v, width, dec=0):
+    """COMMAw.d (right-aligned); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return f"{v:,.{dec}f}".rjust(width)
+
+
+def _intw(v, width):
+    """w. format (right-aligned integer); missing -> '.'"""
+    if v is None or (isinstance(v, float) and v != v):
+        return '.'.rjust(width)
+    return str(int(round(v))).rjust(width)
+
+
+def _ddmmyy8(v):
+    """DDMMYY8. (dd/mm/yy); missing -> '.' right-aligned"""
+    if v is None:
+        return '.'.rjust(8)
+    return f"{v:%d/%m/%y}"
+
+
+def _str(v):
+    return '' if v is None else str(v)
+
+
+def _issdte_from_issuedt(v):
+    """ISSDTE = INPUT(SUBSTR(PUT(ISSUEDT,Z11.),1,8),MMDDYY8.)"""
+    if v is None or (isinstance(v, float) and v != v):
+        return None
     try:
-        _check_modules()
+        s = f"{int(v):011d}"[:8]
+        return datetime.strptime(s, '%m%d%Y').date()
+    except (ValueError, TypeError):
+        return None
 
-        # --------------------------------------------------------------
-        # DATA REPTDATE  (REPTDATE = today - 1 day)
-        # --------------------------------------------------------------
-        print("Initializing report parameters (REPTDATE = today - 1 day)...")
-        mv       = get_report_date_info()
-        rdate    = mv['RDATE']
-        preptdte = mv['PREPTDTE']
-        print(f"Report Date : {rdate}  (REPTYEAR={mv['REPTYEAR']} "
-              f"REPTMON={mv['REPTMON']} REPTDAY={mv['REPTDAY']})")
-        print(f"Report Week : {mv['NOWK']}")
-        print()
 
-        # --------------------------------------------------------------
-        # Read LOANTEMP / LNNOTE once and share them (speed-up; no change to the reports)
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("SHARED INPUTS: LOANTEMP (once) + LNNOTE (once)")
-        print("=" * 80)
-        shared = _timed('Shared inputs', _prepare_shared_inputs)
-        print()
+class LineBuf:
+    """Builds one print line using SAS-style @column pointers (1-based)."""
 
-        # --------------------------------------------------------------
-        # /* %INC PGM(LNCCD006); PROC DATASETS ... */  -> COMMENTED OUT
-        # --------------------------------------------------------------
-        # LNCCD006.process_lnccd006(rdate)   # DO NOT CALL
+    def __init__(self):
+        self.buf = [' '] * LRECL_RPS
 
-        # --------------------------------------------------------------
-        # LOANS IN NPL REPORT - BY CAC  ->  HP.RPS
-        # %INC PGM(LNCCDN10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDN10 - Loans in NPL Report by CAC")
-        print("=" * 80)
-        _timed('LNCCDN10', LNCCDN10.process_lnccdn10, rdate, OUTPUT_PATH_HP_RPS,
-               loantemp=shared['loantemp'], lnnote=shared['lnnote'])
-        _kill_work_like_sas()
-        print()
+    def put(self, col, text):
+        for i, ch in enumerate(str(text)):
+            idx = col - 1 + i
+            if 0 <= idx < len(self.buf):
+                self.buf[idx] = ch
+        return self
 
-        # --------------------------------------------------------------
-        # /* %INC PGM(LNCCDR10); PROC DATASETS ... */  -> COMMENTED OUT
-        # --------------------------------------------------------------
-        # LNCCDR10.process_lnccdr10(rdate)   # DO NOT CALL
+    def text(self):
+        return ''.join(self.buf)
 
-        # --------------------------------------------------------------
-        # MTHLY DETAIL LISTING FOR NPL 3 MONTHS & ABOVE FOR ALL ACCT -> ARREARS.RPS
-        # %INC PGM(LNCCDQ10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDQ10 - Monthly Detail Listing for NPL 3 Months & Above")
-        print("=" * 80)
-        _timed('LNCCDQ10', LNCCDQ10.process_lnccdq10, rdate, preptdte, OUTPUT_PATH_ARREARS_RPS,
-               loantemp=shared['loantemp'])
-        _kill_work_like_sas()
-        print()
 
-        # --------------------------------------------------------------
-        # MTHLY DETAIL LISTING FOR WRITTEN OFF HP 983 & 993 ACCT -> WOFFHP.RPS
-        # %INC PGM(LNCCDW10);  PROC DATASETS LIB=WORK KILL NOLIST;
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: LNCCDW10 - Monthly Detail Listing for Written Off HP")
-        print("=" * 80)
-        _timed('LNCCDW10', LNCCDW10.process_lnccdw10, rdate, OUTPUT_PATH_WOFFHP_RPS,
-               loantemp=shared['loantemp'], lnnote=shared['lnnote'])
-        shared.clear()                       # free the big frames
-        _kill_work_like_sas()
-        print()
+# ----------------------------------------------------------------------------
+# MAIN PROCESS
+# ----------------------------------------------------------------------------
+def _select_rows(lt):
+    """DATA LOANTEM2: CAT A (F) / B (I) / C (R) / E (S, NOTENO >= 98010); each row yields at most one output."""
+    hpd = pl.col('PRODUCT').is_in(HPD_PRODUCTS)
+    bs = pl.col('BORSTAT').cast(pl.Utf8)
+    cat = (pl.when(hpd & (bs == 'F')).then(pl.lit('A'))
+           .when(hpd & (bs == 'I')).then(pl.lit('B'))
+           .when(hpd & (bs == 'R')).then(pl.lit('C'))
+           .when(hpd & (bs == 'S') & (pl.col('NOTENO') >= 98010)).then(pl.lit('E'))
+           .otherwise(pl.lit(None, dtype=pl.Utf8)))
+    typ = (pl.when(hpd & (bs == 'F')).then(pl.lit('(DEFICIT)'))
+           .when(hpd & (bs == 'I')).then(pl.lit('(IRREGULAR)'))
+           .when(hpd & (bs == 'R')).then(pl.lit('(REPOSSESSED)'))
+           .when(hpd & (bs == 'S') & (pl.col('NOTENO') >= 98010)).then(pl.lit('RESTRUCTURED'))
+           .otherwise(pl.lit(None, dtype=pl.Utf8)))
+    return lt.with_columns(cat.alias('CAT'), typ.alias('TYPE')).filter(pl.col('CAT').is_not_null())
 
-        # /* PROC DATASETS LIB=BNM NOLIST; DELETE LOANTEMP; RUN; */ -> COMMENTED OUT
 
-        # --------------------------------------------------------------
-        # JCL: DELETE / CREATE IIS.RPS, SP1.RPS, SP2.RPS (LRECL=134)
-        # JCL: EIFMNPP1 - PRINT IIS, SP1, SP2 INTO RPS TEXT FILES
-        #      NPL6 = SAP.PBB.NPL.HP.SASDATA (read inside EIFMNPP1)
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEP: EIFMNPP1 - Write IIS / SP1 / SP2 in RPS format")
-        print("=" * 80)
-        _jcl_delete_create(OUTPUT_PATH_IIS_RPS,
-                           OUTPUT_PATH_SP1_RPS,
-                           OUTPUT_PATH_SP2_RPS)
-        _timed('EIFMNPP1', EIFMNPP1.process_eifmnpp1,
-               rdate          = rdate,
-               output_iis_rps = OUTPUT_PATH_IIS_RPS,
-               output_sp1_rps = OUTPUT_PATH_SP1_RPS,
-               output_sp2_rps = OUTPUT_PATH_SP2_RPS)
-        print()
+def lnnote_keys(lt):
+    """ACCTNO/NOTENO pairs this report needs from LNNOTE (used by the orchestrator to read LNNOTE once)."""
+    return _select_rows(lt).select(['ACCTNO', 'NOTENO']).unique()
 
-        # --------------------------------------------------------------
-        # EIFMNPP2..EIFMNPP7: each is its own JCL block:
-        #   DELETE <x>.CAC -> CREATE <x>.CAC (LRECL=138) -> run SAS step
-        # (CAC911..CAC916 are temp datasets, DISP=(NEW,DELETE,DELETE),
-        #  handled inside each EIFMNPPn module.)
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("STEPS: EIFMNPP2..7 - Convert RPS to CAC format")
-        print("=" * 80)
 
-        print("  EIFMNPP2 - IIS     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_IIS_CAC)
-        _timed('EIFMNPP2', EIFMNPP2.process_eifmnpp2, OUTPUT_PATH_IIS_RPS, OUTPUT_PATH_IIS_CAC)
+def process_lnccdn10(rdate=None, output_path=OUTPUT_PATH_HP_RPS, loantemp=None, lnnote=None):
+    """
+    loantemp / lnnote (optional): data already read by the orchestrator and shared between
+    programs (LOANTEMP polars frame; LNNOTE already filtered).  When None this program reads
+    its own copy from INPUT_PATH_LOANTEMP / INPUT_PATH_LNNOTE.
+    """
+    print("=" * 80)
+    print("LNCCDN10 - HP F/I/R/T & Restructured Report")
+    print("=" * 80)
 
-        print("  EIFMNPP3 - SP1     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_SP1_CAC)
-        _timed('EIFMNPP3', EIFMNPP3.process_eifmnpp3, OUTPUT_PATH_SP1_RPS, OUTPUT_PATH_SP1_CAC)
+    if rdate is None:                                         # REPTDATE = timedelta - 1
+        rdate = (date.today() - timedelta(days=1)).strftime('%d/%m/%y')
+    output_path = Path(output_path)
 
-        print("  EIFMNPP4 - SP2     -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_SP2_CAC)
-        _timed('EIFMNPP4', EIFMNPP4.process_eifmnpp4, OUTPUT_PATH_SP2_RPS, OUTPUT_PATH_SP2_CAC)
+    brh = read_brhdata(INPUT_PATH_BRANCH)
+    if loantemp is None:
+        lt = read_sas7bdat_pl(INPUT_PATH_LOANTEMP, LOANTEMP_COLS)
+    else:                                                     # shared copy from the orchestrator
+        lt = loantemp.select([c for c in LOANTEMP_COLS if c in loantemp.columns])
+    lt = sas_date_col(lt, 'BLDATE')
 
-        print("  EIFMNPP5 - ARREARS -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_ARREARS_CAC)
-        _timed('EIFMNPP5', EIFMNPP5.process_eifmnpp5, OUTPUT_PATH_ARREARS_RPS, OUTPUT_PATH_ARREARS_CAC)
+    # DATA LOANTEM2;  (each row yields at most one output)
+    df = _select_rows(lt)
 
-        print("  EIFMNPP6 - WOFFHP  -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_WOFFHP_CAC)
-        _timed('EIFMNPP6', EIFMNPP6.process_eifmnpp6, OUTPUT_PATH_WOFFHP_RPS, OUTPUT_PATH_WOFFHP_CAC)
+    if df.height == 0:
+        print("No records found for LNCCDN10")
+        output_path.write_text('')
+        return
 
-        print("  EIFMNPP7 - HP      -> CAC")
-        _jcl_delete_create(OUTPUT_PATH_HP_CAC)
-        _timed('EIFMNPP7', EIFMNPP7.process_eifmnpp7, OUTPUT_PATH_HP_RPS, OUTPUT_PATH_HP_CAC)
+    # PROC SORT BY BRANCH; MERGE LOANTEM2(IN=PRESENT) BRHDATA; IF PRESENT
+    brh = brh.with_columns(pl.col('BRANCH').cast(df.schema['BRANCH']))
+    df = sas_merge_left(df, brh, ['BRANCH'])
 
-        print()
+    # MERGER WITH HARD CODE DATA: PROC SORT LOAN.LNNOTE (KEEP=...), MERGE BY ACCTNO NOTENO
+    #   (LNNOTE read in chunks, WHERE ENTITY_CD != 'PIBB', only the keys present in df)
+    keys = df.select(['ACCTNO', 'NOTENO']).unique()
+    if lnnote is None:
+        lnnote = read_lnnote_filtered(INPUT_PATH_LNNOTE, LNNOTE_COLS, keys)
+    else:                                                     # shared copy from the orchestrator
+        lnnote = lnnote.select([c for c in LNNOTE_COLS if c in lnnote.columns])
+    lnnote = lnnote.with_columns([pl.col(c).cast(df.schema[c]) for c in ('ACCTNO', 'NOTENO')])
+    lnnote = lnnote.join(keys, on=['ACCTNO', 'NOTENO'], how='semi')
+    df = sas_merge_left(df, lnnote, ['ACCTNO', 'NOTENO'])
+    for c in ('ORGBAL', 'CURBAL'):
+        if c not in df.columns:
+            df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
 
-        # --------------------------------------------------------------
-        # Done
-        # --------------------------------------------------------------
-        print("=" * 80)
-        print("JOB COMPLETED SUCCESSFULLY")
-        print("=" * 80)
-        print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print()
-        print("Elapsed time per step:")
-        for label, secs in TIMINGS:
-            print(f"  {label:<14} {_fmt_secs(secs):>10}")
-        print(f"  {'TOTAL':<14} {_fmt_secs(time.time() - t_job):>10}")
-        print("Outputs: RPS (LRECL=134) + CAC (LRECL=138) files as per JCL.")
+    # ISTLPAID = (ORGBAL - CURBAL);  ISSDTE from ISSUEDT;  CAC / BRABBR formats
+    issuedt = df['ISSUEDT'].to_list() if 'ISSUEDT' in df.columns else [None] * df.height
+    branches = df['BRANCH'].to_list()
+    cac_cache, abbr_cache = {}, {}
+    for b in set(x for x in branches if x is not None):
+        cac_cache[b] = format_cacname(int(b))
+        abbr_cache[b] = format_brchcd(int(b))
+    df = df.with_columns(
+        (pl.col('ORGBAL') - pl.col('CURBAL')).alias('ISTLPAID'),
+        pl.Series('ISSDTE', [_issdte_from_issuedt(v) for v in issuedt], dtype=pl.Date),
+        pl.Series('CAC', [cac_cache.get(b) for b in branches], dtype=pl.Utf8),
+        pl.Series('BRABBR', [abbr_cache.get(b) for b in branches], dtype=pl.Utf8),
+    )
 
-    except Exception as e:
-        print("\n" + "=" * 80)
-        print("JOB FAILED")
-        print("=" * 80)
-        print(f"Error: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)          # mirrors JCL step ABEND
+    # PROC SORT DATA=LOANTEM2 OUT=LOANTEM2; BY BRANCH CAT ACCTNO;
+    df = df.sort(['BRANCH', 'CAT', 'ACCTNO'], maintain_order=True)
+
+    with open(output_path, 'w') as f:                         # FILE OUTHP
+        generate_report_output(f, df.to_dicts(), rdate)
+
+    print(f"Generated: {output_path}")
+    print("LNCCDN10 processing complete")
+
+
+# ----------------------------------------------------------------------------
+# REPORT (%PRNRPT in DATA _NULL_; BY BRANCH CAT)
+# ----------------------------------------------------------------------------
+def generate_report_output(f, rows, rdate):
+    n = len(rows)
+
+    totbrbal = totbrpd = 0.0
+    totbrac = 0
+    brbal = brpd = 0.0
+    brac = 0
+    pagecnt = 0
+    linecnt = 0
+
+    dash3 = (LineBuf().put(1, '-' * 40).put(41, '-' * 40).put(81, '-' * 40)).text()
+    eq3 = (LineBuf().put(1, '=' * 40).put(41, '=' * 40).put(81, '=' * 40)).text()
+
+    def out(text=''):
+        f.write(text.ljust(LRECL_RPS)[:LRECL_RPS] + '\n')
+
+    def newpage(row):                                         # NEWPAGE:  (PUT _PAGE_)
+        nonlocal pagecnt, linecnt
+        pagecnt += 1
+        linecnt = 7
+        out(LineBuf().put(1, 'PUBLIC   BANK    BERHAD - BRANCH : ')
+            .put(36, _intw(row['BRANCH'], 3))                          # BRANCH 3.
+            .put(40, '(' + f"{_str(row.get('BRABBR')):<3}"[:3] + ')')  # '(' BRABBR $3. ')'
+            .put(110, 'PAGE NO.: ' + str(pagecnt)).text())
+        out(LineBuf().put(1, 'DETAIL OF ACCOUNTS BY BRANCH - ')
+            .put(32, f"{_str(row['TYPE']):<23}"[:23] + ' AS AT ' + rdate).text())   # TYPE $23.
+        out(LineBuf().put(1, 'PROGRAM-ID : LNCCDN10').text())
+        out(' ')
+        out(LineBuf().put(13, 'NOTE').put(51, '  ISSUE').put(60, '  BILL')
+            .put(70, 'DAYS IN').text())
+        out(LineBuf().put(1, 'ACCTNO').put(13, '  NO').put(18, 'NAME').put(43, 'PRODUCT')
+            .put(51, '  DATE').put(60, '  DATE').put(70, 'ARREARS').put(87, 'BALANCE')
+            .put(99, 'INSTALMENT PAID').text())
+        out(dash3)
+
+    for idx, row in enumerate(rows):
+        prev = rows[idx - 1] if idx > 0 else None
+        nxt = rows[idx + 1] if idx < n - 1 else None
+
+        first_branch = prev is None or prev['BRANCH'] != row['BRANCH']
+        first_cat = first_branch or prev['CAT'] != row['CAT']
+        last_branch = nxt is None or nxt['BRANCH'] != row['BRANCH']
+        last_cat = last_branch or nxt['CAT'] != row['CAT']
+
+        if idx == 0:                                          # IF _N_=1
+            totbrbal = totbrpd = 0.0
+            totbrac = 0
+
+        if first_branch:
+            pagecnt = 0
+            brbal = brpd = 0.0
+            brac = 0
+            newpage(row)
+
+        if first_cat:
+            pagecnt = 0
+            brbal = brpd = 0.0
+            brac = 0
+            if not first_branch:
+                newpage(row)
+
+        out(LineBuf().put(1, _best(row['ACCTNO'])).put(12, _best(row.get('NOTENO')))
+            .put(18, f"{_str(row.get('NAME')):<24}"[:24])
+            .put(45, _intw(row.get('PRODUCT'), 3))
+            .put(51, _ddmmyy8(row.get('ISSDTE'))).put(60, _ddmmyy8(row.get('BLDATE')))
+            .put(70, _comma(row.get('DAYDIFF'), 5, 0))
+            .put(80, _comma(row.get('BALANCE'), 14, 2))
+            .put(100, _comma(row.get('ISTLPAID'), 14, 2)).text())
+
+        linecnt += 1
+        balance = row.get('BALANCE') or 0.0                   # SUM statements ignore missing
+        istlpaid = row.get('ISTLPAID') or 0.0
+        brbal += balance
+        brpd += istlpaid
+        brac += 1
+        totbrbal += balance
+        totbrpd += istlpaid
+        totbrac += 1
+
+        if linecnt > 56:
+            newpage(row)
+
+        if last_cat:
+            out(dash3)
+            out(LineBuf().put(1, 'CATEGORY TOTAL').put(29, 'NO OF A/C : ')
+                .put(38, _comma(brac, 10, 0)).put(80, _comma(brbal, 14, 2))
+                .put(100, _comma(brpd, 14, 2)).text())
+            out(dash3)
+            brbal = brpd = 0.0
+            brac = 0
+
+        if last_branch:
+            out(' ')
+            out(LineBuf().put(1, 'BRANCH TOTAL').put(29, 'NO OF A/C : ')
+                .put(38, _comma(totbrac, 10, 0)).put(80, _comma(totbrbal, 14, 2))
+                .put(100, _comma(totbrpd, 14, 2)).text())
+            out(eq3)
+            # NOTE: TOTBR* are not reset at LAST.BRANCH in this SAS program
 
 
 if __name__ == "__main__":
-    main()
+    process_lnccdn10()
