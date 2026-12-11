@@ -6,6 +6,11 @@ plus DYDP via DATA step + INFILE.
 Input: Hive-partitioned Parquet at
        /host_pq/dp/parquet/year={YYYY}/month={MM}/day={DD}/DPTRBLGS.parquet
 
+Output:
+  MIS_PATH  = /exdwh/host/mis/pibb/D{yyyy}   (Islamic monthly MIS files)
+  MISQ_PATH = /host_pq/mis/input/depe        (unused for Islamic, kept for parity)
+  TEMP_PATH = /host_pq/mis/input/depe/pibb   (DYDP work file)
+
 Islamic-specific logic:
 - Only COSTCTR 3000-3999 records
 - ACE split: PRODCD=42110, product in (150,151,152,181), CURBAL>5000
@@ -37,16 +42,10 @@ warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
 # Hive-partitioned input directory
 INPUT_ROOT = '/host_pq/dp/parquet'
 
-# Output base
-BASE_OUT  = '/host_pq/mis/input/depe/islamic'
-MIS_PATH  = f'{BASE_OUT}/MIS_PIBB'
-MISQ_PATH = f'{BASE_OUT}/MISQ'
-TEMP_PATH = f'{BASE_OUT}/TEMP'
-
-for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
-    os.makedirs(p, exist_ok=True)
-
-DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
+# Output paths (each independent)
+MIS_PATH_BASE = '/exdwh/host/mis/pibb'      # will append /D{yyyy}
+MISQ_PATH     = '/host_pq/mis/input/depe'
+TEMP_PATH     = '/host_pq/mis/input/depe/pibb'
 
 SAS_LIB_MIS  = 'MIS'
 SAS_LIB_MISQ = 'MISQ'
@@ -58,10 +57,109 @@ EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
 AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
 
 # ============================================================================
+# HELPERS
+# ============================================================================
+
+def parse_date(val):
+    if not val: return None
+    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
+    if len(s) >= 8:
+        try: return datetime.strptime(s[:8], '%Y%m%d').date()
+        except: pass
+    return None
+
+def days_in_month(year, month):
+    if month == 2: return 29 if year % 4 == 0 else 28
+    elif month in [4, 6, 9, 11]: return 30
+    else: return 31
+
+def build_input_path(reptdate):
+    """Build Hive-partitioned input path from a date object."""
+    return (f"{INPUT_ROOT}/year={reptdate.year}"
+            f"/month={reptdate.month:02d}"
+            f"/day={reptdate.day:02d}"
+            f"/DPTRBLGS.parquet")
+
+def find_latest_partition(root):
+    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
+    if not os.path.isdir(root):
+        return None
+    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
+    for y in years:
+        ydir = os.path.join(root, y)
+        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
+        for m in months:
+            mdir = os.path.join(ydir, m)
+            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
+            for d in days:
+                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
+                if os.path.isfile(fpath):
+                    return fpath
+    return None
+
+def sas_scalar(sql):
+    rc = sas.submit(sql.rstrip(';') + '; quit;')
+    tbl = rc.get('TABLE')
+    if tbl is not None and len(tbl) > 0:
+        return tbl.iloc[0, 0]
+    return None
+
+# ============================================================================
+# DETERMINE REPORT DATE (needed before building paths)
+# ============================================================================
+
+probe_path = find_latest_partition(INPUT_ROOT)
+if probe_path is None:
+    probe_path = build_input_path(datetime.now().date())
+    if not os.path.isfile(probe_path):
+        raise FileNotFoundError(f"No DPTRBLGS.parquet found under {INPUT_ROOT}")
+
+print(f"\nProbing input: {probe_path}")
+_con = duckdb.connect()
+_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
+_con.close()
+
+reptdate = None
+if 'TBDATE' in _rd.columns and len(_rd) > 0:
+    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
+
+if not reptdate:
+    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
+    if m:
+        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+if not reptdate:
+    reptdate = datetime.now().date()
+
+# ---- Build concrete paths NOW that we know reptyear ----
+reptyear = reptdate.year
+MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'          # /exdwh/host/mis/pibb/D2026
+DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
+
+for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
+    os.makedirs(p, exist_ok=True)
+
+INPUT_FILE = build_input_path(reptdate)
+if not os.path.isfile(INPUT_FILE):
+    raise FileNotFoundError(f"Input not found: {INPUT_FILE}")
+
+reptmon, reptday = reptdate.month, reptdate.day
+nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
+reptdat3 = reptdate - timedelta(days=31)
+mth = days_in_month(reptyear, reptmon)
+is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
+
+print(f"  Input file: {INPUT_FILE}")
+print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
+print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
+print(f"  MIS_PATH  : {MIS_PATH}")
+print(f"  MISQ_PATH : {MISQ_PATH}")
+print(f"  TEMP_PATH : {TEMP_PATH}")
+
+# ============================================================================
 # SAS SESSION
 # ============================================================================
 
-print("Connecting to SAS...")
+print("\nConnecting to SAS...")
 sas = saspy.SASsession(cfgname='default')
 print("SAS session ready")
 
@@ -89,54 +187,6 @@ if tbl is not None and len(tbl) > 0:
         print(f"  ✓ {row['libname']:<5} -> {row['path']}")
 
 # ============================================================================
-# HELPERS
-# ============================================================================
-
-def parse_date(val):
-    if not val: return None
-    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
-    if len(s) >= 8:
-        try: return datetime.strptime(s[:8], '%Y%m%d').date()
-        except: pass
-    return None
-
-def days_in_month(year, month):
-    if month == 2: return 29 if year % 4 == 0 else 28
-    elif month in [4, 6, 9, 11]: return 30
-    else: return 31
-
-def sas_scalar(sql):
-    rc = sas.submit(sql.rstrip(';') + '; quit;')
-    tbl = rc.get('TABLE')
-    if tbl is not None and len(tbl) > 0:
-        return tbl.iloc[0, 0]
-    return None
-
-def build_input_path(reptdate):
-    """Build Hive-partitioned path from a date object."""
-    return (f"{INPUT_ROOT}/year={reptdate.year}"
-            f"/month={reptdate.month:02d}"
-            f"/day={reptdate.day:02d}"
-            f"/DPTRBLGS.parquet")
-
-def find_latest_partition(root):
-    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
-    if not os.path.isdir(root):
-        return None
-    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
-    for y in years:
-        ydir = os.path.join(root, y)
-        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
-        for m in months:
-            mdir = os.path.join(ydir, m)
-            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
-            for d in days:
-                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
-                if os.path.isfile(fpath):
-                    return fpath
-    return None
-
-# ============================================================================
 # LOOKUP TABLES
 # ============================================================================
 
@@ -153,47 +203,6 @@ FDPRODD_DF = pl.DataFrame(_rules_to_pairs('FDPRODD', PBBDPFMT),
                           schema={'PRODUCT': pl.Int64, 'FDPRODD': pl.String}, orient='row')
 ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
                           schema={'PRODUCT': pl.Int64, 'ODPROD':  pl.String}, orient='row')
-
-# ============================================================================
-# DETERMINE REPORT DATE
-# ============================================================================
-
-probe_path = find_latest_partition(INPUT_ROOT)
-if probe_path is None:
-    probe_path = build_input_path(datetime.now().date())
-    if not os.path.isfile(probe_path):
-        raise FileNotFoundError(f"No DPTRBLGS.parquet found under {INPUT_ROOT}")
-
-print(f"\nProbing input: {probe_path}")
-_con = duckdb.connect()
-_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
-_con.close()
-
-reptdate = None
-if 'TBDATE' in _rd.columns and len(_rd) > 0:
-    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
-
-if not reptdate:
-    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
-    if m:
-        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
-if not reptdate:
-    reptdate = datetime.now().date()
-
-INPUT_FILE = build_input_path(reptdate)
-if not os.path.isfile(INPUT_FILE):
-    raise FileNotFoundError(f"Input not found: {INPUT_FILE}")
-
-print(f"  Input file: {INPUT_FILE}")
-print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
-
-reptyear, reptmon, reptday = reptdate.year, reptdate.month, reptdate.day
-nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
-reptdat3 = reptdate - timedelta(days=31)
-mth = days_in_month(reptyear, reptmon)
-is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
-
-print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
 
 # ============================================================================
 # PHASE 1: DuckDB
@@ -647,7 +656,7 @@ try:
 except OSError as e:
     print(f"  ⚠ {e}")
 
-# All monthly MIS files (Islamic uses MIS_PIBB)
+# All monthly MIS files (Islamic → /exdwh/host/mis/pibb/D{yyyy})
 upsert_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
 upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
 upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
@@ -671,9 +680,9 @@ print("✓ EIIDDEPE Complete (Islamic)")
 print("=" * 70)
 print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
 print(f"Input File  : {INPUT_FILE}")
-print(f"Output dirs : MIS_PIBB={MIS_PATH}")
-print(f"              MISQ={MISQ_PATH}")
-print(f"              TEMP={TEMP_PATH}")
+print(f"Output dirs : MIS  = {MIS_PATH}")
+print(f"              MISQ = {MISQ_PATH}")
+print(f"              TEMP = {TEMP_PATH}")
 print(f"Records     : DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
       f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
       f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}  "
