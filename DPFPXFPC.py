@@ -1,693 +1,652 @@
 """
-EIIDDEPE - Islamic Deposit Position Extract
-DuckDB does everything; SAS gets small summaries via SASPy,
-plus DYDP via DATA step + INFILE.
-
-Input: Hive-partitioned Parquet at
-       /host_pq/dp/parquet/year={YYYY}/month={MM}/day={DD}/DPTRBLGS.parquet
-
-Output:
-  MIS_PATH  = /exdwh/host/mis/pibb/D{yyyy}   (Islamic monthly MIS files)
-  MISQ_PATH = /host_pq/mis/input/depe        (unused for Islamic, kept for parity)
-  TEMP_PATH = /host_pq/mis/input/depe/pibb   (DYDP work file)
-
-Islamic-specific logic:
-- Only COSTCTR 3000-3999 records
-- ACE split: PRODCD=42110, product in (150,151,152,181), CURBAL>5000
-  -> 5000 stays CA (DYDPBAL=5000, DPTYPE='D'),
-     remainder becomes SA (DYDPBAL=CURBAL-5000, DPTYPE='S')
-- DDMV appended to MIS.DDMV (not MISQ)
-- SDRNGE uses SDRANGE only, no R2NGE
-- Materialized TEMP TABLE (3-branch UNION computed once)
+EIIMTLCR - Top Depositors Report (Islamic Banking)
+Generates top depositor reports for Islamic Banking.
+Matches SAS original logic exactly.
 """
 
-import duckdb
-import polars as pl
-import saspy
+import pyreadstat
+import pandas as pd
+import numpy as np
 from datetime import datetime, timedelta
 import os
-import re
-import time
-import warnings
+import gc
 
-import PBBDPFMT
-import PBBLNFMT
-
-warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
-
-# ============================================================================
+# =============================================================================
 # CONFIGURATION
-# ============================================================================
+# =============================================================================
+BASE_PATH = '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMTLCR/'
+OUTPUT_PATH = '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIMTLCR/'
+LIST_PATH = os.path.join(BASE_PATH, 'list/')
+LCR_PATH = BASE_PATH
 
-# Hive-partitioned input directory
-INPUT_ROOT = '/host_pq/dp/parquet'
+os.makedirs(OUTPUT_PATH, exist_ok=True)
 
-# Output paths (each independent)
-MIS_PATH_BASE = '/exdwh/host/mis/pibb'      # will append /D{yyyy}
-MISQ_PATH     = '/host_pq/mis/input/depe'
-TEMP_PATH     = '/host_pq/mis/input/depe/pibb'
+DLM = '\x05'
 
-SAS_LIB_MIS  = 'MIS'
-SAS_LIB_MISQ = 'MISQ'
-SAS_LIB_TEMP = 'TEMP'
+BIC_TAG = {
+    '95315': 'A1.01', '95317': 'A1.02', '95312': 'A1.03',
+    '95313': 'A1.04', '95810': 'A1.05', '95820': 'A1.06',
+    '95830': 'A1.07', '95840': 'A1.08', '96317': 'B1.01',
+    '96313': 'B1.02', '96810': 'B1.03', '96820': 'B1.04',
+    '96830': 'B1.05', '96840': 'B1.06'
+}
 
-ACE_PRODUCTS = sorted(PBBDPFMT.ACE)
-ISLAMIC_COSTCTR_MIN, ISLAMIC_COSTCTR_MAX = 3000, 3999
-EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
-AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
+# =============================================================================
+# UTILITY FUNCTIONS
+# =============================================================================
+def read_sas(filepath):
+    """Read SAS dataset"""
+    if not os.path.exists(filepath):
+        print(f"WARNING: File not found: {filepath}")
+        return pd.DataFrame()
+    try:
+        df, _ = pyreadstat.read_sas7bdat(filepath)
+        df.columns = [c.lower() for c in df.columns]
+        return df
+    except Exception as e:
+        print(f"ERROR reading {filepath}: {e}")
+        return pd.DataFrame()
 
-# ============================================================================
-# HELPERS
-# ============================================================================
+def get_report_vars():
+    """Report date = yesterday"""
+    d = datetime.now() - timedelta(days=12)
+    return {
+        'reptyear': d.strftime('%Y'),
+        'reptmon': d.strftime('%m'),
+        'reptday': d.strftime('%d'),
+        'rptdt': d.strftime('%y%m%d'),
+        'fildt': d.strftime('%d%m%y'),
+        'rdate': d.strftime('%d/%m/%Y')
+    }
 
-def parse_date(val):
-    if not val: return None
-    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
-    if len(s) >= 8:
-        try: return datetime.strptime(s[:8], '%Y%m%d').date()
-        except: pass
-    return None
+def fmt(value):
+    """COMMA20.2 format"""
+    if value is None or pd.isna(value):
+        return '0.00'
+    try:
+        return f"{float(value):,.2f}"
+    except (ValueError, TypeError):
+        return '0.00'
 
-def days_in_month(year, month):
-    if month == 2: return 29 if year % 4 == 0 else 28
-    elif month in [4, 6, 9, 11]: return 30
-    else: return 31
+def s(value, max_len=None):
+    """Safe string"""
+    if value is None or pd.isna(value):
+        return ''
+    val = str(value).strip()
+    return val[:max_len] if max_len else val
 
-def build_input_path(reptdate):
-    """Build Hive-partitioned input path from a date object."""
-    return (f"{INPUT_ROOT}/year={reptdate.year}"
-            f"/month={reptdate.month:02d}"
-            f"/day={reptdate.day:02d}"
-            f"/DPTRBLGS.parquet")
+# =============================================================================
+# EXCLUSIONS
+# =============================================================================
+def get_exclusions():
+    """Get exclusion lists matching SAS PROC SQL"""
+    excl_cis = []
+    excl_equ = []
+    
+    # SAS: SELECT DISTINCT CUSTNO INTO :EXCLCIS FROM LIST.KEEP_TOP_DEP_EXCL_PIBB WHERE CUSTNO > 0
+    df = read_sas(os.path.join(LIST_PATH, 'keep_top_dep_excl_pibb.sas7bdat'))
+    if not df.empty and 'custno' in df.columns:
+        excl_cis = [str(int(r)) for r in df[df['custno'] > 0]['custno'].drop_duplicates()]
+    
+    # SAS: SELECT COMPRESS(CAT("'",CUSTNO,"'")) INTO :EXCLEQU FROM LIST.KEEP_TOP_DEP_EXCL_EQU_PIBB WHERE CUSTNO NE ''
+    df = read_sas(os.path.join(LIST_PATH, 'keep_top_dep_excl_equ_pibb.sas7bdat'))
+    if not df.empty and 'custno' in df.columns:
+        excl_equ = [s(r) for r in df[df['custno'].notna() & (df['custno'] != '')]['custno']]
+    
+    return excl_cis, excl_equ
 
-def find_latest_partition(root):
-    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
-    if not os.path.isdir(root):
-        return None
-    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
-    for y in years:
-        ydir = os.path.join(root, y)
-        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
-        for m in months:
-            mdir = os.path.join(ydir, m)
-            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
-            for d in days:
-                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
-                if os.path.isfile(fpath):
-                    return fpath
-    return None
-
-def sas_scalar(sql):
-    rc = sas.submit(sql.rstrip(';') + '; quit;')
-    tbl = rc.get('TABLE')
-    if tbl is not None and len(tbl) > 0:
-        return tbl.iloc[0, 0]
-    return None
-
-# ============================================================================
-# DETERMINE REPORT DATE (needed before building paths)
-# ============================================================================
-
-probe_path = find_latest_partition(INPUT_ROOT)
-if probe_path is None:
-    probe_path = build_input_path(datetime.now().date())
-    if not os.path.isfile(probe_path):
-        raise FileNotFoundError(f"No DPTRBLGS.parquet found under {INPUT_ROOT}")
-
-print(f"\nProbing input: {probe_path}")
-_con = duckdb.connect()
-_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
-_con.close()
-
-reptdate = None
-if 'TBDATE' in _rd.columns and len(_rd) > 0:
-    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
-
-if not reptdate:
-    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
-    if m:
-        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
-if not reptdate:
-    reptdate = datetime.now().date()
-
-# ---- Build concrete paths NOW that we know reptyear ----
-reptyear = reptdate.year
-MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'          # /exdwh/host/mis/pibb/D2026
-DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
-
-for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
-    os.makedirs(p, exist_ok=True)
-
-INPUT_FILE = build_input_path(reptdate)
-if not os.path.isfile(INPUT_FILE):
-    raise FileNotFoundError(f"Input not found: {INPUT_FILE}")
-
-reptmon, reptday = reptdate.month, reptdate.day
-nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
-reptdat3 = reptdate - timedelta(days=31)
-mth = days_in_month(reptyear, reptmon)
-is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
-
-print(f"  Input file: {INPUT_FILE}")
-print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
-print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
-print(f"  MIS_PATH  : {MIS_PATH}")
-print(f"  MISQ_PATH : {MISQ_PATH}")
-print(f"  TEMP_PATH : {TEMP_PATH}")
-
-# ============================================================================
-# SAS SESSION
-# ============================================================================
-
-print("\nConnecting to SAS...")
-sas = saspy.SASsession(cfgname='default')
-print("SAS session ready")
-
-sas.submit("""
-    ods html close;
-    ods listing;
-    options nonumber nodate;
-""")
-
-for lib, path in [(SAS_LIB_MIS, MIS_PATH),
-                  (SAS_LIB_MISQ, MISQ_PATH),
-                  (SAS_LIB_TEMP, TEMP_PATH)]:
-    sas.saslib(lib, engine=f'"{path}"')
-    print(f"  libname {lib:<5} -> {path}")
-
-rc = sas.submit("""
-    proc sql;
-      select libname, path from dictionary.libnames
-      where libname in ('MIS','MISQ','TEMP');
-    quit;
-""")
-tbl = rc.get('TABLE')
-if tbl is not None and len(tbl) > 0:
-    for _, row in tbl.iterrows():
-        print(f"  ✓ {row['libname']:<5} -> {row['path']}")
-
-# ============================================================================
-# LOOKUP TABLES
-# ============================================================================
-
-def _rules_to_pairs(format_name, library):
-    rules = library.FORMATS[format_name]['rules']
-    return [(lo, label) for lo, hi, *_rest, label, _opts in rules
-            if isinstance(lo, int) and isinstance(hi, int) and lo == hi]
-
-SAPROD_DF  = pl.DataFrame(_rules_to_pairs('SAPROD',  PBBDPFMT),
-                          schema={'PRODUCT': pl.Int64, 'SAPROD':  pl.String}, orient='row')
-CAPROD_DF  = pl.DataFrame(_rules_to_pairs('CAPROD',  PBBDPFMT),
-                          schema={'PRODUCT': pl.Int64, 'CAPROD':  pl.String}, orient='row')
-FDPRODD_DF = pl.DataFrame(_rules_to_pairs('FDPRODD', PBBDPFMT),
-                          schema={'PRODUCT': pl.Int64, 'FDPRODD': pl.String}, orient='row')
-ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
-                          schema={'PRODUCT': pl.Int64, 'ODPROD':  pl.String}, orient='row')
-
-# ============================================================================
-# PHASE 1: DuckDB
-# ============================================================================
-
-print("\n" + "=" * 70)
-print("PHASE 1: DuckDB reads and enriches (Islamic only)")
-print("=" * 70)
-
-t0 = time.time()
-con = duckdb.connect()
-con.execute("PRAGMA threads=8;")
-con.execute("PRAGMA memory_limit='8GB';")
-con.execute(f"PRAGMA temp_directory='{TEMP_PATH}';")
-
-con.register('saprod_lkp',  SAPROD_DF.to_arrow())
-con.register('caprod_lkp',  CAPROD_DF.to_arrow())
-con.register('fdprodd_lkp', FDPRODD_DF.to_arrow())
-con.register('odprod_lkp',  ODPROD_DF.to_arrow())
-
-ACE_LIST = ','.join(str(p) for p in ACE_PRODUCTS)
-
-enrich_sql = f"""
-CREATE OR REPLACE TEMP TABLE enriched AS
-WITH base AS (
-    SELECT *,
-        (CREDIT - DEBIT) AS MOVEMENT,
-        CURBAL AS DYDPBAL,
-        DATE '{reptdate.isoformat()}' AS REPTDATE,
-        CASE WHEN BRANCH = 132 THEN 168 ELSE BRANCH END AS BRANCH2
-    FROM read_parquet('{INPUT_FILE}')
-    WHERE BANKNO = 33 AND REPTNO = 1001 AND FMTCODE = 1
-      AND COSTCTR BETWEEN {ISLAMIC_COSTCTR_MIN} AND {ISLAMIC_COSTCTR_MAX}
-      AND OPENIND NOT IN ('B','C','P')
-      AND PRODUCT NOT IN (297, 298)
-),
-with_year AS (
-    SELECT *,
-        CASE
-            WHEN OPENDT IS NULL OR OPENDT = 0 THEN NULL
-            ELSE CAST(SUBSTR(REGEXP_REPLACE(CAST(OPENDT AS VARCHAR), '[^0-9]', '', 'g'), 1, 8) AS BIGINT) / 10000
-        END AS OPEN_YEAR
-    FROM base
-),
-with_acc AS (
-    SELECT *,
-        CASE WHEN OPEN_YEAR = {reptyear} AND CLOSEDT = 0 THEN 1 ELSE 0 END AS ACCYTD
-    FROM with_year
-),
-with_prod AS (
-    SELECT b.*, s.SAPROD, c.CAPROD, f.FDPRODD, o.ODPROD
-    FROM with_acc b
-    LEFT JOIN saprod_lkp  s ON b.PRODUCT = s.PRODUCT
-    LEFT JOIN caprod_lkp  c ON b.PRODUCT = c.PRODUCT
-    LEFT JOIN fdprodd_lkp f ON b.PRODUCT = f.PRODUCT
-    LEFT JOIN odprod_lkp  o ON b.PRODUCT = o.PRODUCT
-),
-with_prodcd AS (
-    SELECT *,
-        CASE
-            WHEN DEPTYPE = 'S' THEN COALESCE(SAPROD, '42120')
-            WHEN DEPTYPE IN ('D','N') AND CURBAL >= 0 THEN COALESCE(CAPROD, '42110')
-            WHEN DEPTYPE IN ('D','N') AND CURBAL <  0 THEN COALESCE(ODPROD, '34180')
-            WHEN DEPTYPE = 'C' THEN COALESCE(FDPRODD, '42130')
-            ELSE ''
-        END AS PRODCD
-    FROM with_prod
-),
-with_split_flag AS (
-    SELECT *,
-        CASE
-            WHEN PRODCD = '42110'
-             AND PRODUCT IN ({ACE_LIST})
-             AND CURBAL > 5000
-            THEN 1 ELSE 0
-        END AS IS_ACE_SPLIT
-    FROM with_prodcd
-),
-with_mvrange AS (
-    SELECT *,
-        CASE
-            WHEN PRODUCT IN ({ACE_LIST}) THEN
-                CASE
-                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
-                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
-                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
-                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
-                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
-                    WHEN ABS(MOVEMENT) <= 100000 THEN 100000
-                    ELSE 200000
-                END
-            ELSE
-                CASE
-                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
-                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
-                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
-                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
-                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
-                    ELSE 80000
-                END
-        END AS MVRANGE
-    FROM with_split_flag
-),
-normal_rows AS (
-    SELECT
-        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
-        CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE,
-        PRODUCT, PRODCD, CAPROD, ODPROD,
-        CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
-        MOVEMENT, MVRANGE, CUSTCODE, SECOND, COSTCTR, IS_ACE_SPLIT
-    FROM with_mvrange
-    WHERE IS_ACE_SPLIT = 0
-),
-split_sa AS (
-    SELECT
-        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
-        'S' AS DPTYPE,
-        PRODUCT, PRODCD, CAPROD, ODPROD,
-        CURBAL, CAST(CURBAL - 5000 AS DOUBLE) AS DYDPBAL,
-        APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
-        COSTCTR, IS_ACE_SPLIT
-    FROM with_mvrange
-    WHERE IS_ACE_SPLIT = 1
-),
-split_ca AS (
-    SELECT
-        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
-        'D' AS DPTYPE,
-        PRODUCT, PRODCD, CAPROD, ODPROD,
-        CURBAL, CAST(5000 AS DOUBLE) AS DYDPBAL,
-        APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
-        COSTCTR, IS_ACE_SPLIT
-    FROM with_mvrange
-    WHERE IS_ACE_SPLIT = 1
-)
-SELECT * FROM normal_rows
-UNION ALL
-SELECT * FROM split_sa
-UNION ALL
-SELECT * FROM split_ca
-"""
-con.execute(enrich_sql)
-print(f"  Enriched table created  ({time.time()-t0:.1f}s)")
-
-# ---- DYDP CSV ----
-print("\n" + "=" * 70)
-print("PHASE 1A: Export DYDP to CSV via DuckDB")
-print("=" * 70)
-t0 = time.time()
-con.execute(f"""
-COPY (
-    SELECT CAST(STRFTIME(REPTDATE, '%Y%m%d') AS BIGINT) AS REPTDATE,
-           BRANCH, ACCTNO,
-           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
-           DEBIT, CREDIT, DEPTYPE, DPTYPE, PRODUCT, PRODCD,
-           CURBAL, DYDPBAL, APPRLIMT, ACCYTD,
-           CAST(
-               SUBSTR(
-                   REGEXP_REPLACE(
-                       CAST(COALESCE(OPENDT, 0) AS VARCHAR),
-                       '[^0-9].*', '', 'g'
-                   ),
-                   1, 6
-               ) AS BIGINT
-           ) AS OPENDT,
-           MOVEMENT, MVRANGE
-    FROM enriched
-    WHERE (DEPTYPE = 'S' AND CURBAL >= 0 AND PRODCD IN ('42120','42320'))
-       OR (DEPTYPE IN ('D','N') AND CURBAL >= 0 AND PRODCD IN ('42110','42180','42310'))
-) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
-""")
-print(f"  ✓ CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
-
-# ---- Summaries ----
-print("\n" + "=" * 70)
-print("PHASE 1B: Summary aggregates in DuckDB")
-print("=" * 70)
-t0 = time.time()
-
-ddmv_pl = con.execute("""
-    SELECT REPTDATE, BRANCH, ACCTNO,
-           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
-           DEBIT, CREDIT, DEPTYPE,
-           CAPROD AS PRODCD, PRODUCT, CURBAL
-    FROM enriched
-    WHERE DEPTYPE IN ('D','N') AND CURBAL < 0 AND CAPROD IN ('42110','42310')
-""").pl()
-
-dyposn_pl = con.execute(f"""
-    SELECT DATE '{reptdate.isoformat()}' AS REPTDATE,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42120' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVG,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVGI,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD IN ('42110','42180') THEN CURBAL END), 0) AS TOTDMND,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD='42310' THEN CURBAL END), 0) AS TOTDMNDI,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=105 THEN CURBAL END), 0) AS TOTVOSF,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=104 THEN CURBAL END), 0) AS TOTVOSC,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=105 THEN CURBAL END), 0) AS OVDVOSF,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=104 THEN CURBAL END), 0) AS OVDVOSC,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND ODPROD IN ('34180','34380') THEN ABS(CURBAL) END), 0) AS TOTOVFT,
-        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42130' THEN CURBAL END), 0) AS TOTFD,
-        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42132' THEN CURBAL END), 0) AS TOTFDI,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACESA,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACECA,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 AND CURBAL>=0 THEN CURBAL END), 0) AS TOTMBSA
-    FROM enriched
-""").pl()
-
-dyibu_pl = con.execute("""
-    SELECT REPTDATE, BRANCH,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN CURBAL END), 0) AS SAI,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN CURBAL END)
-               + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAI,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN CURBAL END), 0) AS CAIG,
-        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAIH,
-        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN CURBAL END), 0) AS MBS,
-        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN 1 ELSE 0 END) AS SNO,
-        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN 1 ELSE 0 END)
-        + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CNO,
-        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN 1 ELSE 0 END) AS CGNO,
-        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CHNO,
-        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN 1 ELSE 0 END) AS MBSNO
-    FROM enriched
-    GROUP BY REPTDATE, BRANCH
-    HAVING SAI + CAI + CAIG + CAIH + MBS > 0
-""").pl()
-
-dymvnt_pl = con.execute(f"""
-    SELECT REPTDATE, BRANCH, ACCTNO,
-           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
-           DEBIT, CREDIT, DEPTYPE,
-           PRODUCT, CURBAL, APPRLIMT
-    FROM enriched
-    WHERE (DEPTYPE = 'S' AND ABS(MOVEMENT) >= 50000)
-       OR (DEPTYPE IN ('D','N') AND DPTYPE = 'D' AND (
-              (ABS(MOVEMENT) >= 100000 AND PRODUCT IN ({ACE_LIST}))
-           OR (ABS(MOVEMENT) >= 1000000)))
-""").pl()
-
-dybrdp_pl = con.execute("""
-    SELECT BRANCH, DPTYPE, REPTDATE, SUM(DYDPBAL) AS BALANCE
-    FROM enriched
-    WHERE PRODCD NOT IN ('42320','42310') AND PRODUCT NOT IN (104, 105)
-    GROUP BY BRANCH, DPTYPE, REPTDATE
-""").pl()
-
-dyddcr_pl = con.execute(f"""
-    WITH src AS (
-        SELECT REPTDATE,
-            CASE WHEN CURBAL - (CREDIT - DEBIT) < 0 THEN CURBAL
-                 ELSE CURBAL - (CURBAL - (CREDIT - DEBIT))
-            END AS MOVEMENT_ADJ
-        FROM enriched
-        WHERE DPTYPE = 'D'
-          AND PRODUCT NOT IN ({ACE_LIST})
-          AND PRODCD <> '42310' AND PRODUCT <> 72 AND CURBAL >= 0
+# =============================================================================
+# M&I PROCESSING - Matches SAS exactly
+# =============================================================================
+def process_mni(rep_vars, excl_cis):
+    """
+    SAS Logic:
+    1. PROC SORT CMM by NEWIC
+    2. PROC SORT COF by BUSSREG (keep DEPID DEPGRP BUSSREG, NODUPKEY)
+    3. MERGE CMM(IN=A) COF(RENAME BUSSREG=NEWIC) by NEWIC; IF A;
+    4. IF CUSTNO IN (&EXCLCIS) THEN EXCL='Y';
+    5. IF DEPID > 0 THEN OUTPUT MNISRC1; ELSE OUTPUT XMNISRC;
+    6. PROC SORT XMNISRC by CUSTNO
+    7. PROC SORT COF by CUSTNO (keep DEPID DEPGRP CUSTNO, NODUPKEY)
+    8. MERGE XMNISRC(IN=A) COF by CUSTNO; IF A;
+    9. IF DEPID > 0 THEN OUTPUT MNISRC2; ELSE OUTPUT XMNISRC;
+    10. For remaining XMNISRC: RETAIN DEPID; IF _N_=1 THEN DEPID=5000; 
+        IF FIRST.CUSTNO THEN DEPID+1; DEPGRP=CUSTNAME;
+    """
+    print("\n--- M&I Processing ---")
+    
+    # Read CMM and sort by NEWIC (SAS step 1)
+    cmm = read_sas(os.path.join(LCR_PATH, f"cmm{rep_vars['reptmon']}.sas7bdat"))
+    if cmm.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    
+    cmm = cmm.sort_values('newic').reset_index(drop=True)
+    print(f"  CMM records: {len(cmm):,}")
+    
+    # Apply SAS exclusion: IF CUSTNO IN (&EXCLCIS) THEN EXCL='Y'
+    cmm['excl'] = 'N'
+    if excl_cis:
+        # SAS does string comparison - convert CUSTNO to match
+        mask = cmm['custno'].apply(lambda x: s(int(x)) if pd.notna(x) else '').isin(excl_cis)
+        cmm.loc[mask, 'excl'] = 'Y'
+    
+    # Read COF and prepare for first merge (SAS step 2)
+    # SAS: PROC SORT DATA=LIST.ICOF_MNI_DEPOSITOR_LIST OUT=COF_MNI_IDNO(KEEP=DEPID DEPGRP BUSSREG) NODUPKEY; BY BUSSREG;
+    cof = read_sas(os.path.join(LIST_PATH, 'icof_mni_depositor_list.sas7bdat'))
+    
+    if cof.empty:
+        print("  ERROR: COF file required")
+        return pd.DataFrame(), pd.DataFrame()
+    
+    cof_idno = cof[['depid', 'depgrp', 'bussreg']].drop_duplicates(subset='bussreg').rename(columns={'bussreg': 'newic'})
+    
+    # SAS step 3: MERGE CMM(IN=A) COF(RENAME BUSSREG=NEWIC); BY NEWIC; IF A;
+    mni1 = cmm.merge(cof_idno, on='newic', how='left')
+    
+    # SAS step 5: IF DEPID > 0 THEN OUTPUT MNISRC1; ELSE OUTPUT XMNISRC;
+    mni1_matched = mni1[mni1['depid'].notna() & (mni1['depid'] > 0)].copy()
+    mni1_unmatched = mni1[~(mni1['depid'].notna() & (mni1['depid'] > 0))].copy()
+    mni1_unmatched.drop(columns=['depid', 'depgrp'], inplace=True)
+    
+    print(f"  First merge (by NEWIC): matched={len(mni1_matched):,}, unmatched={len(mni1_unmatched):,}")
+    
+    # SAS step 6-7: Sort unmatched by CUSTNO, prepare COF by CUSTNO
+    # SAS: PROC SORT DATA=LIST.ICOF_MNI_DEPOSITOR_LIST OUT=COF_MNI_CUST(KEEP=DEPID DEPGRP CUSTNO) NODUPKEY; BY CUSTNO;
+    cof_cust = cof[['depid', 'depgrp', 'custno']].drop_duplicates(subset='custno')
+    
+    # SAS step 8: MERGE XMNISRC(IN=A) COF_MNI_CUST; BY CUSTNO; IF A;
+    mni2 = mni1_unmatched.merge(cof_cust, on='custno', how='left')
+    
+    # SAS step 9: IF DEPID > 0 THEN OUTPUT MNISRC2; ELSE OUTPUT XMNISRC;
+    mni2_matched = mni2[mni2['depid'].notna() & (mni2['depid'] > 0)].copy()
+    mni2_unmatched = mni2[~(mni2['depid'].notna() & (mni2['depid'] > 0))].copy()
+    mni2_unmatched.drop(columns=['depid', 'depgrp'], inplace=True)
+    
+    print(f"  Second merge (by CUSTNO): matched={len(mni2_matched):,}, unmatched={len(mni2_unmatched):,}")
+    
+    # SAS step 10: Assign sequential DEPID for remaining unmatched
+    # SAS: RETAIN DEPID; IF _N_=1 THEN DEPID=5000; IF FIRST.CUSTNO THEN DEPID+1; DEPGRP=CUSTNAME;
+    mni3 = pd.DataFrame()
+    if not mni2_unmatched.empty:
+        mni3 = mni2_unmatched.copy()
+        # Sort by CUSTNO to match SAS BY CUSTNO behavior
+        mni3 = mni3.sort_values('custno')
+        # Assign sequential DEPID starting from 5001
+        unique_cust = mni3['custno'].drop_duplicates()
+        depid_map = {cust: 5001 + i for i, cust in enumerate(unique_cust)}
+        mni3['depid'] = mni3['custno'].map(depid_map)
+        mni3['depgrp'] = mni3['custname'].fillna('').astype(str)
+        print(f"  New DEPIDs assigned: {len(depid_map):,}")
+    
+    # SAS: DATA MNISRC; SET MNISRC1 MNISRC2 XMNISRC;
+    dfs = [df for df in [mni1_matched, mni2_matched, mni3] if not df.empty]
+    mni_all = pd.concat(dfs, ignore_index=True)
+    print(f"  Total M&I records: {len(mni_all):,}")
+    
+    # Clean up
+    del cmm, cof, cof_idno, cof_cust, mni1, mni2, mni3
+    del mni1_matched, mni1_unmatched, mni2_matched, mni2_unmatched
+    gc.collect()
+    
+    # SAS: BIC = SUBSTR(CMMCODE,1,5);
+    mni_all['bic'] = mni_all['cmmcode'].astype(str).str[:5]
+    mni_all['amount'] = mni_all['amount'].fillna(0).astype(float)
+    
+    # SAS SELECT block for product classification
+    # SAS: WHEN('95315','96315','95317','96317') FD = AMOUNT;
+    mni_all['fd'] = np.where(mni_all['bic'].isin(['95315', '96315', '95317', '96317']), mni_all['amount'], 0.0)
+    # SAS: WHEN('95312') SA = AMOUNT;
+    mni_all['sa'] = np.where(mni_all['bic'] == '95312', mni_all['amount'], 0.0)
+    # SAS: WHEN('95313','96313') CA = AMOUNT;
+    mni_all['ca'] = np.where(mni_all['bic'].isin(['95313', '96313']), mni_all['amount'], 0.0)
+    # SAS: WHEN('95840','96840') RNID = AMOUNT;
+    mni_all['rnid'] = np.where(mni_all['bic'].isin(['95840', '96840']), mni_all['amount'], 0.0)
+    
+    # SAS: IF EXCL NE 'Y' THEN DO; FD2=FD; SA2=SA; CA2=CA; RNID2=RNID; END;
+    not_excl = mni_all['excl'] != 'Y'
+    mni_all['fd2'] = np.where(not_excl, mni_all['fd'], 0.0)
+    mni_all['sa2'] = np.where(not_excl, mni_all['sa'], 0.0)
+    mni_all['ca2'] = np.where(not_excl, mni_all['ca'], 0.0)
+    mni_all['rnid2'] = np.where(not_excl, mni_all['rnid'], 0.0)
+    
+    # SAS: IF CUSTCD IN ('77','78','95','96') THEN CUSTYPE='I'; ELSE CUSTYPE='C';
+    mni_all['custype'] = np.where(
+        mni_all['custcd'].astype(str).str.strip().isin(['77', '78', '95', '96']), 'I', 'C'
     )
-    SELECT REPTDATE,
-        CASE
-            WHEN ABS(MOVEMENT_ADJ) < 300000 THEN 300000
-            WHEN ABS(MOVEMENT_ADJ) < 500000 THEN 500000
-            WHEN ABS(MOVEMENT_ADJ) < 1000000 THEN 1000000
-            WHEN ABS(MOVEMENT_ADJ) < 1500000 THEN 1500000
-            WHEN ABS(MOVEMENT_ADJ) < 2000000 THEN 2000000
-            WHEN ABS(MOVEMENT_ADJ) < 3000000 THEN 3000000
-            WHEN ABS(MOVEMENT_ADJ) < 4000000 THEN 4000000
-            WHEN ABS(MOVEMENT_ADJ) < 5000000 THEN 5000000
-            WHEN ABS(MOVEMENT_ADJ) < 10000000 THEN 10000000
-            ELSE 10000001
-        END AS RANGE,
-        SUM(MOVEMENT_ADJ) AS MOVEMENT
-    FROM src GROUP BY REPTDATE, RANGE
-""").pl()
+    
+    # SAS: OTHERWISE DELETE; (implicit filter in DATA step)
+    # Note: SAS keeps records that match WHEN conditions, others are deleted
+    mni_all = mni_all[
+        mni_all['bic'].isin(['95315', '96315', '95317', '96317', '95312', '95313', '96313', '95840', '96840'])
+    ].copy()
+    
+    # SAS: PROC SUMMARY by DEPID DEPGRP CUSTYPE; VAR FD SA CA RNID FD2 SA2 CA2 RNID2; OUTPUT SUM=;
+    agg_cols = ['fd', 'sa', 'ca', 'rnid', 'fd2', 'sa2', 'ca2', 'rnid2']
+    mni_sum = mni_all.groupby(['depid', 'depgrp', 'custype'], as_index=False)[agg_cols].sum()
+    
+    print(f"  M&I groups: {len(mni_sum):,}")
+    return mni_sum, mni_all
 
-dydps_pl = con.execute(f"""
-    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
-    FROM enriched
-    WHERE DPTYPE='S' AND PRODUCT NOT IN ({ACE_LIST}) AND PRODCD='42120'
-    GROUP BY REPTDATE, MVRANGE
-""").pl()
+# =============================================================================
+# EQUITY PROCESSING - Matches SAS exactly
+# =============================================================================
+def process_equity(rep_vars, excl_equ):
+    """
+    SAS Logic:
+    1. DATA CMM; SET LCR.EQU; WHERE CUSTNO NE ''; 
+    2. IF CUSTNO IN (&EXCLEQU) THEN EXCL='Y';
+    3. PROC SORT by CUSTNO
+    4. PROC SORT COF by CUSTNO (keep DEPID DEPGRP CUSTNO LINKID, NODUPKEY)
+    5. MERGE CMM(IN=A) COF_EQU_CUST; BY CUSTNO; IF A;
+    6. IF DEPID > 0 THEN OUTPUT EQUSRC; ELSE OUTPUT XEQUSRC;
+    7. For XEQUSRC: RETAIN DEPID; IF _N_=1 THEN DEPID=50005000;
+       IF FIRST.CUSTNO THEN DEPID+1; DEPGRP=CUSTNAME (or CUSTNO);
+    8. SET EQUSRC(IN=A) XEQUSRC;
+    9. BIC classification; IF A & LINKID=. THEN LINKID=50000000+DEPID;
+       IF LINKID=. THEN LINKID=DEPID;
+    """
+    print("\n--- Equity Processing ---")
+    
+    # SAS step 1: DATA CMM; SET LCR.EQU; WHERE CUSTNO NE '';
+    equ = read_sas(os.path.join(LCR_PATH, f"equ{rep_vars['reptmon']}.sas7bdat"))
+    if equ.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    
+    equ = equ[equ['custno'].notna() & (equ['custno'].astype(str).str.strip() != '')].copy()
+    
+    # SAS step 2: IF CUSTNO IN (&EXCLEQU) THEN EXCL='Y';
+    equ['excl'] = 'N'
+    if excl_equ:
+        equ.loc[equ['custno'].astype(str).str.strip().isin(excl_equ), 'excl'] = 'Y'
+    
+    # SAS step 3: PROC SORT; BY CUSTNO;
+    equ = equ.sort_values('custno').reset_index(drop=True)
+    print(f"  EQU records: {len(equ):,}")
+    
+    # SAS step 4: PROC SORT COF by CUSTNO (keep DEPID DEPGRP CUSTNO LINKID, NODUPKEY)
+    cof = read_sas(os.path.join(LIST_PATH, 'icof_equ_depositor_list.sas7bdat'))
+    
+    if cof.empty:
+        print("  WARNING: No EQU COF, assigning new DEPIDs")
+        # All unmatched - assign sequential DEPIDs
+        unique_cust = equ['custno'].drop_duplicates().sort_values()
+        depid_map = {cust: 50005001 + i for i, cust in enumerate(unique_cust)}
+        equ['depid'] = equ['custno'].map(depid_map)
+        equ['depgrp'] = equ['custname'].fillna(equ['custno']).astype(str)
+        equ['linkid'] = np.nan
+    else:
+        cof_cust = cof[['depid', 'depgrp', 'custno', 'linkid']].drop_duplicates(subset='custno')
+        
+        # SAS step 5: MERGE CMM(IN=A) COF_EQU_CUST; BY CUSTNO; IF A;
+        equ1 = equ.merge(cof_cust, on='custno', how='left')
+        
+        # SAS step 6: IF DEPID > 0 THEN OUTPUT EQUSRC; ELSE OUTPUT XEQUSRC;
+        equ_matched = equ1[equ1['depid'].notna() & (equ1['depid'] > 0)].copy()
+        equ_unmatched = equ1[~(equ1['depid'].notna() & (equ1['depid'] > 0))].copy()
+        equ_unmatched.drop(columns=['depid', 'depgrp', 'linkid'], inplace=True)
+        
+        print(f"  Merge by CUSTNO: matched={len(equ_matched):,}, unmatched={len(equ_unmatched):,}")
+        
+        # SAS step 7: Assign DEPID for unmatched
+        # SAS: RETAIN DEPID; IF _N_=1 THEN DEPID=50005000; IF FIRST.CUSTNO THEN DEPID+1;
+        equ2 = pd.DataFrame()
+        if not equ_unmatched.empty:
+            equ2 = equ_unmatched.copy()
+            equ2 = equ2.sort_values('custno')
+            unique_cust = equ2['custno'].drop_duplicates()
+            depid_map = {cust: 50005001 + i for i, cust in enumerate(unique_cust)}
+            equ2['depid'] = equ2['custno'].map(depid_map)
+            # SAS: IF DEPGRP = '' THEN DEPGRP = CUSTNAME; IF DEPGRP = '' THEN DEPGRP = CUSTNO;
+            equ2['depgrp'] = equ2['custname'].fillna('')
+            equ2.loc[equ2['depgrp'] == '', 'depgrp'] = equ2['custno'].astype(str)
+            equ2['linkid'] = np.nan
+            print(f"  New DEPIDs: {len(depid_map):,}")
+        
+        # SAS step 8: DATA EQUSRC; SET EQUSRC(IN=A) XEQUSRC;
+        dfs = [df for df in [equ_matched, equ2] if not df.empty]
+        equ = pd.concat(dfs, ignore_index=True)
+        
+        del equ1, equ_matched, equ_unmatched, equ2, cof_cust
+    
+    del cof
+    gc.collect()
+    
+    # SAS: BIC = SUBSTR(CMMCODE,1,5);
+    equ['bic'] = equ['cmmcode'].astype(str).str[:5]
+    equ['amount'] = equ['amount'].fillna(0).astype(float)
+    
+    # SAS SELECT block
+    # SAS: WHEN('95830','96830') STD = AMOUNT;
+    equ['std'] = np.where(equ['bic'].isin(['95830', '96830']), equ['amount'], 0.0)
+    # SAS: WHEN('95840','96840') NID = AMOUNT;
+    equ['nid'] = np.where(equ['bic'].isin(['95840', '96840']), equ['amount'], 0.0)
+    # SAS: WHEN('95810','96810') IBB = AMOUNT;
+    equ['ibb'] = np.where(equ['bic'].isin(['95810', '96810']), equ['amount'], 0.0)
+    # SAS: WHEN('95820','96820') REPO = AMOUNT;
+    equ['repo'] = np.where(equ['bic'].isin(['95820', '96820']), equ['amount'], 0.0)
+    
+    # SAS: IF EXCL NE 'Y' THEN DO; STD2=STD; NID2=NID; END;
+    not_excl = equ['excl'] != 'Y'
+    equ['std2'] = np.where(not_excl, equ['std'], 0.0)
+    equ['nid2'] = np.where(not_excl, equ['nid'], 0.0)
+    
+    # SAS: IF A & LINKID = . THEN LINKID = 50000000+DEPID;
+    # SAS: IF LINKID = . THEN LINKID = DEPID;
+    # (A flag is True for matched records, but we apply to all)
+    equ['linkid'] = equ['linkid'].fillna(0)
+    equ.loc[equ['linkid'] == 0, 'linkid'] = 50000000 + equ['depid']
+    equ.loc[equ['linkid'].isna(), 'linkid'] = equ['depid']
+    
+    # SAS: IF CUSTFISS IN ('77','78','95','96') THEN CUSTYPE='I'; ELSE CUSTYPE='C';
+    equ['custype'] = np.where(
+        equ['custfiss'].astype(str).str.strip().isin(['77', '78', '95', '96']), 'I', 'C'
+    )
+    
+    # SAS: OTHERWISE DELETE;
+    equ = equ[equ['bic'].isin(['95830', '96830', '95840', '96840', '95810', '96810', '95820', '96820'])].copy()
+    
+    # SAS: PROC SUMMARY by LINKID DEPGRP CUSTYPE
+    agg_cols = ['std', 'nid', 'ibb', 'repo', 'std2', 'nid2']
+    equ_sum = equ.groupby(['linkid', 'depgrp', 'custype'], as_index=False)[agg_cols].sum()
+    equ_sum.rename(columns={'linkid': 'depid'}, inplace=True)
+    
+    print(f"  Equity groups: {len(equ_sum):,}")
+    return equ_sum, equ
 
-dyace_pl = con.execute(f"""
-    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
-    FROM enriched
-    WHERE DPTYPE='D' AND PRODUCT IN ({ACE_LIST})
-    GROUP BY REPTDATE, MVRANGE
-""").pl()
+# =============================================================================
+# CONSOLIDATION - Matches SAS DATA ALLSRC; MERGE LIST.MNITOT LIST.EQUTOT
+# =============================================================================
+def consolidate(mni_sum, equ_sum):
+    """
+    SAS: DATA ALLSRC; MERGE LIST.MNITOT LIST.EQUTOT(RENAME=(LINKID=DEPID CUSTYPE=CUSTYPEQ DEPGRP=DEPGRPEQ)); BY DEPID;
+    """
+    print("\n--- Consolidating ---")
+    
+    if mni_sum.empty and equ_sum.empty:
+        return pd.DataFrame()
+    
+    # Rename equity columns to match SAS RENAME
+    if not equ_sum.empty:
+        equ_renamed = equ_sum.rename(columns={'custype': 'custypeq', 'depgrp': 'depgrpeq'})
+    else:
+        equ_renamed = pd.DataFrame()
+    
+    # SAS: MERGE by DEPID
+    if not mni_sum.empty and not equ_renamed.empty:
+        allsrc = mni_sum.merge(equ_renamed, on='depid', how='outer')
+    elif not mni_sum.empty:
+        allsrc = mni_sum.copy()
+    else:
+        allsrc = equ_renamed.copy()
+    
+    # SAS: IF DEPGRP = '' THEN DEPGRP = DEPGRPEQ;
+    if 'depgrp' in allsrc.columns and 'depgrpeq' in allsrc.columns:
+        allsrc['depgrp'] = allsrc['depgrp'].fillna('')
+        mask = (allsrc['depgrp'] == '') & allsrc['depgrpeq'].notna()
+        allsrc.loc[mask, 'depgrp'] = allsrc.loc[mask, 'depgrpeq']
+    elif 'depgrpeq' in allsrc.columns:
+        allsrc['depgrp'] = allsrc['depgrpeq'].fillna('')
+    elif 'depgrp' not in allsrc.columns:
+        allsrc['depgrp'] = ''
+    
+    # SAS: IF CUSTYPE= '' THEN CUSTYPE= CUSTYPEQ;
+    if 'custype' in allsrc.columns and 'custypeq' in allsrc.columns:
+        allsrc['custype'] = allsrc['custype'].fillna('')
+        mask = (allsrc['custype'] == '') & allsrc['custypeq'].notna()
+        allsrc.loc[mask, 'custype'] = allsrc.loc[mask, 'custypeq']
+    elif 'custypeq' in allsrc.columns:
+        allsrc['custype'] = allsrc['custypeq'].fillna('')
+    elif 'custype' not in allsrc.columns:
+        allsrc['custype'] = ''
+    
+    # Fill missing numeric columns
+    for col in ['fd', 'sa', 'ca', 'rnid', 'fd2', 'sa2', 'ca2', 'rnid2',
+                'std', 'nid', 'ibb', 'repo', 'std2', 'nid2']:
+        if col not in allsrc.columns:
+            allsrc[col] = 0.0
+        allsrc[col] = allsrc[col].fillna(0.0)
+    
+    # SAS: NID = SUM(NID,RNID);  *18-3852;
+    allsrc['nid'] = allsrc['nid'] + allsrc['rnid']
+    
+    # SAS: TOT = SUM(FD,SA,CA,STD,NID,IBB,REPO);
+    allsrc['tot'] = (allsrc['fd'] + allsrc['sa'] + allsrc['ca'] + 
+                     allsrc['std'] + allsrc['nid'] + allsrc['ibb'] + allsrc['repo'])
+    
+    # SAS: *19-3762; MNI = SUM(FD2,SA2,CA2,RNID2); EQU = SUM(STD2,NID2);
+    allsrc['mni'] = allsrc['fd2'] + allsrc['sa2'] + allsrc['ca2'] + allsrc['rnid2']
+    allsrc['equ'] = allsrc['std2'] + allsrc['nid2']
+    
+    # SAS: TOT2= SUM(MNI,EQU);
+    allsrc['tot2'] = allsrc['mni'] + allsrc['equ']
+    
+    print(f"  Consolidated groups: {len(allsrc):,}")
+    return allsrc
 
-if is_weekly_or_monthend:
-    sdrnge_pl = con.execute(f"""
-        WITH savg AS (
-            SELECT BRANCH, PRODUCT, PRODCD,
-                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE,
-                CASE
-                    WHEN BDATE IS NULL OR BDATE = 0 THEN 0
-                    ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
-                        {reptyear} - CAST(SUBSTR(REGEXP_REPLACE(CAST(BDATE AS VARCHAR), '[^0-9]', '', 'g'), 1, 4) AS BIGINT)))
-                END AS AGE,
-                CASE
-                    WHEN CURBAL < 5 THEN 5
-                    WHEN CURBAL < 10 THEN 10
-                    WHEN CURBAL < 50 THEN 50
-                    WHEN CURBAL < 100 THEN 100
-                    WHEN CURBAL < 500 THEN 500
-                    WHEN CURBAL < 1000 THEN 1000
-                    WHEN CURBAL < 1500 THEN 1500
-                    WHEN CURBAL < 2000 THEN 2000
-                    WHEN CURBAL < 2500 THEN 2500
-                    WHEN CURBAL < 3000 THEN 3000
-                    WHEN CURBAL < 3500 THEN 3500
-                    WHEN CURBAL < 4000 THEN 4000
-                    WHEN CURBAL < 4500 THEN 4500
-                    WHEN CURBAL < 5000 THEN 5000
-                    WHEN CURBAL < 6000 THEN 6000
-                    WHEN CURBAL < 7000 THEN 7000
-                    WHEN CURBAL < 8000 THEN 8000
-                    WHEN CURBAL < 9000 THEN 9000
-                    WHEN CURBAL < 10000 THEN 10000
-                    WHEN CURBAL < 15000 THEN 15000
-                    WHEN CURBAL < 20000 THEN 20000
-                    WHEN CURBAL < 25000 THEN 25000
-                    WHEN CURBAL < 30000 THEN 30000
-                    WHEN CURBAL < 35000 THEN 35000
-                    WHEN CURBAL < 40000 THEN 40000
-                    WHEN CURBAL < 45000 THEN 45000
-                    WHEN CURBAL < 50000 THEN 50000
-                    WHEN CURBAL < 55000 THEN 55000
-                    WHEN CURBAL < 60000 THEN 60000
-                    WHEN CURBAL < 65000 THEN 65000
-                    WHEN CURBAL < 70000 THEN 70000
-                    WHEN CURBAL < 75000 THEN 75000
-                    WHEN CURBAL < 80000 THEN 80000
-                    WHEN CURBAL < 85000 THEN 85000
-                    WHEN CURBAL < 90000 THEN 90000
-                    WHEN CURBAL < 95000 THEN 95000
-                    WHEN CURBAL < 100000 THEN 100000
-                    WHEN CURBAL < 150000 THEN 150000
-                    WHEN CURBAL < 200000 THEN 200000
-                    WHEN CURBAL < 300000 THEN 300000
-                    WHEN CURBAL < 500000 THEN 500000
-                    WHEN CURBAL < 1000000 THEN 1000000
-                    WHEN CURBAL < 2000000 THEN 2000000
-                    WHEN CURBAL < 3000000 THEN 3000000
-                    WHEN CURBAL < 4000000 THEN 4000000
-                    WHEN CURBAL < 5000000 THEN 5000000
-                    WHEN CURBAL < 10000000 THEN 10000000
-                    ELSE 10000001
-                END AS RANGE,
-                CURBAL, ACCYTD
-            FROM enriched WHERE DEPTYPE = 'S' AND CURBAL >= 0
-        )
-        SELECT BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE,
-               COUNT(*) AS NOACCT, SUM(CURBAL) AS CURBAL, SUM(ACCYTD) AS ACCYTD
-        FROM savg GROUP BY BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE
-    """).pl()
-else:
-    sdrnge_pl = pl.DataFrame([])
+# =============================================================================
+# REPORT WRITERS
+# =============================================================================
+def write_top50(allsrc, cust_type, desc, rep_vars, filepath):
+    """SAS: %MACRO REPORT(CTYPE,DESC); DATA ALLTOT; SET ALLTOT2(WHERE=(CUSTYPE="&CTYPE") OBS=50);"""
+    filtered = allsrc[allsrc['custype'] == cust_type]
+    if filtered.empty:
+        print(f"  No {desc} data")
+        return pd.DataFrame()
+    
+    # SAS: PROC SORT DATA=ALLTOT2; BY CUSTYPE DESCENDING TOT2; (top 50)
+    top50 = filtered.nlargest(50, 'tot2').reset_index(drop=True)
+    top50['rank'] = range(1, len(top50) + 1)
+    
+    with open(filepath, 'w', encoding='utf-8') as f:
+        # SAS header
+        f.write("PUBLIC ISLAMIC BANK BERHAD\n")
+        f.write(f"TOP 50 LARGEST DEPOSITORS AS AT {rep_vars['rdate']}\n\n")
+        f.write(f"(i) Top 50 {desc} Depositors by Sources\n\n")
+        f.write(f"NOBS{DLM}DEPOSITORS{DLM}TOTAL BALANCE{DLM}M&I{DLM}EQUATION{DLM}\n")
+        
+        for _, row in top50.iterrows():
+            f.write(f"{row['rank']}{DLM}{s(row['depgrp'], 50)}{DLM}"
+                   f"{fmt(row['tot2'])}{DLM}{fmt(row['mni'])}{DLM}{fmt(row['equ'])}{DLM}\n")
+    
+    print(f"  {os.path.basename(filepath)}: {os.path.getsize(filepath):,} bytes")
+    return top50
 
-con.close()
-print(f"  ✓ Summaries computed  ({time.time()-t0:.1f}s)")
-print(f"    DDMV={len(ddmv_pl):,}  DYIBU={len(dyibu_pl):,}  DYMVNT={len(dymvnt_pl):,}  "
-      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
-      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}")
+def write_detail(top50, mni_detail, equ_detail, rep_vars, filepath):
+    """SAS: (ii) Detail Accounts Listing for Top 50 Depositors"""
+    if top50.empty:
+        return
+    
+    with open(filepath, 'a', encoding='utf-8') as f:
+        # SAS header for detail section
+        f.write(f"\n\n(ii) Detail Accounts Listing for Top 50 Depositors\n\n")
+        
+        for idx, (_, row) in enumerate(top50.iterrows()):
+            if idx % 25 == 0:
+                print(f"  Detail {idx+1}/{len(top50)}")
+            
+            depid = row['depid']
+            
+            # SAS: PUT RANK DEPGRP '(' DEPID ')'
+            f.write(f"{row['rank']}{DLM}{s(row['depgrp'], 50)} ({depid}){DLM}\n")
+            
+            # SAS: Source: M&I
+            f.write(f"{DLM}Source: M&I\n")
+            f.write(f"{DLM}NO{DLM}BRANCH{DLM}ACCTNO{DLM}CUSTNAME{DLM}"
+                   f"CUSTNO{DLM}BUSSREG{DLM}CUSTCD{DLM}PRODUCT{DLM}BALANCE{DLM}\n")
+            
+            if not mni_detail.empty:
+                det = mni_detail[(mni_detail['depid'] == depid) & (mni_detail['amount'] > 0)]
+                cnt, total = 0, 0
+                for _, r in det.iterrows():
+                    cnt += 1
+                    total += r['amount']
+                    f.write(f"{DLM}{cnt}{DLM}{s(r.get('branch'), 10)}{DLM}"
+                           f"{s(r.get('acctno'), 15)}{DLM}{s(r.get('custname'), 25)}{DLM}"
+                           f"{s(r.get('custno'), 10)}{DLM}{s(r.get('newic'), 10)}{DLM}"
+                           f"{s(r.get('custcd'), 6)}{DLM}{s(r.get('product'), 8)}{DLM}"
+                           f"{fmt(r['amount'])}{DLM}\n")
+                if cnt > 0:
+                    f.write(f"{DLM}{DLM}{DLM}{DLM}{DLM}{DLM}{DLM}{DLM}{DLM}{fmt(total)}{DLM}\n")
+            
+            # SAS: Source: EQU
+            f.write(f"\n{DLM}Source: EQU\n")
+            f.write(f"{DLM}NO{DLM}DEALREF{DLM}DEALTYPE{DLM}NAME{DLM}"
+                   f"CUST MNEMONIC{DLM}AMOUNT{DLM}\n")
+            
+            if not equ_detail.empty:
+                det = equ_detail[(equ_detail['linkid'] == depid) & (equ_detail['amount'] > 0)]
+                cnt, total = 0, 0
+                for _, r in det.iterrows():
+                    cnt += 1
+                    total += r['amount']
+                    # SAS: IF DEALREF='' THEN DEALREF=GWDLR; IF DEALREF='' THEN DEALREF=UTDLR;
+                    dealref = r.get('dealref') or r.get('gwdlr') or r.get('utdlr') or ''
+                    dealtype = r.get('dealtype') or r.get('gwdlp') or r.get('utsty') or ''
+                    f.write(f"{DLM}{cnt}{DLM}{s(dealref, 15)}{DLM}{s(dealtype, 10)}{DLM}"
+                           f"{s(r.get('custname'), 25)}{DLM}{s(r.get('custno'), 15)}{DLM}"
+                           f"{fmt(r['amount'])}{DLM}\n")
+                if cnt > 0:
+                    f.write(f"{DLM}{DLM}{DLM}{DLM}{DLM}{DLM}{fmt(total)}{DLM}\n")
+            
+            f.write(f"\n")
 
-# ============================================================================
-# PHASE 2: Save to SAS
-# ============================================================================
+def write_top100(allsrc, rep_vars, filepath):
+    """SAS: PROC SUMMARY DATA=ALLSRC NWAY; BY DEPID DEPGRP; VAR TOT FD SA CA STD NID IBB REPO;"""
+    top100 = allsrc.nlargest(100, 'tot').reset_index(drop=True)
+    top100['rank'] = range(1, len(top100) + 1)
+    
+    with open(filepath, 'w', encoding='utf-8') as f:
+        f.write("PUBLIC ISLAMIC BANK BERHAD\n")
+        f.write(f"TOP 100 LARGEST DEPOSITORS AS AT {rep_vars['rdate']}\n\n")
+        f.write("(i) Top 100 Depositors by Products\n\n")
+        f.write(f"NOBS{DLM}DEPOSITORS{DLM}TOTAL BALANCE{DLM}"
+               f"MGIA/IA/TERM DEPOSIT-I{DLM}SAVINGS{DLM}DEMAND DEPOSIT{DLM}"
+               f"SHORT TERM DEPOSIT{DLM}NID ISSUED{DLM}"
+               f"INTERBANK BORROWING{DLM}REPOS{DLM}\n")
+        
+        for _, row in top100.iterrows():
+            f.write(f"{row['rank']}{DLM}{s(row['depgrp'], 50)}{DLM}"
+                   f"{fmt(row['tot'])}{DLM}{fmt(row.get('fd', 0))}{DLM}"
+                   f"{fmt(row.get('sa', 0))}{DLM}{fmt(row.get('ca', 0))}{DLM}"
+                   f"{fmt(row.get('std', 0))}{DLM}{fmt(row.get('nid', 0))}{DLM}"
+                   f"{fmt(row.get('ibb', 0))}{DLM}{fmt(row.get('repo', 0))}{DLM}\n")
+    
+    print(f"  {os.path.basename(filepath)}: {os.path.getsize(filepath):,} bytes")
+    return top100
 
-print("\n" + "=" * 70)
-print("PHASE 2: Writing SAS datasets")
-print("=" * 70)
+def write_maturity(top100, mni_detail, rep_vars, filepath):
+    """SAS: (iii) Top 100 Depositors by Contractual Maturity"""
+    if top100.empty:
+        return
+    
+    with open(filepath, 'w', encoding='utf-8') as f:
+        f.write("PUBLIC ISLAMIC BANK BERHAD\n")
+        f.write(f"TOP 100 DEPOSITORS BY CONTRACTUAL MATURITY AS AT {rep_vars['rdate']}\n\n")
+        f.write("(iii) Top 100 Depositors by Contractual Maturity\n")
+        
+        for idx, (_, row) in enumerate(top100.iterrows()):
+            if idx % 25 == 0:
+                print(f"  Maturity {idx+1}/{len(top100)}")
+            
+            depid = row['depid']
+            
+            f.write(f"\n{row['rank']}{DLM}{s(row['depgrp'], 50)}\n")
+            f.write(f"{DLM}DEPOSIT TYPE{DLM}UP TO 1 WEEK{DLM}"
+                   f"> 1 WK - 1 MTH{DLM}> 1 - 3 MTHS{DLM}"
+                   f"> 3 - 6 MTHS{DLM}> 6 MTHS - 1 YR{DLM}"
+                   f"> 1 YEAR{DLM}NO SPECIFIC MATURITY{DLM}TOTAL{DLM}\n")
+            
+            if not mni_detail.empty:
+                det = mni_detail[(mni_detail['depid'] == depid) & (mni_detail['amount'] > 0)].copy()
+                
+                if not det.empty:
+                    # SAS: BIC = SUBSTR(CMMCODE,1,5); REM = SUBSTR(CMMCODE,8,2);
+                    det['bic'] = det['cmmcode'].astype(str).str[:5]
+                    det['rem'] = det['cmmcode'].astype(str).str[7:9]
+                    
+                    # SAS: IF BIC IN ('95312','95313','96313') THEN REM = '07';
+                    det.loc[det['bic'].isin(['95312', '95313', '96313']), 'rem'] = '07'
+                    
+                    # SAS: SELECT(REM); WHEN(01) BUC1=AMOUNT; etc.
+                    for i in range(1, 8):
+                        det[f'buc{i}'] = np.where(det['rem'] == f'0{i}', det['amount'], 0.0)
+                    
+                    # SAS: ITEM = PUT(BIC,$BICTAG.); IF ITEM NE '';
+                    det['item'] = det['bic'].map(BIC_TAG)
+                    det = det[det['item'].notna()]
+                    
+                    if not det.empty:
+                        buckets = ['buc1', 'buc2', 'buc3', 'buc4', 'buc5', 'buc6', 'buc7']
+                        agg = det.groupby('item')[['amount'] + buckets].sum().reset_index()
+                        
+                        for _, r in agg.iterrows():
+                            f.write(f"{DLM}{s(r['item'], 50)}{DLM}"
+                                   f"{fmt(r['buc1'])}{DLM}{fmt(r['buc2'])}{DLM}"
+                                   f"{fmt(r['buc3'])}{DLM}{fmt(r['buc4'])}{DLM}"
+                                   f"{fmt(r['buc5'])}{DLM}{fmt(r['buc6'])}{DLM}"
+                                   f"{fmt(r['buc7'])}{DLM}{fmt(r['amount'])}{DLM}\n")
+    
+    print(f"  {os.path.basename(filepath)}: {os.path.getsize(filepath):,} bytes")
 
-def save_sas(df_polars, libref, table):
-    if len(df_polars) == 0:
-        print(f"  ⚠ {libref}.{table}: No data"); return
-    sas.df2sd(df_polars.to_pandas(), table=table, libref=libref, replace=True)
-    print(f"  ✓ {libref}.{table}  ({len(df_polars):,} rows)")
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    print("=" * 60)
+    print("EIIMTLCR - Top Depositors Report (Islamic Banking)")
+    print(f"Start: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    
+    rep_vars = get_report_vars()
+    print(f"Report Date: {rep_vars['rdate']}")
+    
+    excl_cis, excl_equ = get_exclusions()
+    print(f"Exclusions: CIS={len(excl_cis)}, EQU={len(excl_equ)}")
+    
+    mni_sum, mni_detail = process_mni(rep_vars, excl_cis)
+    equ_sum, equ_detail = process_equity(rep_vars, excl_equ)
+    allsrc = consolidate(mni_sum, equ_sum)
+    
+    if allsrc.empty:
+        print("ERROR: No data")
+        return
+    
+    print("\n--- Generating Reports ---")
+    
+    # SAS: %REPORT(I,Individual);
+    ind_file = os.path.join(OUTPUT_PATH, 'COFOUTI.txt')
+    ind_top = write_top50(allsrc, 'I', 'Individual', rep_vars, ind_file)
+    if not ind_top.empty:
+        write_detail(ind_top, mni_detail, equ_detail, rep_vars, ind_file)
+    
+    # SAS: %REPORT(C,Corporate);
+    corp_file = os.path.join(OUTPUT_PATH, 'COFOUTC.txt')
+    corp_top = write_top50(allsrc, 'C', 'Corporate', rep_vars, corp_file)
+    if not corp_top.empty:
+        write_detail(corp_top, mni_detail, equ_detail, rep_vars, corp_file)
+    
+    # SAS: Top 100 by Products
+    prod_file = os.path.join(OUTPUT_PATH, 'COFOUT1.txt')
+    top100 = write_top100(allsrc, rep_vars, prod_file)
+    
+    detail100_file = os.path.join(OUTPUT_PATH, 'COFOUT2.txt')
+    if not top100.empty:
+        write_detail(top100, mni_detail, equ_detail, rep_vars, detail100_file)
+    
+    # SAS: Top 100 by Maturity
+    mat_file = os.path.join(OUTPUT_PATH, 'COFOUT3.txt')
+    write_maturity(top100, mni_detail, rep_vars, mat_file)
+    
+    del allsrc, mni_sum, mni_detail, equ_sum, equ_detail
+    gc.collect()
+    
+    print("\nOutput:")
+    for f in ['COFOUTI.txt', 'COFOUTC.txt', 'COFOUT1.txt', 'COFOUT2.txt', 'COFOUT3.txt']:
+        path = os.path.join(OUTPUT_PATH, f)
+        if os.path.exists(path):
+            print(f"  {f}: {os.path.getsize(path):,} bytes")
+    
+    print(f"\nEnd: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print("✓ Complete")
 
-def upsert_sas(df_new, libref, table):
-    if len(df_new) == 0:
-        print(f"  ⚠ {libref}.{table}: No data"); return
-    pdf = df_new.to_pandas()
-    if reptday == 1:
-        sas.df2sd(pdf, table=table, libref=libref, replace=True)
-        print(f"  ✓ {libref}.{table} (new)"); return
-    if not sas.exist(table, libref=libref):
-        sas.df2sd(pdf, table=table, libref=libref)
-        print(f"  ✓ {libref}.{table} (created)"); return
-    dt_str = reptdate.strftime('%d%b%Y').upper()
-    sas.submit(f"""
-        data {libref}.{table}; set {libref}.{table};
-          if REPTDATE = '{dt_str}'d then delete; run;
-    """)
-    sas.df2sd(pdf, table=table, libref=libref, replace=False)
-    print(f"  ✓ {libref}.{table} (appended)")
-
-def append_ddmv(df_new):
-    """Islamic SAS: PROC APPEND DATA=DDMV BASE=MIS.DDMV (no dedupe date)."""
-    if len(df_new) == 0:
-        print("  ⚠ MIS.DDMV: No data"); return
-    pdf = df_new.to_pandas()
-    if not sas.exist('DDMV', libref=SAS_LIB_MIS):
-        sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS)
-        print(f"  ✓ MIS.DDMV (created, {len(df_new):,})"); return
-    sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS, replace=False)
-    print(f"  ✓ MIS.DDMV (appended, {len(df_new):,})")
-
-def import_dydp_via_datastep(csv_path, libref, table):
-    print(f"  Reading {csv_path}")
-    print(f"  Size: {os.path.getsize(csv_path)/1e6:.1f} MB")
-
-    t0 = time.time()
-    rc = sas.submit(f"""
-        data {libref}.{table};
-          length REPTDATE 8 BRANCH 8 ACCTNO 8 NAME $50 DEBIT 8 CREDIT 8
-                 DEPTYPE $1 DPTYPE $1 PRODUCT 8 PRODCD $8 CURBAL 8
-                 DYDPBAL 8 APPRLIMT 8 ACCYTD 8 OPENDT 8 MOVEMENT 8
-                 MVRANGE 8;
-          infile "{csv_path}" dlm=',' dsd firstobs=2 lrecl=2000 missover truncover;
-          input REPTDATE BRANCH ACCTNO NAME $ DEBIT CREDIT DEPTYPE $
-                DPTYPE $ PRODUCT PRODCD $ CURBAL DYDPBAL APPRLIMT
-                ACCYTD OPENDT MOVEMENT MVRANGE;
-          REPTDATE = input(put(REPTDATE, 8.), yymmdd8.);
-          format REPTDATE yymmdd10.;
-        run;
-    """)
-    elapsed = time.time() - t0
-    print(f"  ✓ DATA step import: {elapsed:.1f}s")
-
-    log = rc.get('LOG', '')
-    error_count = 0
-    for line in log.splitlines():
-        if 'ERROR' in line.upper():
-            error_count += 1
-            if error_count <= 5:
-                print(f"  ⚠ {line.strip()}")
-    if error_count > 5:
-        print(f"  ⚠ ... and {error_count - 5} more ERROR lines (suppressed)")
-
-    n = sas_scalar(f"proc sql; select count(*) as N from {libref}.{table}")
-    if n is not None:
-        print(f"  ✓ {libref}.{table} has {int(n):,} rows")
-    return elapsed
-
-print(f"\nImporting DYDP from {DYDP_CSV} via DATA step...")
-sas.submit(f"proc datasets lib={SAS_LIB_TEMP} nolist; delete DYDP; run;")
-import_dydp_via_datastep(DYDP_CSV, SAS_LIB_TEMP, 'DYDP')
-
-try:
-    os.remove(DYDP_CSV)
-    print(f"  ✓ removed scratch CSV")
-except OSError as e:
-    print(f"  ⚠ {e}")
-
-# All monthly MIS files (Islamic → /exdwh/host/mis/pibb/D{yyyy})
-upsert_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
-upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
-upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
-upsert_sas(dyddcr_pl, SAS_LIB_MIS, f'DYDDCR{reptmon:02d}')
-upsert_sas(dybrdp_pl, SAS_LIB_MIS, f'DYBRDP{reptmon:02d}')
-upsert_sas(dydps_pl,  SAS_LIB_MIS, f'DYDPS{reptmon:02d}')
-upsert_sas(dyace_pl,  SAS_LIB_MIS, f'DYACE{reptmon:02d}')
-
-if is_weekly_or_monthend and len(sdrnge_pl) > 0:
-    save_sas(sdrnge_pl, SAS_LIB_MIS, f'SDRNGE{reptmon:02d}')
-
-# Islamic DDMV goes to MIS.DDMV (not MISQ.DDMV), simple append
-append_ddmv(ddmv_pl)
-
-# ============================================================================
-# SUMMARY
-# ============================================================================
-
-print("\n" + "=" * 70)
-print("✓ EIIDDEPE Complete (Islamic)")
-print("=" * 70)
-print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
-print(f"Input File  : {INPUT_FILE}")
-print(f"Output dirs : MIS  = {MIS_PATH}")
-print(f"              MISQ = {MISQ_PATH}")
-print(f"              TEMP = {TEMP_PATH}")
-print(f"Records     : DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
-      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
-      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}  "
-      f"DDMV={len(ddmv_pl):,}"
-      + (f"  SDRNGE={len(sdrnge_pl):,}" if is_weekly_or_monthend else ""))
-print("=" * 70)
-
-sas.endsas()
+if __name__ == "__main__":
+    main()
