@@ -2,10 +2,10 @@ import polars as pl
 from datetime import datetime, timedelta
 import sys
 import os
-import re
+import saspy
 
-# Constants - FIXED PATH to match your actual output directory
-GLFILE_TXT = '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDNLGL/DAILY_NLF_{reptyear}{reptmon}{reptday}'  # Adjust this path
+# Constants
+GLFILE_TXT = '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDNLGL/DAILY_NLF_{reptyear}{reptmon}{reptday}'
 STORE_DIR = '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIBDNLGL/'
 
 # Use yesterday's date
@@ -13,421 +13,293 @@ reptdate = datetime.now() - timedelta(days=1)
 reptyear = reptdate.strftime('%Y')
 reptmon = reptdate.strftime('%m')
 reptday = reptdate.strftime('%d')
-rdate = reptdate.strftime('%d%m%y')
+
+# Initialize SAS session (ensure your config is set up)
+try:
+    sas = saspy.SASsession(cfgname='default')  # Adjust cfgname if needed
+except Exception as e:
+    print(f"Failed to connect to SAS: {e}")
+    sys.exit(1)
+
 
 def read_gl_text_file(filepath):
-    """Read GL text file with proper parsing"""
-    
+    """Read GL text file with fixed-position parsing matching SAS."""
     with open(filepath, 'r') as f:
-        lines = [line.rstrip('\n') for line in f.readlines() if line.strip()]
-    
-    print(f"Total lines: {len(lines)}")
-    
-    # Parse each line
-    data = []
-    header_date = None
-    
-    for line in lines:
-        # Skip empty lines
-        if not line.strip():
-            continue
-        
-        # Check if this is the header line (8 digits followed by spaces)
-        stripped = line.strip()
-        if stripped.isdigit() and len(stripped) == 8:
-            header_date = stripped
-            print(f"Header date found: {header_date}")
-            continue
-        
-        # Extract GLITEM (positions 0-8)
-        glitem = line[0:8].strip() if len(line) > 8 else ''
-        
-        # Skip if GLITEM is empty or just spaces
-        if not glitem or glitem.isspace():
-            continue
-        
-        # Extract DATE (positions 20-28)
-        date = line[20:28].strip() if len(line) > 28 else ''
-        
-        # Extract BALANCE (positions 45-60)
-        balance_str = line[45:60].strip() if len(line) > 60 else ''
-        
-        # Check for sign at the end
-        sign = line[-1] if len(line) > 0 else ''
-        
-        # Clean balance string
-        balance_str = balance_str.replace(',', '')
-        
-        # Convert to float
-        try:
-            balance = float(balance_str) if balance_str else 0.0
-        except ValueError:
-            balance = 0.0
-        
-        # Apply sign
-        if sign == '-':
-            balance = -balance
-        
-        # Get date from header
-        if header_date:
-            yy = header_date[0:2]
-            mm = header_date[2:4]
-            dd = header_date[4:6]
-        else:
-            yy = reptyear[2:4]
-            mm = reptmon
-            dd = reptday
-        
-        # Only include if GLITEM looks valid (not just numbers that look like dates)
-        if glitem and glitem != '08':
-            data.append({
-                'YY': yy,
-                'MM': mm,
-                'DD': dd,
-                'GLITEM': glitem,
-                'DATE': date,
-                'BALANCE': balance,
-                'SIGN': sign
-            })
-    
-    if data:
-        df = pl.DataFrame(data)
-        return df
-    else:
+        raw = [ln.rstrip('\n') for ln in f]
+
+    if not raw:
         return None
 
-def match_glitem(file_glitem, condition_glitem):
-    """Try to match file GLITEM with condition GLITEM using flexible matching"""
-    if not file_glitem or not condition_glitem:
-        return False
-    
-    # Clean both
-    file_clean = file_glitem.strip()
-    cond_clean = condition_glitem.strip()
-    
-    # Direct match
-    if file_clean == cond_clean:
-        return True
-    
-    # Check if file is a prefix of condition (for truncated values)
-    if cond_clean.startswith(file_clean):
-        return True
-    
-    # Check if condition is a prefix of file (for extra characters)
-    if file_clean.startswith(cond_clean):
-        return True
-    
-    # Handle '1F' prefix vs 'F' prefix
-    if file_clean.startswith('1F') and cond_clean.startswith('F'):
-        # Remove prefix from both
-        file_no_prefix = file_clean[2:]  # Remove '1F'
-        cond_no_prefix = cond_clean[1:]   # Remove 'F'
-        if file_no_prefix == cond_no_prefix:
-            return True
-        if cond_no_prefix.startswith(file_no_prefix):
-            return True
-        if file_no_prefix.startswith(cond_no_prefix):
-            return True
-    
-    # Handle '1F' prefix vs no prefix in condition
-    if file_clean.startswith('1F'):
-        file_no_prefix = file_clean[2:]  # Remove '1F'
-        if file_no_prefix == cond_clean:
-            return True
-        if cond_clean.startswith(file_no_prefix):
-            return True
-        if file_no_prefix.startswith(cond_clean):
-            return True
-    
-    # Handle 'NL' suffix variations
-    if file_clean.endswith('NL') and not cond_clean.endswith('NL'):
-        file_no_suffix = file_clean[:-2]  # Remove 'NL'
-        if file_no_suffix == cond_clean:
-            return True
-        if cond_clean.startswith(file_no_suffix):
-            return True
-        if file_no_suffix.startswith(cond_clean):
-            return True
-    
-    # Check if the last 5-6 characters match (for partial matches)
-    if len(file_clean) >= 5 and len(cond_clean) >= 5:
-        file_suffix = file_clean[-5:]
-        cond_suffix = cond_clean[-5:]
-        if file_suffix == cond_suffix:
-            return True
-    
-    return False
+    # Header = first record (SAS: OBS=1)
+    header = raw[0]
+    yy = header[0:4].strip()
+    mm = header[4:6].strip()
+    dd = header[6:8].strip()
+
+    data = []
+    for line in raw[1:]:
+        if not line.strip():
+            continue
+
+        # Fixed columns per SAS @ positions (converted to 0-based)
+        glitem = line[1:16].strip()
+        datex = line[20:28].strip()
+        bal_str = line[44:61].strip()
+        sign = line[61:62].strip()
+
+        if not glitem:
+            continue
+
+        # COMMA17.2 parsing
+        bal_str = bal_str.replace(',', '').strip()
+        try:
+            balance = float(bal_str) if bal_str else 0.0
+        except ValueError:
+            balance = 0.0
+
+        if sign == '-':
+            balance = -balance
+
+        data.append({
+            'YY': yy, 'MM': mm, 'DD': dd,
+            'GLITEM': glitem,
+            'DATEX': datex,
+            'BALANCE': balance,
+            'SIGN': sign
+        })
+
+    return pl.DataFrame(data) if data else None
+
 
 def process_gl_data(df_gl, suffix):
-    """Process GL data for a given suffix (P1 or P2)"""
-    
+    """Process GL data for P1 or P2, strictly following SAS rules."""
     print(f"\nProcessing {suffix}...")
-    print(f"DataFrame shape: {df_gl.shape}")
-    
-    # Define GLITEM mappings for P1 and P2
+
+    # Define rules based on SAS code: (ITEM_CODE, [GLITEMs], TARGET_FIELD)
+    # TARGET_FIELD: which variable gets the balance (WEEK, LAST, or TOTAL)
     if suffix == 'P1':
-        glitem_mappings = [
-            ('F142630C', 'B1.12'),
-            ('42699', 'B1.14'),
-            ('44111', 'A1.18'),
-            ('F147100', 'A1.18'),
-            ('F249299K', 'A1.20'),
-            ('49120', 'A1.20'),
-            ('42199', 'A1.20'),
-            ('49120NLF', 'A1.20'),
-            ('42190', 'A1.20'),
-            ('F144611FXSDC', 'B1.18'),
-            ('F147600', 'B1.18'),
-            ('F143110VCB', 'A2.21'),
-            ('F143110VFBI', 'A2.21'),
-            ('F143120ODNVB', 'A2.21'),
-            ('F143120ODNIB', 'A2.21'),
-            ('F143620FNFBI', 'B2.21'),
-            ('F133110ODVIB', 'A2.01'),
-            ('F13312002CB', 'A2.01'),
-            ('F132121BBNM', 'A2.01'),
-            ('37070', 'A2.08'),
-            ('F137610FXSH', 'B2.08'),
-            ('F137650FXCDS', 'B2.08'),
-            ('F133620FNFBI', 'B2.01')
+        rules = [
+            ('B1.12', ['F142630C'], 'TOTAL'),
+            ('B1.14', ['42699'], 'WEEK'),
+            ('A1.18', ['44111', 'F147100'], 'LAST'),
+            ('A1.20', ['F249299K', '49120', '42199', '49120NLF', '42190'], 'WEEK'),
+            ('B1.18', ['F144611FXSDC', 'F147600'], 'LAST'),
+            ('A2.21', ['F143110VCB', 'F143110VFBI', 'F143120ODNVB', 'F143120ODNIB'], 'WEEK'),
+            ('B2.21', ['F143620FNFBI'], 'WEEK'),
+            ('A2.01', ['F133110ODVIB', 'F13312002CB', 'F132121BBNM'], 'WEEK'),
+            ('A2.08', ['37070'], 'WEEK'),
+            ('B2.08', ['F137610FXSH', 'F137650FXCDS'], 'WEEK'),
+            ('B2.01', ['F133620FNFBI'], 'WEEK'),
         ]
     else:  # P2
-        glitem_mappings = [
-            ('F142630C', 'B1.12'),
-            ('42699', 'B1.14'),
-            ('44111', 'A1.18'),
-            ('F147100', 'A1.18'),
-            ('F147600', 'B1.18'),
-            ('F144611FXSDC', 'B1.18'),
-            ('F249299K', 'A1.20'),
-            ('49120', 'A1.20'),
-            ('42199', 'A1.20'),
-            ('49120NLF', 'A1.20'),
-            ('F143110VCB', 'A2.21'),
-            ('F143110VFBI', 'A2.21'),
-            ('F143120ODNVB', 'A2.21'),
-            ('F143120ODNIB', 'A2.21'),
-            ('F143620FNFBI', 'B2.21'),
-            ('F133110ODVIB', 'A2.01'),
-            ('F13312002CB', 'A2.01'),
-            ('F132121BBNM', 'A2.01'),
-            ('37070', 'A2.08'),
-            ('F137610FXSH', 'B2.08'),
-            ('F137650FXCDS', 'B2.08'),
-            ('F133620FNFBI', 'B2.01')
+        rules = [
+            ('B1.12', ['F142630C'], 'TOTAL'),
+            ('B1.14', ['42699'], 'WEEK'),
+            ('A1.18', ['44111', 'F147100'], 'LAST'),
+            ('A1.20', ['F249299K', '49120', '42199', '49120NLF'], 'WEEK'),  # No 42190
+            ('B1.18', ['F147600', 'F144611FXSDC'], 'LAST'),
+            ('A2.21', ['F143110VCB', 'F143110VFBI', 'F143120ODNVB', 'F143120ODNIB'], 'WEEK'),
+            ('B2.21', ['F143620FNFBI'], 'WEEK'),
+            ('A2.01', ['F133110ODVIB', 'F13312002CB', 'F132121BBNM'], 'WEEK'),
+            ('A2.08', ['37070'], 'WEEK'),
+            ('B2.08', ['F137610FXSH', 'F137650FXCDS'], 'WEEK'),
+            ('B2.01', ['F133620FNFBI'], 'WEEK'),
         ]
-    
-    # Get unique GLITEMs from the file
-    file_glitems = df_gl['GLITEM'].unique().to_list()
-    print(f"\nUnique GLITEMs in file ({len(file_glitems)}):")
-    for glitem in sorted(file_glitems)[:20]:
-        print(f"  {glitem}")
-    if len(file_glitems) > 20:
-        print(f"  ... and {len(file_glitems) - 20} more")
-    
-    # Create a mapping from file GLITEM to condition GLITEM
-    mapping = {}
-    for file_glitem in file_glitems:
-        for cond_glitem, item_code in glitem_mappings:
-            if match_glitem(file_glitem, cond_glitem):
-                mapping[file_glitem] = (cond_glitem, item_code)
-                print(f"Matched: '{file_glitem}' -> '{cond_glitem}' ({item_code})")
-                break
-    
-    if not mapping:
-        print(f"No matches found for {suffix}")
-        return None, None, None, None, None
-    
-    # Process each matched GLITEM
+
+    # Build a lookup: GLITEM -> (ITEM_CODE, TARGET_FIELD)
+    lookup = {}
+    for item_code, glitems, target in rules:
+        for g in glitems:
+            lookup[g] = (item_code, target)
+
     rows = []
-    for file_glitem, (cond_glitem, item_code) in mapping.items():
-        filtered = df_gl.filter(pl.col('GLITEM') == file_glitem)
-        if len(filtered) > 0:
-            balance = filtered['BALANCE'].sum()
-            
-            # Determine which fields get the balance based on item code
-            week = 0
-            month = 0
-            last = 0
-            total = 0
-            
-            if item_code.startswith('B') and item_code not in ['B1.12', 'B1.14']:
+    # Iterate over unique GLITEMs present in the file
+    for glitem in df_gl['GLITEM'].unique().to_list():
+        if glitem in lookup:
+            item_code, target = lookup[glitem]
+            # Sum balance for this GLITEM
+            balance = df_gl.filter(pl.col('GLITEM') == glitem)['BALANCE'].sum()
+
+            # Initialize fields
+            week = month = qtr = halfyr = year = last = total = 0.0
+
+            if target == 'WEEK':
                 week = balance
-                month = balance
-            elif item_code in ['B1.12', 'B1.14']:
+            elif target == 'LAST':
                 last = balance
-            elif item_code.startswith('A'):
+            elif target == 'TOTAL':
                 total = balance
-            
+            # Note: SAS has one case (A1.20 in P1) with "BALANCE = BALANCE" which is redundant.
+            # The above captures the effective assignment.
+
+            # SAS computes BALANCE = SUM(WEEK, MONTH, QTR, HALFYR, YEAR, LAST, TOTAL)
+            # Since only one is populated, BALANCE equals that value.
+            bal_calc = sum([week, month, qtr, halfyr, year, last, total])
+
             rows.append({
                 'ITEM': item_code,
-                'BALANCE': balance,
                 'WEEK': week,
                 'MONTH': month,
-                'QTR': 0,
-                'HALFYR': 0,
-                'YEAR': 0,
+                'QTR': qtr,
+                'HALFYR': halfyr,
+                'YEAR': year,
                 'LAST': last,
-                'TOTAL': total
+                'TOTAL': total,
+                'BALANCE': bal_calc
             })
-    
+
     if not rows:
-        print(f"No data found for {suffix}")
-        return None, None, None, None, None
-    
+        print(f"No data matched for {suffix}")
+        return None
+
     glfilep = pl.DataFrame(rows)
-    print(f"Created DataFrame with {len(rows)} rows for {suffix}")
-    
-    # Group by ITEM and aggregate
+
+    # Group by ITEM to aggregate (though SAS does this too via PROC SUMMARY)
     glfilep = glfilep.group_by('ITEM').agg([
-        pl.col('WEEK').sum().alias('WEEK'),
-        pl.col('MONTH').sum().alias('MONTH'),
-        pl.col('QTR').sum().alias('QTR'),
-        pl.col('HALFYR').sum().alias('HALFYR'),
-        pl.col('YEAR').sum().alias('YEAR'),
-        pl.col('LAST').sum().alias('LAST'),
-        pl.col('TOTAL').sum().alias('TOTAL'),
-        pl.col('BALANCE').sum().alias('BALANCE')
+        pl.col('WEEK').sum(),
+        pl.col('MONTH').sum(),
+        pl.col('QTR').sum(),
+        pl.col('HALFYR').sum(),
+        pl.col('YEAR').sum(),
+        pl.col('LAST').sum(),
+        pl.col('TOTAL').sum(),
+        pl.col('BALANCE').sum()
     ])
-    
-    # Convert to thousands
+
+    # Rounding: SAS ROUND(x, 1000.) / 1000  ->  round to 3 decimals, NO division by 1000.
+    # Actually SAS: ROUND(x, 1000.) means round to nearest 1000, then divide by 1000.
+    # Wait, ROUND(x, 1000.) rounds to the nearest 1000 (e.g., 1234 -> 1000).
+    # Then / 1000 -> 1. So it's rounding to thousands.
+    # Let's re-read: ROUND(x, 1000.)/1000. Yes, it rounds to the nearest 1000, then divides.
+    # This is equivalent to (x / 1000).round(0) * 1000 / 1000? No.
+    # Actually, ROUND(1234, 1000) = 1000. 1000/1000 = 1.
+    # ROUND(1500, 1000) = 2000. 2000/1000 = 2.
+    # So it's rounding to the nearest integer after dividing by 1000? No, it's rounding to nearest 1000.
+    # To replicate in Python: round(x / 1000) * 1000 / 1000 = round(x / 1000).
+    # But SAS ROUND(x, 1000.) is round to nearest multiple of 1000.
+    # So the result is (x rounded to nearest 1000) / 1000 = round(x / 1000, 0)? Not exactly.
+    # Example: x=1400. ROUND(1400, 1000) = 1000. 1000/1000 = 1.
+    # round(1400/1000) = round(1.4) = 1. OK.
+    # x=1600. ROUND(1600, 1000) = 2000. 2000/1000 = 2.
+    # round(1600/1000) = round(1.6) = 2. OK.
+    # So it's equivalent to round(x / 1000).
+    # But the user said "ROUND(x, 1000.)/1000" which is rounding to nearest thousand, then dividing by 1000.
+    # That yields values in thousands.
+    # The previous code used (x / 1000).round(3), which is wrong.
+    # Correct: (x / 1000).round(0) or just round(x / 1000).
+
     glfilep = glfilep.with_columns([
-        (pl.col('WEEK') / 1000).round(3).alias('WEEK'),
-        (pl.col('MONTH') / 1000).round(3).alias('MONTH'),
-        (pl.col('QTR') / 1000).round(3).alias('QTR'),
-        (pl.col('HALFYR') / 1000).round(3).alias('HALFYR'),
-        (pl.col('YEAR') / 1000).round(3).alias('YEAR'),
-        (pl.col('LAST') / 1000).round(3).alias('LAST'),
-        (pl.col('TOTAL') / 1000).round(3).alias('TOTAL'),
-        (pl.col('BALANCE') / 1000).round(3).alias('BALANCE')
+        (pl.col('WEEK') / 1000).round(0).alias('WEEK'),
+        (pl.col('MONTH') / 1000).round(0).alias('MONTH'),
+        (pl.col('QTR') / 1000).round(0).alias('QTR'),
+        (pl.col('HALFYR') / 1000).round(0).alias('HALFYR'),
+        (pl.col('YEAR') / 1000).round(0).alias('YEAR'),
+        (pl.col('LAST') / 1000).round(0).alias('LAST'),
+        (pl.col('TOTAL') / 1000).round(0).alias('TOTAL'),
+        (pl.col('BALANCE') / 1000).round(0).alias('BALANCE')
     ])
-    
-    print(f"\nProcessed data for {suffix}:")
-    print(glfilep)
-    
-    # Split into categories
-    glrmp = glfilep.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1).eq('1'))
-    glfxp = glfilep.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1).eq('1') & ~pl.col('ITEM').is_in(['B1.12', 'B1.14']))
-    glrmfxp = glfilep.filter(pl.col('ITEM').is_in(['B1.12', 'B1.14']))
-    glutrmp = glfilep.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1).eq('2'))
-    glutfxp = glfilep.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1).eq('2'))
-    
-    # Save files - ensure directory exists
-    os.makedirs(STORE_DIR, exist_ok=True)
-    print(f"\nSaving files to: {STORE_DIR}")
-    
-    timestamp = f"{reptyear}{reptmon}{reptday}"
-    
-    # Save each dataset
-    datasets = [
-        (glrmp, f'GLRM{suffix}{timestamp}'),
-        (glfxp, f'GLFX{suffix}{timestamp}'),
-        (glrmfxp, f'GLRMFX{suffix}{timestamp}'),
-        (glutrmp, f'GLUTRM{suffix}{timestamp}'),
-        (glutfxp, f'GLUTFX{suffix}{timestamp}')
-    ]
-    
-    saved_files = []
-    for df, name in datasets:
-        if len(df) > 0:
-            # Save as parquet
-            parquet_file = os.path.join(STORE_DIR, f'{name}.parquet')
-            df.write_parquet(parquet_file)
-            print(f"✓ Saved: {parquet_file}")
-            saved_files.append(parquet_file)
-            
-            # Print sample
-            print(f"\n{name}:")
-            print(df)
-    
-    if saved_files:
-        print(f"\n✓ Successfully saved {len(saved_files)} parquet files to {STORE_DIR}")
-    else:
-        print(f"\n⚠ No files were saved to {STORE_DIR}")
-    
-    return glrmp, glfxp, glrmfxp, glutrmp, glutfxp
+
+    print(f"Processed {len(glfilep)} aggregated items for {suffix}")
+    return glfilep
+
+
+def save_to_sas(df_pl, name, libref='STORE'):
+    """Convert Polars to Pandas and write to SAS via saspy."""
+    if df_pl is None or len(df_pl) == 0:
+        print(f"Skipping {name}: empty dataset")
+        return
+
+    # saspy requires Pandas DataFrame
+    df_pd = df_pl.to_pandas()
+
+    try:
+        # df2sd writes to SAS; it overwrites if dataset exists (matching SAS DATA step behavior)
+        result = sas.df2sd(df_pd, table=name, libref=libref)
+        print(f"✓ Written to {libref}.{name}")
+        return result
+    except Exception as e:
+        print(f"✗ Failed to write {libref}.{name}: {e}")
+
 
 def main():
-    """Main execution function"""
-    
-    # Ensure store directory exists
-    os.makedirs(STORE_DIR, exist_ok=True)
-    
-    print("="*60)
+    print("=" * 60)
     print("GL FILE PROCESSING STARTED")
-    print("="*60)
+    print("=" * 60)
     print(f"Processing date: {reptdate.strftime('%Y-%m-%d')}")
-    print(f"Store directory: {STORE_DIR}")
-    print(f"Input file: {GLFILE_TXT}")
-    print("="*60)
-    
-    # Check if input file exists
-    if not os.path.exists(GLFILE_TXT):
-        print(f"\nERROR: Input file not found: {GLFILE_TXT}")
-        print("Please check the file path and try again.")
-        sys.exit(77)
-    
-    # Read GL text file
-    print("\nReading GL text file...")
-    df_gl = read_gl_text_file(GLFILE_TXT)
-    
-    if df_gl is None:
-        print(f"ERROR: Could not read {GLFILE_TXT}")
-        sys.exit(77)
-    
-    print(f"\nSuccessfully read {df_gl.height} rows")
-    print(f"Columns: {df_gl.columns}")
-    print(f"\nData sample:")
-    print(df_gl.head(10))
-    
-    # Show unique GLITEMs
-    print(f"\nUnique GLITEMs in file ({df_gl['GLITEM'].n_unique()}):")
-    for glitem in sorted(df_gl['GLITEM'].unique().to_list())[:30]:
-        print(f"  {glitem}")
-    if df_gl['GLITEM'].n_unique() > 30:
-        print(f"  ... and {df_gl['GLITEM'].n_unique() - 30} more")
-    
-    # Process P1
-    print("\n" + "="*60)
-    print("Processing GL P1...")
-    print("="*60)
-    results_p1 = process_gl_data(df_gl, 'P1')
-    
-    # Process P2
-    print("\n" + "="*60)
-    print("Processing GL P2...")
-    print("="*60)
-    results_p2 = process_gl_data(df_gl, 'P2')
-    
-    print("\n" + "="*60)
-    print("PROCESSING COMPLETE!")
-    print("="*60)
-    print(f"\nOutput files saved to: {STORE_DIR}")
-    
-    # List all created parquet files
-    if os.path.exists(STORE_DIR):
-        parquet_files = [f for f in os.listdir(STORE_DIR) if f.endswith('.parquet')]
-        if parquet_files:
-            print(f"\n✓ {len(parquet_files)} parquet files created:")
-            for f in sorted(parquet_files):
-                file_path = os.path.join(STORE_DIR, f)
-                file_size = os.path.getsize(file_path)
-                print(f"  • {f} ({file_size:,} bytes)")
-        else:
-            print("\n⚠ No parquet files found in the output directory.")
-            print(f"  Please check if the directory {STORE_DIR} is writable.")
-    
-    print("\n" + "="*60)
 
-# Main execution
+    # Format file path with date
+    filepath = GLFILE_TXT.format(reptyear=reptyear, reptmon=reptmon, reptday=reptday)
+
+    if not os.path.exists(filepath):
+        print(f"\nERROR: Input file not found: {filepath}")
+        sys.exit(77)
+
+    # Read data
+    print("\nReading GL text file...")
+    df_gl = read_gl_text_file(filepath)
+
+    if df_gl is None:
+        print(f"ERROR: Could not read {filepath}")
+        sys.exit(77)
+
+    print(f"Read {df_gl.height} rows")
+
+    timestamp = f"{reptyear}{reptmon}{reptday}"
+
+    # Process P1
+    df_p1 = process_gl_data(df_gl, 'P1')
+    if df_p1 is not None:
+        # Split into categories (matching SAS output logic)
+        # A1.x -> GLRMP1
+        # B1.x except B1.12/B1.14 -> GLFXP1
+        # B1.12/B1.14 -> GLRMFXP1
+        # A2.x -> GLUTRMP1
+        # B2.x -> GLUTFXP1
+
+        glrmp1 = df_p1.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1) == '1')
+        glfxp1 = df_p1.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1) == '1' & ~pl.col('ITEM').is_in(['B1.12', 'B1.14']))
+        glrmfxp1 = df_p1.filter(pl.col('ITEM').is_in(['B1.12', 'B1.14']))
+        glutrmp1 = df_p1.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1) == '2')
+        glutfxp1 = df_p1.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1) == '2')
+
+        save_to_sas(glrmp1, f'GLRMP1{timestamp}')
+        save_to_sas(glfxp1, f'GLFXP1{timestamp}')
+        save_to_sas(glrmfxp1, f'GLRMFXP1{timestamp}')
+        save_to_sas(glutrmp1, f'GLUTRMP1{timestamp}')
+        save_to_sas(glutfxp1, f'GLUTFXP1{timestamp}')
+
+    # Process P2
+    df_p2 = process_gl_data(df_gl, 'P2')
+    if df_p2 is not None:
+        glrmp2 = df_p2.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1) == '1')
+        glfxp2 = df_p2.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1) == '1' & ~pl.col('ITEM').is_in(['B1.12', 'B1.14']))
+        glrmfxp2 = df_p2.filter(pl.col('ITEM').is_in(['B1.12', 'B1.14']))
+        glutrmp2 = df_p2.filter(pl.col('ITEM').str.starts_with('A') & pl.col('ITEM').str.slice(1, 1) == '2')
+        glutfxp2 = df_p2.filter(pl.col('ITEM').str.starts_with('B') & pl.col('ITEM').str.slice(1, 1) == '2')
+
+        save_to_sas(glrmp2, f'GLRMP2{timestamp}')
+        save_to_sas(glfxp2, f'GLFXP2{timestamp}')
+        save_to_sas(glrmfxp2, f'GLRMFXP2{timestamp}')
+        save_to_sas(glutrmp2, f'GLUTRMP2{timestamp}')
+        save_to_sas(glutfxp2, f'GLUTFXP2{timestamp}')
+
+    print("\n" + "=" * 60)
+    print("PROCESSING COMPLETE!")
+    print("=" * 60)
+
+
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n\nProcessing interrupted by user")
+        print("\nInterrupted by user")
         sys.exit(1)
     except Exception as e:
-        print(f"\n\nERROR: {e}")
+        print(f"\nERROR: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
+    finally:
+        # Optional: close SAS session
+        # sas.endsas()
+        pass
