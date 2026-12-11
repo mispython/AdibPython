@@ -1,46 +1,155 @@
-SAS Connection established. Subprocess id is 512881
+DATA REPTDATE;
+  SET DEPOSIT.REPTDATE;
+  CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
+  CALL SYMPUT('REPTMON',PUT(MONTH(REPTDATE),Z2.));
+  CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
+  CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
 
-============================================================
-ISLAMIC GL PROCESSING STARTED (EIIDNLGL)
-============================================================
-Processing date: 2026-12-10
-Assigning STORE libref -> /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIDNLGL
-Input file: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIDNLGL/IDAILY_NLF_20261210
+DATA _NULL_;
+  INFILE GLFILE OBS=1;
+  INPUT @007 DD    2.
+        @005 MM    2.
+        @001 YY    4.;
+  REPTDATE=MDY(MM,DD,YY);
+  CALL SYMPUT('GL', PUT(REPTDATE,DDMMYY8.));
+RUN;
+%MACRO PROCESS;
+  %IF "&GL"="&RDATE" %THEN %DO;
 
-Reading GL text file...
-Read 24 rows
-GL Date from file: 10/12/26
-REPT Date:         10/12/26
+DATA GLFILEP1;
+    INFILE GLFILE;
+    INPUT @002 GLITEM     $15.
+          @021 DATEX      $8.
+          @045 BALANCE    COMMA17.2
+          @062 SIGN       $1.;
+    DATE = INPUT(DATEX,DDMMYY8.);
+    IF SIGN = '-' THEN BALANCE = BALANCE *(-1);
+    IF GLITEM IN ('49120','49120NLF') THEN DO;
+       ITEM = 'A1.20';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('F143120ODNCB','F143120ODNIB') THEN DO;
+       ITEM = 'A2.21';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('F13312002CB','F132121BBNM') THEN DO;
+       ITEM = 'A2.01';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('37070') THEN DO;
+       ITEM = 'A2.08';
+       WEEK = BALANCE;
+    END;
+   BALANCE = SUM(WEEK,MONTH,QTR,HALFYR,YEAR,LAST,TOTAL);
+   IF ITEM = ' ' THEN DELETE;
+RUN;
+PROC SUMMARY DATA=GLFILEP1 NWAY;
+CLASS ITEM;
+VAR WEEK MONTH QTR HALFYR YEAR LAST BALANCE;
+OUTPUT OUT=GLFILEP1 SUM=;
+RUN;
+DATA STORE.GLRMP1&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLFXP1&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLUTRMP1&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLUTFXP1&REPTYEAR&REPTMON&REPTDAY;
+   SET GLFILEP1;
+   WEEK    = ROUND(WEEK,1000.)/1000;
+   MONTH   = ROUND(MONTH,1000.)/1000;
+   QTR     = ROUND(QTR,1000.)/1000;
+   HALFYR  = ROUND(HALFYR,1000.)/1000;
+   YEAR    = ROUND(YEAR,1000.)/1000;
+   LAST    = ROUND(LAST,1000.)/1000;
+   BALANCE = ROUND(BALANCE,1000.)/1000;
+   IF SUBSTR(ITEM,1,1) = 'A' THEN DO;
+      IF SUBSTR(ITEM,2,1) = '1' THEN OUTPUT
+         STORE.GLRMP1&REPTYEAR&REPTMON&REPTDAY;
+      IF SUBSTR(ITEM,2,1) = '2' THEN OUTPUT
+         STORE.GLUTRMP1&REPTYEAR&REPTMON&REPTDAY;
+   END;
+   ELSE DO;
+      IF SUBSTR(ITEM,2,1) = '1' THEN OUTPUT
+         STORE.GLFXP1&REPTYEAR&REPTMON&REPTDAY;
+      IF SUBSTR(ITEM,2,1) = '2' THEN OUTPUT
+         STORE.GLUTFXP1&REPTYEAR&REPTMON&REPTDAY;
+   END;
 
-============================================================
-Processing Islamic P1
-============================================================
+PROC PRINT DATA=STORE.GLRMP1&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLFXP1&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLUTRMP1&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLUTFXP1&REPTYEAR&REPTMON&REPTDAY;
 
-Processing P1...
-Processed 3 aggregated items for P1
-✓ Written to STORE.glrmp120261210  (1 rows)
-Skipping STORE.glfxp120261210: empty dataset
-✓ Written to STORE.glutrmp120261210  (2 rows)
-Skipping STORE.glutfxp120261210: empty dataset
+DATA GLFILEP2;
+    INFILE GLFILE;
+    INPUT @002 GLITEM     $15.
+          @021 DATEX      $8.
+          @045 BALANCE    COMMA17.2
+          @062 SIGN       $1.;
+    DATE = INPUT(DATEX,DDMMYY8.);
+    IF SIGN = '-' THEN BALANCE = BALANCE *(-1);
+    IF GLITEM IN ('49120','49120NLF') THEN DO;
+       ITEM = 'A1.20';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('F143120ODNCB','F143120ODNIB') THEN DO;
+       ITEM = 'A2.14';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('F13312002CB','F132121BBNM') THEN DO;
+       ITEM = 'A2.01';
+       WEEK = BALANCE;
+    END;
+    IF GLITEM IN ('37070') THEN DO;
+       ITEM = 'A2.08';
+       WEEK = BALANCE;
+    END;
+   BALANCE = SUM(WEEK,MONTH,QTR,HALFYR,YEAR,LAST,TOTAL);
+   IF ITEM = ' ' THEN DELETE;
+RUN;
+PROC SUMMARY DATA=GLFILEP2 NWAY;
+CLASS ITEM;
+VAR WEEK MONTH QTR HALFYR YEAR LAST BALANCE;
+OUTPUT OUT=GLFILEP2 SUM=;
+RUN;
+DATA STORE.GLRMP2&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLFXP2&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLUTRMP2&REPTYEAR&REPTMON&REPTDAY
+     STORE.GLUTFXP2&REPTYEAR&REPTMON&REPTDAY;
+   SET GLFILEP2;
+   WEEK    = ROUND(WEEK,1000.)/1000;
+   MONTH   = ROUND(MONTH,1000.)/1000;
+   QTR     = ROUND(QTR,1000.)/1000;
+   HALFYR  = ROUND(HALFYR,1000.)/1000;
+   YEAR    = ROUND(YEAR,1000.)/1000;
+   LAST    = ROUND(LAST,1000.)/1000;
+   BALANCE = ROUND(BALANCE,1000.)/1000;
+   IF SUBSTR(ITEM,1,1) = 'A' THEN DO;
+      IF SUBSTR(ITEM,2,1) = '1' THEN OUTPUT
+         STORE.GLRMP2&REPTYEAR&REPTMON&REPTDAY;
+      IF SUBSTR(ITEM,2,1) = '2' THEN OUTPUT
+         STORE.GLUTRMP2&REPTYEAR&REPTMON&REPTDAY;
+   END;
+   ELSE DO;
+      IF SUBSTR(ITEM,2,1) = '1' THEN OUTPUT
+         STORE.GLFXP2&REPTYEAR&REPTMON&REPTDAY;
+      IF SUBSTR(ITEM,2,1) = '2' THEN OUTPUT
+         STORE.GLUTFXP2&REPTYEAR&REPTMON&REPTDAY;
+   END;
 
-============================================================
-Processing Islamic P2
-============================================================
 
-Processing P2...
-Processed 3 aggregated items for P2
-✓ Written to STORE.glrmp220261210  (1 rows)
-Skipping STORE.glfxp220261210: empty dataset
-✓ Written to STORE.glutrmp220261210  (2 rows)
-Skipping STORE.glutfxp220261210: empty dataset
-
-4 .sas7bdat file(s) in /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIDNLGL:
-  • glrmp120261210.sas7bdat  (131,072 bytes)
-  • glrmp220261210.sas7bdat  (131,072 bytes)
-  • glutrmp120261210.sas7bdat  (131,072 bytes)
-  • glutrmp220261210.sas7bdat  (131,072 bytes)
-
-============================================================
-ISLAMIC PROCESSING COMPLETE!
-============================================================
-SAS Connection terminated. Subprocess id was 512881
+PROC PRINT DATA=STORE.GLRMP2&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLFXP2&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLUTRMP2&REPTYEAR&REPTMON&REPTDAY;
+PROC PRINT DATA=STORE.GLUTFXP2&REPTYEAR&REPTMON&REPTDAY;
+  %END;
+%ELSE %DO;
+        %IF "&GL" NE "&RDATE" %THEN
+            %PUT THE GLIFLE EXTRACTION IS NOT DATED &RDATE;
+        %DO;
+           DATA A;
+              ABORT 77;
+        %END;
+  %END;
+%MEND;
+%PROCESS;
+/*
+//
