@@ -1,11 +1,9 @@
-Which of the following documents are required to be submitted to Branch Operational & Credit Support, PIBB for any maintenance of maximum profit for PIBB review and concurrence? (PIBB/BS/26/002 dated 15 January 2026)
+What should branches do to ensure that there is no double disbursement of Takaful contribution financed by the Bank under Straight Through Process (STP)? (PIBB/BS/26/012 dated 12 March 2026)
 
-i. Original Letter of Offer
+i. Check and verify if the STP via eLDS status is successful or not.
 
-ii. Letter of Renewal (if any)
+ii. Check and verify the STP payment transaction (crediting) via '3270 DP Inquire Trace Transaction' screen and/or 'DP Today's Online Trans Inquiry' screen.
 
-iii. Asset Purchase Agreement
+iii. Treat all the STP for Takaful disbursement financed by the Bank is successful.
 
-iv. Asset Sale Agreement
-
-V. Print out of BDS Overdraft Processing Data Change
+iv. Perform Loan Balancing to check and verify whether any outage in the Loan Control and Miscellaneous Control
