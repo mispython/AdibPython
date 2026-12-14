@@ -1,37 +1,55 @@
 # -*- coding: utf-8 -*-
 """
-EIBDFALE.py  -  flat file (direct read) -> DYIBU summaries -> SAS
+EIBDFALE.py  -  flat file (direct read) -> DYIBU summaries -> SAS (permanent library)
 
 Usage:
-    python EIBDFALE.py                    # report date = yesterday
-    python EIBDFALE.py --date 20261109    # explicit report date
-    python EIBDFALE.py --workers 16       # override worker count
+    python -u EIBDFALE.py                      # report date = yesterday
+    python -u EIBDFALE.py --date 20261109      # explicit report date
+    python -u EIBDFALE.py --workers 4          # override worker count
+    python -u EIBDFALE.py --date 20261109 --limit 40
+                                               # TEST: read only first 40 chunks (~6.8 GB),
+                                               # print throughput + summaries, NOTHING is written
 
 Requires: polars>=1.25, numpy, pandas, pyreadstat, saspy
 """
 import os
+import time
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, date
 from pathlib import Path
+from functools import partial
 
 import numpy as np
 import polars as pl
 import pyreadstat
 import saspy
 
+# always flush so progress shows up even under nohup / pipes
+print = partial(print, flush=True)
+
 # =============================================================
 # CONFIGURATION
 # =============================================================
 FLATFILE_PATTERN = "/stgsrcsys/host/holding/DPDARPGS_FB_{ymd}"   # <-- set to your real flat file name
-INPUT_DYIBU_DIR  = "/stgsrcsys/host/uat/maa/python/input"        # existing dyibu*MM.sas7bdat
-OUTPUT_LIBREF    = "WORK"                                         # e.g. MIS if saspy can see it
+INPUT_DYIBU_DIR  = "/stgsrcsys/host/uat/maa/python/input"        # existing dyibu*MM.sas7bdat (history)
+OUTPUT_DIR       = "/stgsrcsys/host/uat/maa/python/output"       # <-- final .sas7bdat files go here
+OUTPUT_LIBREF    = "MIS"                                          # SAS libref assigned to OUTPUT_DIR
 
 # ---- flat file layout ----
 LRECL          = 1693
 OPENIND_EBCDIC = True        # True if the file was binary-transferred from the mainframe (text still EBCDIC)
-CHUNK_RECORDS  = 100_000     # ~170 MB per chunk per worker (sequential read, then filtered immediately)
-WORKERS        = min(os.cpu_count() or 4, 16)
+CHUNK_RECORDS  = 100_000     # ~170 MB per chunk per worker
+
+
+def _cpu_count() -> int:
+    try:
+        return len(os.sched_getaffinity(0))      # respects container / cgroup CPU limits
+    except AttributeError:
+        return os.cpu_count() or 4
+
+
+WORKERS = min(_cpu_count(), 8)
 
 SAS_EPOCH = date(1960, 1, 1)
 D_04SEP04, D_15APR06 = 20040904, 20060415
@@ -75,18 +93,16 @@ def _process_chunk(args):
     """
     Worker: read records [start, start+n) sequentially, then filter in stages so that
     only the few matching rows are ever decoded in full.
-    Returns (records_read, dict_of_arrays).
+    Returns (records_read, dict_of_arrays_or_None).
     """
     path, start, n = args
     a = np.fromfile(path, dtype=np.uint8, count=n * LRECL,
                     offset=start * LRECL).reshape(n, LRECL)
 
     # Stage 1: header filter  (@3 BANKNO PD2, @24 REPTNO PD3, @27 FMTCODE PD2)
-    m = (_pd(a[:, 2:4]) == 33)
-    idx = np.flatnonzero(m)
+    idx = np.flatnonzero(_pd(a[:, 2:4]) == 33)
     if idx.size:
-        reptno = _pd(a[idx, 23:26])
-        idx = idx[reptno == 4001]
+        idx = idx[_pd(a[idx, 23:26]) == 4001]
     if idx.size:
         fmt = _pd(a[idx, 26:28])
         idx = idx[(fmt == 1) | (fmt == 2)]
@@ -123,7 +139,7 @@ def _process_chunk(args):
                "INTPLAN": ip, "LMATDT": lmatdt}
 
 
-def build_fd(flatfile: str, reptdate: date, workers: int) -> pl.DataFrame:
+def build_fd(flatfile: str, reptdate: date, workers: int, limit=None) -> pl.DataFrame:
     if not Path(flatfile).is_file():
         raise SystemExit(f"ERROR: flat file not found: {flatfile}")
 
@@ -137,11 +153,15 @@ def build_fd(flatfile: str, reptdate: date, workers: int) -> pl.DataFrame:
     if size % LRECL:
         print(f"WARNING: file size is not a multiple of LRECL={LRECL}; "
               f"{size % LRECL} trailing bytes ignored (RDW/newline bytes in file?).")
-    print(f"Reading {flatfile}: {nrec:,} records, {workers} workers")
 
     tasks = [(flatfile, s, min(CHUNK_RECORDS, nrec - s))
              for s in range(0, nrec, CHUNK_RECORDS)]
+    if limit:
+        tasks = tasks[:limit]
+    print(f"Reading {flatfile}: {nrec:,} records total, {len(tasks)} chunks to process, "
+          f"{workers} workers")
 
+    t0 = time.time()
     parts, done_in, done_out = [], 0, 0
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for k, (n_in, res) in enumerate(ex.map(_process_chunk, tasks, chunksize=1), 1):
@@ -149,8 +169,12 @@ def build_fd(flatfile: str, reptdate: date, workers: int) -> pl.DataFrame:
             if res is not None:
                 parts.append(res)
                 done_out += len(res["BRANCH"])
-            if k % 50 == 0 or k == len(tasks):
-                print(f"  {k}/{len(tasks)} chunks | read {done_in:,} | kept {done_out:,}")
+            if k % 10 == 0 or k == len(tasks):
+                el = max(time.time() - t0, 1e-9)
+                mbps = done_in * LRECL / 1e6 / el
+                eta = (len(tasks) - k) * el / k
+                print(f"  {k}/{len(tasks)} chunks | read {done_in:,} | kept {done_out:,} "
+                      f"| {mbps:,.0f} MB/s | {el:,.0f}s elapsed | ETA {eta:,.0f}s")
 
     if not parts:
         raise SystemExit("ERROR: no rows matched. Check LRECL / layout / OPENIND_EBCDIC.")
@@ -235,7 +259,7 @@ def save_via_saspy(sas, df, table):
     sas.df2sd(pdf, table=table, libref=OUTPUT_LIBREF)
     sas.submit(f"proc datasets lib={OUTPUT_LIBREF} nolist; "
                f"modify {table}; format REPTDATE mmddyy10.; run; quit;")
-    print(f"Wrote {table} -> {OUTPUT_LIBREF}.{table} ({len(pdf)} rows)")
+    print(f"Wrote {table} -> {OUTPUT_DIR}/{table.lower()}.sas7bdat ({len(pdf)} rows)")
 
 
 # =============================================================
@@ -245,6 +269,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", help="Report date YYYYMMDD (default: yesterday)")
     ap.add_argument("--workers", type=int, default=WORKERS, help="Parallel reader processes")
+    ap.add_argument("--limit", type=int,
+                    help="TEST MODE: only process first N chunks; prints summaries, writes nothing")
     args = ap.parse_args()
 
     reptdate = (datetime.strptime(args.date, "%Y%m%d").date() if args.date
@@ -254,16 +280,28 @@ def main():
 
     flatfile = FLATFILE_PATTERN.format(ymd=ymd)
     print(f"Report date: {reptdate}")
+    T0 = time.time()
 
     # STEP A: read flat file directly and build FD
-    fd = build_fd(flatfile, reptdate, args.workers)
-    print(f"FD (filtered accounts): {len(fd):,} rows")
+    fd = build_fd(flatfile, reptdate, args.workers, limit=args.limit)
+    print(f"FD (filtered accounts): {len(fd):,} rows  [{time.time() - T0:,.0f}s]")
 
     # STEP B: summaries
     results = build_all(fd, reptdate)
+    print(f"Summaries built  [{time.time() - T0:,.0f}s]")
+
+    if args.limit:
+        for name, df in results.items():
+            print(f"{name}: {len(df)} rows")
+        print("TEST MODE (--limit): nothing written. Remove --limit for the full run.")
+        return
 
     # STEP C: merge with monthly history and write
+    print("Starting SAS session ...")
     sas = saspy.SASsession()
+    print(f"SAS session ready  [{time.time() - T0:,.0f}s]")
+    Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+    sas.saslib(OUTPUT_LIBREF, path=OUTPUT_DIR)
     try:
         for name, new_df in results.items():
             existing = None if reptday == "01" else load_existing(name, reptmon)
@@ -271,7 +309,7 @@ def main():
                            f"{name}{reptmon}")
     finally:
         sas.endsas()
-    print("Done.")
+    print(f"Done.  total {time.time() - T0:,.0f}s")
 
 
 if __name__ == "__main__":
