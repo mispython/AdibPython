@@ -1,9 +1,9 @@
-Does the Investment Account Holder (IAH) need to execute the Terms and Conditions Form for Term Investment Account-i? (PIBB/PDD/26/001 dated 05 January 2026)
+Investment Account Holders can perform a partial withdrawal on the Term Investment-i certificates. (PIBB/PDD/26/001 dated 05 January 2026)
 
 
-Yes
+True
 
 
-No
+False
 
 
