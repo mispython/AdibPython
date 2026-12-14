@@ -1,9 +1,1 @@
-What should branches do to uplift suspended CLF-i facilities in urgent cases? (PIBB/BS/26/016 dated 08 April 2026)
-
-i. Manually uplift the suspension once approval is obtained from Branch Manager.
-
-ii. Send the request for upliftment to PIBB Head Office using the Manual Upliftment Form.
-
-iii. Complete the CLF-i Renewal Checklist via eReview.
-
-iv. Tell customers that there is a service charge imposed to uplift the suspension
+PIBB is using the AITAB HP-i Asset Certificates as the underlying asset for BAE financing facilities. The certificates are auto tagged in the eBAE system upon acceptance of the financing in the eLDS. Branches need to print the AITAB HP-i Asset Certificates from the eBAE system in the eLDS and attach the certificates with the Asset Sale Agreement (ASA). (PIBB/BS/26/008 dated 04 March 2026)
