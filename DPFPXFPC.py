@@ -1,1 +1,1 @@
-PIBB is using the AITAB HP-i Asset Certificates as the underlying asset for BAE financing facilities. The certificates are auto tagged in the eBAE system upon acceptance of the financing in the eLDS. Branches need to print the AITAB HP-i Asset Certificates from the eBAE system in the eLDS and attach the certificates with the Asset Sale Agreement (ASA). (PIBB/BS/26/008 dated 04 March 2026)
+In the event the AITAB HP-i Assets certificates cannot be printed due to system error, how would branches print the copies? (PIBB/BS/26/008 dated 04 March 2026)
