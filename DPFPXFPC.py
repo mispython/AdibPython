@@ -1,1 +1,1 @@
-In the event the AITAB HP-i Assets certificates cannot be printed due to system error, how would branches print the copies? (PIBB/BS/26/008 dated 04 March 2026)
+The BAE Master Facility Agreement has been revised to take into effect the Fair Treatment of Financial Consumers (FTFC). (PIBB/BS/26/010 dated 05 March 2026)
