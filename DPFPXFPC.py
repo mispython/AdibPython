@@ -1,231 +1,607 @@
-*******************************************************
-* Job:      EIBDDEPE                                  *
-* Location: /sas/pythonITD/mis/Job                    *
-*                                                     *
-* Modified: Wednesday, December 16, 2026, 10:43:03 AM *
-*******************************************************
-Program start : 2026/12/16 10:44:06
+"""
+EIBDDEPE - Daily Deposit Position Extract
+DuckDB does everything; SAS gets small summaries via SASPy,
+plus DYDP via DATA step + INFILE.
 
-1	"""
-2	import duckdb
-3	import polars as pl
-4	import saspy
-5	from datetime import datetime, timedelta
-6	import os
-7	import re
-8	import time
-9	import warnings
-10	import PBBDPFMT
-11	import PBBLNFMT
-12	warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
-13	INPUT_ROOT = '/host_pq/dp/parquet'
-14	MIS_PATH_BASE  = '/exdwh/host/mis'
-15	MISQ_PATH      = '/host_pq/mis/input/depe'
-16	TEMP_PATH      = '/host_pq/mis/input/depe'
-17	SAS_LIB_MIS  = 'MIS'
-18	SAS_LIB_MISQ = 'MISQ'
-19	SAS_LIB_TEMP = 'TEMP'
-20	ACE_PRODUCTS = sorted(PBBDPFMT.ACE)
-21	EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
-22	AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
-23	def parse_date(val):
-24	def days_in_month(year, month):
-25	def build_input_path(reptdate):
-26	def find_latest_partition(root):
-27	def sas_scalar(sql):
-28	probe_path = find_latest_partition(INPUT_ROOT)
-29	    if not os.path.isdir(root):
-30	    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
-31	    for y in years:
-32	        ydir = os.path.join(root, y)
-33	        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
-34	        for m in months:
-35	            mdir = os.path.join(ydir, m)
-36	            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
-37	            for d in days:
-38	                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
-39	                if os.path.isfile(fpath):
-40	                    return fpath
-41	if probe_path is None:
-42	print(f"\nProbing input: {probe_path}")
+Input: Hive-partitioned Parquet at
+       /host_pq/dp/parquet/year={YYYY}/month={MM}/day={DD}/DPTRBLGS.parquet
 
-Probing input: /host_pq/dp/parquet/year=2026/month=12/day=15/DPTRBLGS.parquet
-43	_con = duckdb.connect()
-44	_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
-45	_con.close()
-46	reptdate = None
-47	if 'TBDATE' in _rd.columns and len(_rd) > 0:
-48	    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
-49	    if not val: return None
-50	    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
-51	    if len(s) >= 8:
-52	        try: return datetime.strptime(s[:8], '%Y%m%d').date()
-53	        except: pass
-54	    return None
-55	if not reptdate:
-56	    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
-57	    if m:
-58	        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
-59	if not reptdate:
-60	reptyear = reptdate.year
-61	MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'
-62	DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
-63	for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
-64	    os.makedirs(p, exist_ok=True)
-65	INPUT_FILE = build_input_path(reptdate)
-66	    return (f"{INPUT_ROOT}/year={reptdate.year}"
-67	            f"/month={reptdate.month:02d}"
-68	            f"/day={reptdate.day:02d}"
-69	if not os.path.isfile(INPUT_FILE):
-70	reptmon, reptday = reptdate.month, reptdate.day
-71	nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
-72	reptdat3 = reptdate - timedelta(days=31)
-73	mth = days_in_month(reptyear, reptmon)
-74	    if month == 2: return 29 if year % 4 == 0 else 28
-75	    elif month in [4, 6, 9, 11]: return 30
-76	    else: return 31
-77	is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
-78	print(f"  Input file: {INPUT_FILE}")
-  Input file: /host_pq/dp/parquet/year=2026/month=12/day=15/DPTRBLGS.parquet
-79	print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
-  Report date: 15/12/2026
-80	print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
-  Week: 2  Weekly/Month-end: True
-81	print(f"  MIS_PATH  : {MIS_PATH}")
-  MIS_PATH  : /exdwh/host/mis/D2026
-82	print(f"  MISQ_PATH : {MISQ_PATH}")
-  MISQ_PATH : /host_pq/mis/input/depe
-83	print(f"  TEMP_PATH : {TEMP_PATH}")
-  TEMP_PATH : /host_pq/mis/input/depe
-84	print(f"  DDMV dedupe target (REPTDATE - 31): {reptdat3.strftime('%d/%m/%Y')}")
-  DDMV dedupe target (REPTDATE - 31): 14/11/2026
-85	print("\nConnecting to SAS...")
+Output:
+  MIS_PATH  = /exdwh/host/mis/D{yyyy}    (monthly MIS files, per-year)
+  MISQ_PATH = /host_pq/mis/input/depe    (DDMV rolling 31-day)
+  TEMP_PATH = /host_pq/mis/input/depe    (DYDP work file)
+"""
 
-Connecting to SAS...
-86	sas = saspy.SASsession(cfgname='default')
-SAS Connection established. Subprocess id is 3567317
+import duckdb
+import polars as pl
+import saspy
+from datetime import datetime, timedelta
+import os
+import re
+import time
+import warnings
 
-87	print("SAS session ready")
-SAS session ready
-88	sas.submit("""
-89	for lib, path in [(SAS_LIB_MIS, MIS_PATH),
-90	                  (SAS_LIB_MISQ, MISQ_PATH),
-91	                  (SAS_LIB_TEMP, TEMP_PATH)]:
-92	    sas.saslib(lib, engine=f'"{path}"')
+import PBBDPFMT
+import PBBLNFMT
 
-31   
-32   libname MIS "/exdwh/host/mis/D2026"  ;
-NOTE: Libref MIS was successfully assigned as follows: 
-      Engine:        V9 
-      Physical Name: /exdwh/host/mis/D2026
-33   
-93	    print(f"  libname {lib:<5} -> {path}")
-  libname MIS   -> /exdwh/host/mis/D2026
+warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
 
-35   
-36   libname MISQ "/host_pq/mis/input/depe"  ;
-NOTE: Libref MISQ was successfully assigned as follows: 
-      Engine:        V9 
-      Physical Name: /host_pq/mis/input/depe
-37   
-  libname MISQ  -> /host_pq/mis/input/depe
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
 
-39   
-40   libname TEMP "/host_pq/mis/input/depe"  ;
-NOTE: Libref TEMP refers to the same physical library as MISQ.
-NOTE: Libref TEMP was successfully assigned as follows: 
-      Engine:        V9 
-      Physical Name: /host_pq/mis/input/depe
-41   
-  libname TEMP  -> /host_pq/mis/input/depe
-94	rc = sas.submit("""
-95	tbl = rc.get('TABLE')
-96	if tbl is not None and len(tbl) > 0:
-97	def _rules_to_pairs(format_name, library):
-98	SAPROD_DF  = pl.DataFrame(_rules_to_pairs('SAPROD',  PBBDPFMT),
-99	    rules = library.FORMATS[format_name]['rules']
-100	    return [(lo, label) for lo, hi, *_rest, label, _opts in rules
-101	            if isinstance(lo, int) and isinstance(hi, int) and lo == hi]
-102	                          schema={'PRODUCT': pl.Int64, 'SAPROD':  pl.String}, orient='row')
-103	CAPROD_DF  = pl.DataFrame(_rules_to_pairs('CAPROD',  PBBDPFMT),
-104	                          schema={'PRODUCT': pl.Int64, 'CAPROD':  pl.String}, orient='row')
-105	FDPRODD_DF = pl.DataFrame(_rules_to_pairs('FDPRODD', PBBDPFMT),
-106	                          schema={'PRODUCT': pl.Int64, 'FDPRODD': pl.String}, orient='row')
-107	ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
-108	                          schema={'PRODUCT': pl.Int64, 'ODPROD':  pl.String}, orient='row')
-109	print("\n" + "=" * 70)
+INPUT_ROOT = '/host_pq/dp/parquet'
 
-======================================================================
-110	print("PHASE 1: DuckDB reads and enriches")
-PHASE 1: DuckDB reads and enriches
-111	print("=" * 70)
-======================================================================
-112	t0 = time.time()
-113	con = duckdb.connect()
-114	con.execute("PRAGMA threads=8;")
-115	con.execute("PRAGMA memory_limit='8GB';")
-116	con.execute(f"PRAGMA temp_directory='{TEMP_PATH}';")
-117	con.register('saprod_lkp',  SAPROD_DF.to_arrow())
-118	con.register('caprod_lkp',  CAPROD_DF.to_arrow())
-119	con.register('fdprodd_lkp', FDPRODD_DF.to_arrow())
-120	con.register('odprod_lkp',  ODPROD_DF.to_arrow())
-121	ACE_LIST = ','.join(str(p) for p in ACE_PRODUCTS)
-122	enrich_sql = f"""
-123	        DATE '{reptdate.isoformat()}' AS REPTDATE,
-124	    FROM read_parquet('{INPUT_FILE}')
-125	        CASE WHEN OPEN_YEAR = {reptyear} AND CLOSEDT = 0 THEN 1 ELSE 0 END AS ACCYTD
-126	            WHEN PRODUCT IN ({ACE_LIST}) THEN
-127	con.execute(enrich_sql)
-128	print(f"  Enriched table created  ({time.time()-t0:.1f}s)")
-  Enriched table created  (10.8s)
-129	print("\n" + "=" * 70)
+MIS_PATH_BASE  = '/exdwh/host/mis'
+MISQ_PATH      = '/host_pq/mis/input/depe'
+TEMP_PATH      = '/host_pq/mis/input/depe'
 
-======================================================================
-130	print("PHASE 1A: Export DYDP to CSV via DuckDB")
-PHASE 1A: Export DYDP to CSV via DuckDB
-131	print("=" * 70)
-======================================================================
-132	t0 = time.time()
-133	con.execute(f"""
-134	) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
-135	print(f"  OK CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
-  OK CSV: /host_pq/mis/input/depe/DYDP_import.csv  (9.9s, 841.5 MB)
-136	print("\n" + "=" * 70)
+SAS_LIB_MIS  = 'MIS'
+SAS_LIB_MISQ = 'MISQ'
+SAS_LIB_TEMP = 'TEMP'
 
-======================================================================
-137	print("PHASE 1B: Summary aggregates in DuckDB")
-PHASE 1B: Summary aggregates in DuckDB
-138	print("=" * 70)
-======================================================================
-139	t0 = time.time()
-140	ddmv_pl = con.execute("""
-141	dyposn_pl = con.execute(f"""
-142	    SELECT DATE '{reptdate.isoformat()}' AS REPTDATE,
-143	        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACESA,
-144	        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACECA,
-145	dyibu_pl = con.execute("""
-146	dymvnt_pl = con.execute(f"""
-147	              (ABS(MOVEMENT) >= 100000 AND PRODUCT IN ({ACE_LIST}))
-148	dybrdp_pl = con.execute("""
-149	dyddcr_pl = con.execute(f"""
-150	          AND PRODUCT NOT IN ({ACE_LIST})
-151	dydps_pl = con.execute(f"""
-152	    WHERE DPTYPE='S' AND PRODUCT NOT IN ({ACE_LIST}) AND PRODCD='42120'
-153	dyace_pl = con.execute(f"""
-154	    WHERE DPTYPE='D' AND PRODUCT IN ({ACE_LIST})
-155	if is_weekly_or_monthend:
-156	    sdrnge_pl = con.execute(f"""
-157	                    ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
-158	                        {reptyear} - CAST(SUBSTR(REGEXP_REPLACE(CAST(BDATE AS VARCHAR), '[^0-9]', '', 'g'), 1, 4) AS BIGINT)))
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBDDEPE.py", line 440, in <module>
+ACE_PRODUCTS = sorted(PBBDPFMT.ACE)
+EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
+AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
+
+# ============================================================================
+# HELPERS
+# ============================================================================
+
+def parse_date(val):
+    if not val: return None
+    s = re.sub(r'[^0-9]', '', str(int(val)) if isinstance(val, (int, float)) else str(val))
+    if len(s) >= 8:
+        try: return datetime.strptime(s[:8], '%Y%m%d').date()
+        except: pass
+    return None
+
+def days_in_month(year, month):
+    if month == 2: return 29 if year % 4 == 0 else 28
+    elif month in [4, 6, 9, 11]: return 30
+    else: return 31
+
+def build_input_path(reptdate):
+    return (f"{INPUT_ROOT}/year={reptdate.year}"
+            f"/month={reptdate.month:02d}"
+            f"/day={reptdate.day:02d}"
+            f"/DPTRBLGS.parquet")
+
+def find_latest_partition(root):
+    if not os.path.isdir(root):
+        return None
+    years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
+    for y in years:
+        ydir = os.path.join(root, y)
+        months = sorted([d for d in os.listdir(ydir) if d.startswith('month=')], reverse=True)
+        for m in months:
+            mdir = os.path.join(ydir, m)
+            days = sorted([d for d in os.listdir(mdir) if d.startswith('day=')], reverse=True)
+            for d in days:
+                fpath = os.path.join(mdir, d, 'DPTRBLGS.parquet')
+                if os.path.isfile(fpath):
+                    return fpath
+    return None
+
+def sas_scalar(sql):
+    rc = sas.submit(sql.rstrip(';') + '; quit;')
+    tbl = rc.get('TABLE')
+    if tbl is not None and len(tbl) > 0:
+        return tbl.iloc[0, 0]
+    return None
+
+# ============================================================================
+# DETERMINE REPORT DATE
+# ============================================================================
+
+probe_path = find_latest_partition(INPUT_ROOT)
+if probe_path is None:
+    probe_path = build_input_path(datetime.now().date())
+    if not os.path.isfile(probe_path):
+        raise FileNotFoundError(f"No DPTRBLGS.parquet found under {INPUT_ROOT}")
+
+print(f"\nProbing input: {probe_path}")
+_con = duckdb.connect()
+_rd = _con.execute(f"SELECT TBDATE FROM read_parquet('{probe_path}') LIMIT 1").pl()
+_con.close()
+
+reptdate = None
+if 'TBDATE' in _rd.columns and len(_rd) > 0:
+    reptdate = parse_date(_rd.select('TBDATE').row(0)[0])
+
+if not reptdate:
+    m = re.search(r'year=(\d+)/month=(\d+)/day=(\d+)', probe_path)
+    if m:
+        reptdate = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+if not reptdate:
+    reptdate = datetime.now().date()
+
+reptyear = reptdate.year
+MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'
+DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
+
+for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
+    os.makedirs(p, exist_ok=True)
+
+INPUT_FILE = build_input_path(reptdate)
+if not os.path.isfile(INPUT_FILE):
+    raise FileNotFoundError(f"Input not found: {INPUT_FILE}")
+
+reptmon, reptday = reptdate.month, reptdate.day
+nowk = str((reptday - 1) // 8 + 1) if reptday <= 24 else '4'
+reptdat3 = reptdate - timedelta(days=31)
+mth = days_in_month(reptyear, reptmon)
+is_weekly_or_monthend = (reptday in [8, 15, 22]) or (reptday == mth)
+
+print(f"  Input file: {INPUT_FILE}")
+print(f"  Report date: {reptdate.strftime('%d/%m/%Y')}")
+print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
+print(f"  MIS_PATH  : {MIS_PATH}")
+print(f"  MISQ_PATH : {MISQ_PATH}")
+print(f"  TEMP_PATH : {TEMP_PATH}")
+print(f"  DDMV dedupe target (REPTDATE - 31): {reptdat3.strftime('%d/%m/%Y')}")
+
+# ============================================================================
+# SAS SESSION
+# ============================================================================
+
+print("\nConnecting to SAS...")
+sas = saspy.SASsession(cfgname='default')
+print("SAS session ready")
+
+sas.submit("""
+    ods html close;
+    ods listing;
+    options nonumber nodate;
+""")
+
+for lib, path in [(SAS_LIB_MIS, MIS_PATH),
+                  (SAS_LIB_MISQ, MISQ_PATH),
+                  (SAS_LIB_TEMP, TEMP_PATH)]:
+    sas.saslib(lib, engine=f'"{path}"')
+    print(f"  libname {lib:<5} -> {path}")
+
+rc = sas.submit("""
+    proc sql;
+      select libname, path from dictionary.libnames
+      where libname in ('MIS','MISQ','TEMP');
+    quit;
+""")
+tbl = rc.get('TABLE')
+if tbl is not None and len(tbl) > 0:
+    for _, row in tbl.iterrows():
+        print(f"  OK {row['libname']:<5} -> {row['path']}")
+
+# ============================================================================
+# LOOKUP TABLES
+# ============================================================================
+
+def _rules_to_pairs(format_name, library):
+    rules = library.FORMATS[format_name]['rules']
+    return [(lo, label) for lo, hi, *_rest, label, _opts in rules
+            if isinstance(lo, int) and isinstance(hi, int) and lo == hi]
+
+SAPROD_DF  = pl.DataFrame(_rules_to_pairs('SAPROD',  PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'SAPROD':  pl.String}, orient='row')
+CAPROD_DF  = pl.DataFrame(_rules_to_pairs('CAPROD',  PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'CAPROD':  pl.String}, orient='row')
+FDPRODD_DF = pl.DataFrame(_rules_to_pairs('FDPRODD', PBBDPFMT),
+                          schema={'PRODUCT': pl.Int64, 'FDPRODD': pl.String}, orient='row')
+ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
+                          schema={'PRODUCT': pl.Int64, 'ODPROD':  pl.String}, orient='row')
+
+# ============================================================================
+# PHASE 1: DuckDB
+# ============================================================================
+
+print("\n" + "=" * 70)
+print("PHASE 1: DuckDB reads and enriches")
+print("=" * 70)
+
+t0 = time.time()
+con = duckdb.connect()
+con.execute("PRAGMA threads=8;")
+con.execute("PRAGMA memory_limit='8GB';")
+con.execute(f"PRAGMA temp_directory='{TEMP_PATH}';")
+
+con.register('saprod_lkp',  SAPROD_DF.to_arrow())
+con.register('caprod_lkp',  CAPROD_DF.to_arrow())
+con.register('fdprodd_lkp', FDPRODD_DF.to_arrow())
+con.register('odprod_lkp',  ODPROD_DF.to_arrow())
+
+ACE_LIST = ','.join(str(p) for p in ACE_PRODUCTS)
+
+# FIX: RACE and BDATE are now projected out of the enriched table so the
+#      SDRNGE query (weekly/month-end only) can reference them.
+enrich_sql = f"""
+CREATE OR REPLACE TEMP TABLE enriched AS
+WITH base AS (
+    SELECT *,
+        (CREDIT - DEBIT) AS MOVEMENT,
+        CURBAL AS DYDPBAL,
+        DATE '{reptdate.isoformat()}' AS REPTDATE,
+        CASE WHEN BRANCH = 132 THEN 168 ELSE BRANCH END AS BRANCH2
+    FROM read_parquet('{INPUT_FILE}')
+    WHERE BANKNO = 33 AND REPTNO = 1001 AND FMTCODE = 1
+      AND OPENIND NOT IN ('B','C','P')
+      AND PRODUCT NOT IN (297, 298)
+),
+with_year AS (
+    SELECT *,
+        CASE
+            WHEN OPENDT IS NULL OR OPENDT = 0 THEN NULL
+            ELSE CAST(SUBSTR(REGEXP_REPLACE(CAST(OPENDT AS VARCHAR), '[^0-9]', '', 'g'), 1, 8) AS BIGINT) / 10000
+        END AS OPEN_YEAR
+    FROM base
+),
+with_acc AS (
+    SELECT *,
+        CASE WHEN OPEN_YEAR = {reptyear} AND CLOSEDT = 0 THEN 1 ELSE 0 END AS ACCYTD
+    FROM with_year
+),
+with_prod AS (
+    SELECT b.*, s.SAPROD, c.CAPROD, f.FDPRODD, o.ODPROD
+    FROM with_acc b
+    LEFT JOIN saprod_lkp  s ON b.PRODUCT = s.PRODUCT
+    LEFT JOIN caprod_lkp  c ON b.PRODUCT = c.PRODUCT
+    LEFT JOIN fdprodd_lkp f ON b.PRODUCT = f.PRODUCT
+    LEFT JOIN odprod_lkp  o ON b.PRODUCT = o.PRODUCT
+),
+with_prodcd AS (
+    SELECT *,
+        CASE
+            WHEN DEPTYPE = 'S' THEN COALESCE(SAPROD, '42120')
+            WHEN DEPTYPE IN ('D','N') AND CURBAL >= 0 THEN COALESCE(CAPROD, '42110')
+            WHEN DEPTYPE IN ('D','N') AND CURBAL <  0 THEN COALESCE(ODPROD, '34180')
+            WHEN DEPTYPE = 'C' THEN COALESCE(FDPRODD, '42130')
+            ELSE ''
+        END AS PRODCD,
+        CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE
+    FROM with_prod
+),
+with_mvrange AS (
+    SELECT *,
+        CASE
+            WHEN PRODUCT IN ({ACE_LIST}) THEN
+                CASE
+                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
+                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
+                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
+                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
+                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
+                    WHEN ABS(MOVEMENT) <= 100000 THEN 100000
+                    ELSE 200000
+                END
+            ELSE
+                CASE
+                    WHEN ABS(MOVEMENT) <= 5000 THEN 5000
+                    WHEN ABS(MOVEMENT) <= 10000 THEN 10000
+                    WHEN ABS(MOVEMENT) <= 30000 THEN 30000
+                    WHEN ABS(MOVEMENT) <= 50000 THEN 50000
+                    WHEN ABS(MOVEMENT) <= 75000 THEN 75000
+                    ELSE 80000
+                END
+        END AS MVRANGE
+    FROM with_prodcd
+)
+SELECT
+    REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
+    DPTYPE, PRODUCT, PRODCD, CAPROD, ODPROD,
+    CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
+    MOVEMENT, MVRANGE, CUSTCODE, SECOND,
+    RACE, BDATE
+FROM with_mvrange
+"""
+con.execute(enrich_sql)
+print(f"  Enriched table created  ({time.time()-t0:.1f}s)")
+
+# ---- DYDP CSV ----
+print("\n" + "=" * 70)
+print("PHASE 1A: Export DYDP to CSV via DuckDB")
+print("=" * 70)
+t0 = time.time()
+con.execute(f"""
+COPY (
+    SELECT CAST(STRFTIME(REPTDATE, '%Y%m%d') AS BIGINT) AS REPTDATE,
+           BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE, DPTYPE, PRODUCT, PRODCD,
+           CURBAL, DYDPBAL, APPRLIMT, ACCYTD,
+           CAST(
+               SUBSTR(
+                   REGEXP_REPLACE(
+                       CAST(COALESCE(OPENDT, 0) AS VARCHAR),
+                       '[^0-9].*', '', 'g'
+                   ),
+                   1, 6
+               ) AS BIGINT
+           ) AS OPENDT,
+           MOVEMENT, MVRANGE, CUSTCODE, SECOND
+    FROM enriched
+    WHERE (DEPTYPE = 'S' AND CURBAL >= 0 AND PRODCD IN ('42120','42320'))
+       OR (DEPTYPE IN ('D','N') AND CURBAL >= 0 AND PRODCD IN ('42110','42180','42310'))
+) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
+""")
+print(f"  OK CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
+
+# ---- Summaries ----
+print("\n" + "=" * 70)
+print("PHASE 1B: Summary aggregates in DuckDB")
+print("=" * 70)
+t0 = time.time()
+
+ddmv_pl = con.execute("""
+    SELECT REPTDATE, BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE,
+           CAPROD AS PRODCD, PRODUCT, CURBAL
+    FROM enriched
+    WHERE DEPTYPE IN ('D','N') AND CURBAL < 0 AND CAPROD IN ('42110','42310')
+""").pl()
+
+dyposn_pl = con.execute(f"""
+    SELECT DATE '{reptdate.isoformat()}' AS REPTDATE,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42120' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVG,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVGI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD IN ('42110','42180') THEN CURBAL END), 0) AS TOTDMND,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD='42310' THEN CURBAL END), 0) AS TOTDMNDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=105 THEN CURBAL END), 0) AS TOTVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=104 THEN CURBAL END), 0) AS TOTVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=105 THEN CURBAL END), 0) AS OVDVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=104 THEN CURBAL END), 0) AS OVDVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND ODPROD IN ('34180','34240','34380') THEN ABS(CURBAL) END), 0) AS TOTOVFT,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42130' THEN CURBAL END), 0) AS TOTFD,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42132' THEN CURBAL END), 0) AS TOTFDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACESA,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACECA,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 AND CURBAL>=0 THEN CURBAL END), 0) AS TOTMBSA
+    FROM enriched
+""").pl()
+
+dyibu_pl = con.execute("""
+    SELECT REPTDATE, BRANCH,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN CURBAL END), 0) AS SAI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN CURBAL END)
+               + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN CURBAL END), 0) AS CAIG,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN CURBAL END), 0) AS CAIH,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN CURBAL END), 0) AS MBS,
+        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' THEN 1 ELSE 0 END) AS SNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' THEN 1 ELSE 0 END)
+        + SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42310' AND PRODUCT IN (61,161) THEN 1 ELSE 0 END) AS CGNO,
+        SUM(CASE WHEN DEPTYPE IN ('D','N') AND PRODCD='42180' AND PRODUCT IN (63,163) THEN 1 ELSE 0 END) AS CHNO,
+        SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 THEN 1 ELSE 0 END) AS MBSNO
+    FROM enriched
+    GROUP BY REPTDATE, BRANCH
+    HAVING SAI + CAI + CAIG + CAIH + MBS > 0
+""").pl()
+
+dymvnt_pl = con.execute(f"""
+    SELECT REPTDATE, BRANCH, ACCTNO,
+           REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
+           DEBIT, CREDIT, DEPTYPE,
+           PRODUCT, CURBAL, APPRLIMT, CUSTCODE, SECOND
+    FROM enriched
+    WHERE (DEPTYPE = 'S' AND ABS(MOVEMENT) >= 50000)
+       OR (DEPTYPE IN ('D','N') AND DPTYPE = 'D' AND (
+              (ABS(MOVEMENT) >= 100000 AND PRODUCT IN ({ACE_LIST}))
+           OR (ABS(MOVEMENT) >= 1000000)))
+""").pl()
+
+dybrdp_pl = con.execute("""
+    SELECT BRANCH, DPTYPE, REPTDATE, SUM(DYDPBAL) AS BALANCE
+    FROM enriched
+    WHERE PRODCD NOT IN ('42320','42310') AND PRODUCT NOT IN (104, 105)
+    GROUP BY BRANCH, DPTYPE, REPTDATE
+""").pl()
+
+dyddcr_pl = con.execute(f"""
+    WITH src AS (
+        SELECT REPTDATE,
+            CASE WHEN CURBAL - (CREDIT - DEBIT) < 0 THEN CURBAL
+                 ELSE CURBAL - (CURBAL - (CREDIT - DEBIT))
+            END AS MOVEMENT_ADJ
+        FROM enriched
+        WHERE DPTYPE = 'D'
+          AND PRODUCT NOT IN ({ACE_LIST})
+          AND PRODCD <> '42310' AND PRODUCT <> 72 AND CURBAL >= 0
+    )
+    SELECT REPTDATE,
+        CASE
+            WHEN ABS(MOVEMENT_ADJ) < 300000 THEN 300000
+            WHEN ABS(MOVEMENT_ADJ) < 500000 THEN 500000
+            WHEN ABS(MOVEMENT_ADJ) < 1000000 THEN 1000000
+            WHEN ABS(MOVEMENT_ADJ) < 1500000 THEN 1500000
+            WHEN ABS(MOVEMENT_ADJ) < 2000000 THEN 2000000
+            WHEN ABS(MOVEMENT_ADJ) < 3000000 THEN 3000000
+            WHEN ABS(MOVEMENT_ADJ) < 4000000 THEN 4000000
+            WHEN ABS(MOVEMENT_ADJ) < 5000000 THEN 5000000
+            WHEN ABS(MOVEMENT_ADJ) < 10000000 THEN 10000000
+            ELSE 10000001
+        END AS RANGE,
+        SUM(MOVEMENT_ADJ) AS MOVEMENT
+    FROM src GROUP BY REPTDATE, RANGE
+""").pl()
+
+dydps_pl = con.execute(f"""
+    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
+    FROM enriched
+    WHERE DPTYPE='S' AND PRODUCT NOT IN ({ACE_LIST}) AND PRODCD='42120'
+    GROUP BY REPTDATE, MVRANGE
+""").pl()
+
+dyace_pl = con.execute(f"""
+    SELECT REPTDATE, MVRANGE, SUM(MOVEMENT) AS MOVEMENT
+    FROM enriched
+    WHERE DPTYPE='D' AND PRODUCT IN ({ACE_LIST})
+    GROUP BY REPTDATE, MVRANGE
+""").pl()
+
+# SDRNGE: now RACE and BDATE are available in enriched
+if is_weekly_or_monthend:
     sdrnge_pl = con.execute(f"""
-_duckdb.BinderException: Binder Error: Referenced column "RACE" not found in FROM clause!
-Candidate bindings: "BRANCH", "NAME", "CREDIT", "ACCTNO", "PRODCD"
+        WITH savg AS (
+            SELECT BRANCH, PRODUCT, PRODCD,
+                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE_FMT,
+                CASE
+                    WHEN BDATE IS NULL OR BDATE = 0 THEN 0
+                    ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
+                        {reptyear} - CAST(SUBSTR(REGEXP_REPLACE(CAST(BDATE AS VARCHAR), '[^0-9]', '', 'g'), 1, 4) AS BIGINT)))
+                END AS AGE,
+                CASE
+                    WHEN CURBAL < 500 THEN 500 WHEN CURBAL < 1000 THEN 1000
+                    WHEN CURBAL < 5000 THEN 5000 WHEN CURBAL < 10000 THEN 10000
+                    WHEN CURBAL < 20000 THEN 20000 WHEN CURBAL < 50000 THEN 50000
+                    WHEN CURBAL < 100000 THEN 100000 WHEN CURBAL < 200000 THEN 200000
+                    ELSE 200001
+                END AS RANGE,
+                CASE
+                    WHEN CURBAL < 1000 THEN 1000 WHEN CURBAL < 5000 THEN 5000
+                    WHEN CURBAL < 10000 THEN 10000 WHEN CURBAL < 50000 THEN 50000
+                    WHEN CURBAL < 100000 THEN 100000 ELSE 100001
+                END AS R2NGE,
+                CURBAL, ACCYTD
+            FROM enriched WHERE DEPTYPE = 'S' AND CURBAL >= 0
+        )
+        SELECT BRANCH, RACE_FMT AS RACE, PRODCD, PRODUCT, RANGE, AGE, R2NGE,
+               COUNT(*) AS NOACCT, SUM(CURBAL) AS CURBAL, SUM(ACCYTD) AS ACCYTD
+        FROM savg GROUP BY BRANCH, RACE_FMT, PRODCD, PRODUCT, RANGE, AGE, R2NGE
+    """).pl()
+else:
+    sdrnge_pl = pl.DataFrame([])
 
-LINE 4:                 CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE_FMT...
-                                  ^
-SAS Connection terminated. Subprocess id was 3567317
+con.close()
+print(f"  OK Summaries computed  ({time.time()-t0:.1f}s)")
+print(f"    DDMV={len(ddmv_pl):,}  DYIBU={len(dyibu_pl):,}  DYMVNT={len(dymvnt_pl):,}  "
+      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
+      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}")
 
-Total time elapsed : 00:00:31
-Program end : 2026/12/16 10:44:37
+# ============================================================================
+# PHASE 2: Save to SAS
+# ============================================================================
+
+print("\n" + "=" * 70)
+print("PHASE 2: Writing SAS datasets")
+print("=" * 70)
+
+def save_sas(df_polars, libref, table):
+    if len(df_polars) == 0:
+        print(f"  WARN {libref}.{table}: No data"); return
+    sas.df2sd(df_polars.to_pandas(), table=table, libref=libref, replace=True)
+    print(f"  OK {libref}.{table}  ({len(df_polars):,} rows)")
+
+def upsert_sas(df_new, libref, table):
+    if len(df_new) == 0:
+        print(f"  WARN {libref}.{table}: No data"); return
+    pdf = df_new.to_pandas()
+    if reptday == 1:
+        sas.df2sd(pdf, table=table, libref=libref, replace=True)
+        print(f"  OK {libref}.{table} (new)"); return
+    if not sas.exist(table, libref=libref):
+        sas.df2sd(pdf, table=table, libref=libref)
+        print(f"  OK {libref}.{table} (created)"); return
+    dt_str = reptdate.strftime('%d%b%Y').upper()
+    sas.submit(f"""
+        data {libref}.{table}; set {libref}.{table};
+          if REPTDATE = '{dt_str}'d then delete; run;
+    """)
+    sas.df2sd(pdf, table=table, libref=libref, replace=False)
+    print(f"  OK {libref}.{table} (appended)")
+
+def append_ddmv(df_new):
+    if len(df_new) == 0:
+        print("  WARN MISQ.DDMV: No data"); return
+    pdf = df_new.to_pandas()
+    if not sas.exist('DDMV', libref=SAS_LIB_MISQ):
+        sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ)
+        print(f"  OK MISQ.DDMV (created, {len(df_new):,})"); return
+    dt_str = reptdat3.strftime('%d%b%Y').upper()
+    sas.submit(f"""
+        data {SAS_LIB_MISQ}.DDMV; set {SAS_LIB_MISQ}.DDMV;
+          if REPTDATE = '{dt_str}'d then delete; run;
+    """)
+    sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ, replace=False)
+    print(f"  OK MISQ.DDMV (appended, {len(df_new):,})")
+
+def import_dydp_via_datastep(csv_path, libref, table):
+    print(f"  Reading {csv_path}")
+    print(f"  Size: {os.path.getsize(csv_path)/1e6:.1f} MB")
+
+    t0 = time.time()
+    rc = sas.submit(f"""
+        data {libref}.{table};
+          length REPTDATE 8 BRANCH 8 ACCTNO 8 NAME $50 DEBIT 8 CREDIT 8
+                 DEPTYPE $1 DPTYPE $1 PRODUCT 8 PRODCD $8 CURBAL 8
+                 DYDPBAL 8 APPRLIMT 8 ACCYTD 8 OPENDT 8 MOVEMENT 8
+                 MVRANGE 8 CUSTCODE 8 SECOND 8;
+          infile "{csv_path}" dlm=',' dsd firstobs=2 lrecl=2000 missover truncover;
+          input REPTDATE BRANCH ACCTNO NAME $ DEBIT CREDIT DEPTYPE $
+                DPTYPE $ PRODUCT PRODCD $ CURBAL DYDPBAL APPRLIMT
+                ACCYTD OPENDT MOVEMENT MVRANGE CUSTCODE SECOND;
+          REPTDATE = input(put(REPTDATE, 8.), yymmdd8.);
+          format REPTDATE yymmdd10.;
+        run;
+    """)
+    elapsed = time.time() - t0
+    print(f"  OK DATA step import: {elapsed:.1f}s")
+
+    log = rc.get('LOG', '')
+    error_count = 0
+    for line in log.splitlines():
+        if 'ERROR' in line.upper():
+            error_count += 1
+            if error_count <= 5:
+                print(f"  WARN {line.strip()}")
+    if error_count > 5:
+        print(f"  WARN ... and {error_count - 5} more ERROR lines (suppressed)")
+
+    n = sas_scalar(f"proc sql; select count(*) as N from {libref}.{table}")
+    if n is not None:
+        print(f"  OK {libref}.{table} has {int(n):,} rows")
+    return elapsed
+
+print(f"\nImporting DYDP from {DYDP_CSV} via DATA step...")
+sas.submit(f"proc datasets lib={SAS_LIB_TEMP} nolist; delete DYDP; run;")
+import_dydp_via_datastep(DYDP_CSV, SAS_LIB_TEMP, 'DYDP')
+
+try:
+    os.remove(DYDP_CSV)
+    print(f"  OK removed scratch CSV")
+except OSError as e:
+    print(f"  WARN {e}")
+
+save_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
+upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
+upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
+upsert_sas(dyddcr_pl, SAS_LIB_MIS, f'DYDDCR{reptmon:02d}')
+upsert_sas(dybrdp_pl, SAS_LIB_MIS, f'DYBRDP{reptmon:02d}')
+upsert_sas(dydps_pl,  SAS_LIB_MIS, f'DYDPS{reptmon:02d}')
+upsert_sas(dyace_pl,  SAS_LIB_MIS, f'DYACE{reptmon:02d}')
+
+if is_weekly_or_monthend and len(sdrnge_pl) > 0:
+    save_sas(sdrnge_pl, SAS_LIB_MIS, f'SDRNGE{reptmon:02d}')
+
+append_ddmv(ddmv_pl)
+
+# ============================================================================
+# SUMMARY
+# ============================================================================
+
+print("\n" + "=" * 70)
+print("EIBDDEPE Complete")
+print("=" * 70)
+print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
+print(f"Input File  : {INPUT_FILE}")
+print(f"DDMV dedupe : {reptdat3.strftime('%d/%m/%Y')} (REPTDATE - 31)")
+print(f"Output dirs : MIS  = {MIS_PATH}")
+print(f"              MISQ = {MISQ_PATH}")
+print(f"              TEMP = {TEMP_PATH}")
+print(f"Records     : DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
+      f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
+      f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}  "
+      f"DDMV={len(ddmv_pl):,}"
+      + (f"  SDRNGE={len(sdrnge_pl):,}" if is_weekly_or_monthend else ""))
+print("=" * 70)
+
+sas.endsas()
