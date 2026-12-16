@@ -49,7 +49,7 @@ MAX_ROWS = None   # cap rows read per SAS7BDAT input when TESTING is True
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-DATEFILE_PATH  = Path('/sasdata/rawdata/ln') 
+DATEFILE_PATH  = Path('/sasdata/rawdata/ln')
 BRANCH_PATH    = Path('/sasdata/rawdata/lookup')
 LNNOTE_DIR     = Path('/sas/ln/dwh/enrichment')
 
@@ -93,12 +93,12 @@ reptmon  = reptdate.month
 rdate    = reptdate.strftime('%d/%m/%Y')
 reptdate_num = int(reptdate.strftime('%y%m%d'))
 
-OUTPUT_DIR     = Path('/exdwh/host/mis/pibb/D{reptyear}')
+OUTPUT_DIR     = Path(f'/exdwh/host/mis/pibb/D{reptyear}')
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# IMPORTANT: previous-day path MUST be built after `prevday` is known
-LNDLY_PREVYEAR = OUTPUT_DIR / f'lndly{prevday:02d}.sas7bdat'
+# Previous-day file sits in PREVYEAR's folder (matters on 1 January)
+LNDLY_PREVYEAR = Path(f'/exdwh/host/mis/pibb/D{prevyear}/lndly{prevday:02d}.sas7bdat')
 
 print(f"Islamic Daily Loan Movement - {rdate}")
 print(f"  EXTDATE  : {extdate}")
