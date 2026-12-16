@@ -39,11 +39,9 @@ warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
 # CONFIGURATION
 # ============================================================================
 
-# Hive-partitioned input directory
 INPUT_ROOT = '/host_pq/dp/parquet'
 
-# Output paths (each independent)
-MIS_PATH_BASE = '/exdwh/host/mis/pibb'      # will append /D{yyyy}
+MIS_PATH_BASE = '/exdwh/host/mis/pibb'
 MISQ_PATH     = '/host_pq/mis/input/depe'
 TEMP_PATH     = '/host_pq/mis/input/depe/pibb'
 
@@ -74,14 +72,12 @@ def days_in_month(year, month):
     else: return 31
 
 def build_input_path(reptdate):
-    """Build Hive-partitioned input path from a date object."""
     return (f"{INPUT_ROOT}/year={reptdate.year}"
             f"/month={reptdate.month:02d}"
             f"/day={reptdate.day:02d}"
             f"/DPTRBLGS.parquet")
 
 def find_latest_partition(root):
-    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
     if not os.path.isdir(root):
         return None
     years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
@@ -105,7 +101,7 @@ def sas_scalar(sql):
     return None
 
 # ============================================================================
-# DETERMINE REPORT DATE (needed before building paths)
+# DETERMINE REPORT DATE
 # ============================================================================
 
 probe_path = find_latest_partition(INPUT_ROOT)
@@ -130,9 +126,8 @@ if not reptdate:
 if not reptdate:
     reptdate = datetime.now().date()
 
-# ---- Build concrete paths NOW that we know reptyear ----
 reptyear = reptdate.year
-MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'          # /exdwh/host/mis/pibb/D2026
+MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'
 DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
 
 for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
@@ -184,7 +179,7 @@ rc = sas.submit("""
 tbl = rc.get('TABLE')
 if tbl is not None and len(tbl) > 0:
     for _, row in tbl.iterrows():
-        print(f"  ✓ {row['libname']:<5} -> {row['path']}")
+        print(f"  OK {row['libname']:<5} -> {row['path']}")
 
 # ============================================================================
 # LOOKUP TABLES
@@ -225,6 +220,8 @@ con.register('odprod_lkp',  ODPROD_DF.to_arrow())
 
 ACE_LIST = ','.join(str(p) for p in ACE_PRODUCTS)
 
+# FIX: RACE and BDATE are now projected out of the enriched table so the
+#      SDRNGE query (weekly/month-end only) can reference them.
 enrich_sql = f"""
 CREATE OR REPLACE TEMP TABLE enriched AS
 WITH base AS (
@@ -312,7 +309,8 @@ normal_rows AS (
         CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE,
         PRODUCT, PRODCD, CAPROD, ODPROD,
         CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
-        MOVEMENT, MVRANGE, CUSTCODE, SECOND, COSTCTR, IS_ACE_SPLIT
+        MOVEMENT, MVRANGE, CUSTCODE, SECOND, COSTCTR, IS_ACE_SPLIT,
+        RACE, BDATE
     FROM with_mvrange
     WHERE IS_ACE_SPLIT = 0
 ),
@@ -323,7 +321,7 @@ split_sa AS (
         PRODUCT, PRODCD, CAPROD, ODPROD,
         CURBAL, CAST(CURBAL - 5000 AS DOUBLE) AS DYDPBAL,
         APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
-        COSTCTR, IS_ACE_SPLIT
+        COSTCTR, IS_ACE_SPLIT, RACE, BDATE
     FROM with_mvrange
     WHERE IS_ACE_SPLIT = 1
 ),
@@ -334,7 +332,7 @@ split_ca AS (
         PRODUCT, PRODCD, CAPROD, ODPROD,
         CURBAL, CAST(5000 AS DOUBLE) AS DYDPBAL,
         APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
-        COSTCTR, IS_ACE_SPLIT
+        COSTCTR, IS_ACE_SPLIT, RACE, BDATE
     FROM with_mvrange
     WHERE IS_ACE_SPLIT = 1
 )
@@ -374,7 +372,7 @@ COPY (
        OR (DEPTYPE IN ('D','N') AND CURBAL >= 0 AND PRODCD IN ('42110','42180','42310'))
 ) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
 """)
-print(f"  ✓ CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
+print(f"  OK CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
 
 # ---- Summaries ----
 print("\n" + "=" * 70)
@@ -490,11 +488,12 @@ dyace_pl = con.execute(f"""
     GROUP BY REPTDATE, MVRANGE
 """).pl()
 
+# SDRNGE: RACE_FMT alias (avoids self-reference), RACE and BDATE now available
 if is_weekly_or_monthend:
     sdrnge_pl = con.execute(f"""
         WITH savg AS (
             SELECT BRANCH, PRODUCT, PRODCD,
-                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE,
+                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE_FMT,
                 CASE
                     WHEN BDATE IS NULL OR BDATE = 0 THEN 0
                     ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
@@ -553,15 +552,15 @@ if is_weekly_or_monthend:
                 CURBAL, ACCYTD
             FROM enriched WHERE DEPTYPE = 'S' AND CURBAL >= 0
         )
-        SELECT BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE,
+        SELECT BRANCH, RACE_FMT AS RACE, PRODCD, PRODUCT, RANGE, AGE,
                COUNT(*) AS NOACCT, SUM(CURBAL) AS CURBAL, SUM(ACCYTD) AS ACCYTD
-        FROM savg GROUP BY BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE
+        FROM savg GROUP BY BRANCH, RACE_FMT, PRODCD, PRODUCT, RANGE, AGE
     """).pl()
 else:
     sdrnge_pl = pl.DataFrame([])
 
 con.close()
-print(f"  ✓ Summaries computed  ({time.time()-t0:.1f}s)")
+print(f"  OK Summaries computed  ({time.time()-t0:.1f}s)")
 print(f"    DDMV={len(ddmv_pl):,}  DYIBU={len(dyibu_pl):,}  DYMVNT={len(dymvnt_pl):,}  "
       f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
       f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}")
@@ -576,38 +575,37 @@ print("=" * 70)
 
 def save_sas(df_polars, libref, table):
     if len(df_polars) == 0:
-        print(f"  ⚠ {libref}.{table}: No data"); return
+        print(f"  WARN {libref}.{table}: No data"); return
     sas.df2sd(df_polars.to_pandas(), table=table, libref=libref, replace=True)
-    print(f"  ✓ {libref}.{table}  ({len(df_polars):,} rows)")
+    print(f"  OK {libref}.{table}  ({len(df_polars):,} rows)")
 
 def upsert_sas(df_new, libref, table):
     if len(df_new) == 0:
-        print(f"  ⚠ {libref}.{table}: No data"); return
+        print(f"  WARN {libref}.{table}: No data"); return
     pdf = df_new.to_pandas()
     if reptday == 1:
         sas.df2sd(pdf, table=table, libref=libref, replace=True)
-        print(f"  ✓ {libref}.{table} (new)"); return
+        print(f"  OK {libref}.{table} (new)"); return
     if not sas.exist(table, libref=libref):
         sas.df2sd(pdf, table=table, libref=libref)
-        print(f"  ✓ {libref}.{table} (created)"); return
+        print(f"  OK {libref}.{table} (created)"); return
     dt_str = reptdate.strftime('%d%b%Y').upper()
     sas.submit(f"""
         data {libref}.{table}; set {libref}.{table};
           if REPTDATE = '{dt_str}'d then delete; run;
     """)
     sas.df2sd(pdf, table=table, libref=libref, replace=False)
-    print(f"  ✓ {libref}.{table} (appended)")
+    print(f"  OK {libref}.{table} (appended)")
 
 def append_ddmv(df_new):
-    """Islamic SAS: PROC APPEND DATA=DDMV BASE=MIS.DDMV (no dedupe date)."""
     if len(df_new) == 0:
-        print("  ⚠ MIS.DDMV: No data"); return
+        print("  WARN MIS.DDMV: No data"); return
     pdf = df_new.to_pandas()
     if not sas.exist('DDMV', libref=SAS_LIB_MIS):
         sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS)
-        print(f"  ✓ MIS.DDMV (created, {len(df_new):,})"); return
+        print(f"  OK MIS.DDMV (created, {len(df_new):,})"); return
     sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS, replace=False)
-    print(f"  ✓ MIS.DDMV (appended, {len(df_new):,})")
+    print(f"  OK MIS.DDMV (appended, {len(df_new):,})")
 
 def import_dydp_via_datastep(csv_path, libref, table):
     print(f"  Reading {csv_path}")
@@ -629,7 +627,7 @@ def import_dydp_via_datastep(csv_path, libref, table):
         run;
     """)
     elapsed = time.time() - t0
-    print(f"  ✓ DATA step import: {elapsed:.1f}s")
+    print(f"  OK DATA step import: {elapsed:.1f}s")
 
     log = rc.get('LOG', '')
     error_count = 0
@@ -637,13 +635,13 @@ def import_dydp_via_datastep(csv_path, libref, table):
         if 'ERROR' in line.upper():
             error_count += 1
             if error_count <= 5:
-                print(f"  ⚠ {line.strip()}")
+                print(f"  WARN {line.strip()}")
     if error_count > 5:
-        print(f"  ⚠ ... and {error_count - 5} more ERROR lines (suppressed)")
+        print(f"  WARN ... and {error_count - 5} more ERROR lines (suppressed)")
 
     n = sas_scalar(f"proc sql; select count(*) as N from {libref}.{table}")
     if n is not None:
-        print(f"  ✓ {libref}.{table} has {int(n):,} rows")
+        print(f"  OK {libref}.{table} has {int(n):,} rows")
     return elapsed
 
 print(f"\nImporting DYDP from {DYDP_CSV} via DATA step...")
@@ -652,11 +650,10 @@ import_dydp_via_datastep(DYDP_CSV, SAS_LIB_TEMP, 'DYDP')
 
 try:
     os.remove(DYDP_CSV)
-    print(f"  ✓ removed scratch CSV")
+    print(f"  OK removed scratch CSV")
 except OSError as e:
-    print(f"  ⚠ {e}")
+    print(f"  WARN {e}")
 
-# All monthly MIS files (Islamic → /exdwh/host/mis/pibb/D{yyyy})
 upsert_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
 upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
 upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
@@ -668,7 +665,6 @@ upsert_sas(dyace_pl,  SAS_LIB_MIS, f'DYACE{reptmon:02d}')
 if is_weekly_or_monthend and len(sdrnge_pl) > 0:
     save_sas(sdrnge_pl, SAS_LIB_MIS, f'SDRNGE{reptmon:02d}')
 
-# Islamic DDMV goes to MIS.DDMV (not MISQ.DDMV), simple append
 append_ddmv(ddmv_pl)
 
 # ============================================================================
@@ -676,14 +672,14 @@ append_ddmv(ddmv_pl)
 # ============================================================================
 
 print("\n" + "=" * 70)
-print("✓ EIIDDEPE Complete (Islamic)")
+print("EIIDDEPE Complete (Islamic)")
 print("=" * 70)
 print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
 print(f"Input File  : {INPUT_FILE}")
 print(f"Output dirs : MIS  = {MIS_PATH}")
 print(f"              MISQ = {MISQ_PATH}")
 print(f"              TEMP = {TEMP_PATH}")
-print(f"Records     : DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
+print(f"Records     : DYPOSN=1  DYMVNT={len(dymvnt_pl):,}  DYIBU={len(dyibu_pl):,}  "
       f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
       f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}  "
       f"DDMV={len(ddmv_pl):,}"
