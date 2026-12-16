@@ -10,3 +10,8 @@ SyntaxError: Non-UTF-8 code starting with '\x97' in file /sas/pythonITD/mis/Job/
 
 Total time elapsed : 00:00:00
 Program end : 2026/12/16 10:36:06
+
+
+is above error same with below error?
+
+SyntaxError: (unicode error) 'utf-8' codec can't decode byte 0x97 in position 127: invalid start byte
