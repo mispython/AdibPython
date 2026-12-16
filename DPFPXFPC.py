@@ -1,5 +1,5 @@
 """
-EIBDDEPE - Daily Deposit Position Extract
+EIIDDEPE - Islamic Deposit Position Extract
 DuckDB does everything; SAS gets small summaries via SASPy,
 plus DYDP via DATA step + INFILE.
 
@@ -7,9 +7,18 @@ Input: Hive-partitioned Parquet at
        /host_pq/dp/parquet/year={YYYY}/month={MM}/day={DD}/DPTRBLGS.parquet
 
 Output:
-  MIS_PATH  = /exdwh/host/mis/D{yyyy}    (monthly MIS files, per-year)
-  MISQ_PATH = /host_pq/mis/input/depe    (DDMV rolling 31-day)
-  TEMP_PATH = /host_pq/mis/input/depe    (DYDP work file)
+  MIS_PATH  = /exdwh/host/mis/pibb/D{yyyy}   (Islamic monthly MIS files)
+  MISQ_PATH = /host_pq/mis/input/depe        (unused for Islamic, kept for parity)
+  TEMP_PATH = /host_pq/mis/input/depe/pibb   (DYDP work file)
+
+Islamic-specific logic:
+- Only COSTCTR 3000-3999 records
+- ACE split: PRODCD=42110, product in (150,151,152,181), CURBAL>5000
+  -> 5000 stays CA (DYDPBAL=5000, DPTYPE='D'),
+     remainder becomes SA (DYDPBAL=CURBAL-5000, DPTYPE='S')
+- DDMV appended to MIS.DDMV (not MISQ)
+- SDRNGE uses SDRANGE only, no R2NGE
+- Materialized TEMP TABLE (3-branch UNION computed once)
 """
 
 import duckdb
@@ -30,17 +39,20 @@ warnings.filterwarnings("ignore", message=".*Noticed 'ERROR:'.*")
 # CONFIGURATION
 # ============================================================================
 
+# Hive-partitioned input directory
 INPUT_ROOT = '/host_pq/dp/parquet'
 
-MIS_PATH_BASE  = '/exdwh/host/mis'
-MISQ_PATH      = '/host_pq/mis/input/depe'
-TEMP_PATH      = '/host_pq/mis/input/depe'
+# Output paths (each independent)
+MIS_PATH_BASE = '/exdwh/host/mis/pibb'      # will append /D{yyyy}
+MISQ_PATH     = '/host_pq/mis/input/depe'
+TEMP_PATH     = '/host_pq/mis/input/depe/pibb'
 
 SAS_LIB_MIS  = 'MIS'
 SAS_LIB_MISQ = 'MISQ'
 SAS_LIB_TEMP = 'TEMP'
 
 ACE_PRODUCTS = sorted(PBBDPFMT.ACE)
+ISLAMIC_COSTCTR_MIN, ISLAMIC_COSTCTR_MAX = 3000, 3999
 EXCL_PROD, EXCL_OPEN = [297, 298], ['B', 'C', 'P']
 AGELIMIT, MAXAGE, AGEBELOW = 12, 18, 11
 
@@ -62,12 +74,14 @@ def days_in_month(year, month):
     else: return 31
 
 def build_input_path(reptdate):
+    """Build Hive-partitioned input path from a date object."""
     return (f"{INPUT_ROOT}/year={reptdate.year}"
             f"/month={reptdate.month:02d}"
             f"/day={reptdate.day:02d}"
             f"/DPTRBLGS.parquet")
 
 def find_latest_partition(root):
+    """Find the most recent year/month/day partition that has DPTRBLGS.parquet."""
     if not os.path.isdir(root):
         return None
     years = sorted([d for d in os.listdir(root) if d.startswith('year=')], reverse=True)
@@ -91,7 +105,7 @@ def sas_scalar(sql):
     return None
 
 # ============================================================================
-# DETERMINE REPORT DATE
+# DETERMINE REPORT DATE (needed before building paths)
 # ============================================================================
 
 probe_path = find_latest_partition(INPUT_ROOT)
@@ -116,8 +130,9 @@ if not reptdate:
 if not reptdate:
     reptdate = datetime.now().date()
 
+# ---- Build concrete paths NOW that we know reptyear ----
 reptyear = reptdate.year
-MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'
+MIS_PATH = f'{MIS_PATH_BASE}/D{reptyear}'          # /exdwh/host/mis/pibb/D2026
 DYDP_CSV = f'{TEMP_PATH}/DYDP_import.csv'
 
 for p in (MIS_PATH, MISQ_PATH, TEMP_PATH):
@@ -139,7 +154,6 @@ print(f"  Week: {nowk}  Weekly/Month-end: {is_weekly_or_monthend}")
 print(f"  MIS_PATH  : {MIS_PATH}")
 print(f"  MISQ_PATH : {MISQ_PATH}")
 print(f"  TEMP_PATH : {TEMP_PATH}")
-print(f"  DDMV dedupe target (REPTDATE - 31): {reptdat3.strftime('%d/%m/%Y')}")
 
 # ============================================================================
 # SAS SESSION
@@ -170,7 +184,7 @@ rc = sas.submit("""
 tbl = rc.get('TABLE')
 if tbl is not None and len(tbl) > 0:
     for _, row in tbl.iterrows():
-        print(f"  OK {row['libname']:<5} -> {row['path']}")
+        print(f"  ✓ {row['libname']:<5} -> {row['path']}")
 
 # ============================================================================
 # LOOKUP TABLES
@@ -195,7 +209,7 @@ ODPROD_DF  = pl.DataFrame(_rules_to_pairs('ODPROD',  PBBLNFMT),
 # ============================================================================
 
 print("\n" + "=" * 70)
-print("PHASE 1: DuckDB reads and enriches")
+print("PHASE 1: DuckDB reads and enriches (Islamic only)")
 print("=" * 70)
 
 t0 = time.time()
@@ -221,6 +235,7 @@ WITH base AS (
         CASE WHEN BRANCH = 132 THEN 168 ELSE BRANCH END AS BRANCH2
     FROM read_parquet('{INPUT_FILE}')
     WHERE BANKNO = 33 AND REPTNO = 1001 AND FMTCODE = 1
+      AND COSTCTR BETWEEN {ISLAMIC_COSTCTR_MIN} AND {ISLAMIC_COSTCTR_MAX}
       AND OPENIND NOT IN ('B','C','P')
       AND PRODUCT NOT IN (297, 298)
 ),
@@ -253,9 +268,18 @@ with_prodcd AS (
             WHEN DEPTYPE IN ('D','N') AND CURBAL <  0 THEN COALESCE(ODPROD, '34180')
             WHEN DEPTYPE = 'C' THEN COALESCE(FDPRODD, '42130')
             ELSE ''
-        END AS PRODCD,
-        CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE
+        END AS PRODCD
     FROM with_prod
+),
+with_split_flag AS (
+    SELECT *,
+        CASE
+            WHEN PRODCD = '42110'
+             AND PRODUCT IN ({ACE_LIST})
+             AND CURBAL > 5000
+            THEN 1 ELSE 0
+        END AS IS_ACE_SPLIT
+    FROM with_prodcd
 ),
 with_mvrange AS (
     SELECT *,
@@ -280,15 +304,45 @@ with_mvrange AS (
                     ELSE 80000
                 END
         END AS MVRANGE
-    FROM with_prodcd
+    FROM with_split_flag
+),
+normal_rows AS (
+    SELECT
+        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
+        CASE WHEN DEPTYPE = 'S' THEN 'S' ELSE 'D' END AS DPTYPE,
+        PRODUCT, PRODCD, CAPROD, ODPROD,
+        CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
+        MOVEMENT, MVRANGE, CUSTCODE, SECOND, COSTCTR, IS_ACE_SPLIT
+    FROM with_mvrange
+    WHERE IS_ACE_SPLIT = 0
+),
+split_sa AS (
+    SELECT
+        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
+        'S' AS DPTYPE,
+        PRODUCT, PRODCD, CAPROD, ODPROD,
+        CURBAL, CAST(CURBAL - 5000 AS DOUBLE) AS DYDPBAL,
+        APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
+        COSTCTR, IS_ACE_SPLIT
+    FROM with_mvrange
+    WHERE IS_ACE_SPLIT = 1
+),
+split_ca AS (
+    SELECT
+        REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
+        'D' AS DPTYPE,
+        PRODUCT, PRODCD, CAPROD, ODPROD,
+        CURBAL, CAST(5000 AS DOUBLE) AS DYDPBAL,
+        APPRLIMT, ACCYTD, OPENDT, MOVEMENT, MVRANGE, CUSTCODE, SECOND,
+        COSTCTR, IS_ACE_SPLIT
+    FROM with_mvrange
+    WHERE IS_ACE_SPLIT = 1
 )
-SELECT
-    REPTDATE, BRANCH2 AS BRANCH, ACCTNO, NAME, DEBIT, CREDIT, DEPTYPE,
-    DPTYPE, PRODUCT, PRODCD, CAPROD, ODPROD,
-    CURBAL, DYDPBAL, APPRLIMT, ACCYTD, OPENDT,
-    MOVEMENT, MVRANGE, CUSTCODE, SECOND,
-    RACE, BDATE
-FROM with_mvrange
+SELECT * FROM normal_rows
+UNION ALL
+SELECT * FROM split_sa
+UNION ALL
+SELECT * FROM split_ca
 """
 con.execute(enrich_sql)
 print(f"  Enriched table created  ({time.time()-t0:.1f}s)")
@@ -314,15 +368,15 @@ COPY (
                    1, 6
                ) AS BIGINT
            ) AS OPENDT,
-           MOVEMENT, MVRANGE, CUSTCODE, SECOND
+           MOVEMENT, MVRANGE
     FROM enriched
     WHERE (DEPTYPE = 'S' AND CURBAL >= 0 AND PRODCD IN ('42120','42320'))
        OR (DEPTYPE IN ('D','N') AND CURBAL >= 0 AND PRODCD IN ('42110','42180','42310'))
 ) TO '{DYDP_CSV}' (HEADER, DELIMITER ',')
 """)
-print(f"  OK CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
+print(f"  ✓ CSV: {DYDP_CSV}  ({time.time()-t0:.1f}s, {os.path.getsize(DYDP_CSV)/1e6:.1f} MB)")
 
-# ---- Summaries (DYPOSN removed) ----
+# ---- Summaries ----
 print("\n" + "=" * 70)
 print("PHASE 1B: Summary aggregates in DuckDB")
 print("=" * 70)
@@ -335,6 +389,25 @@ ddmv_pl = con.execute("""
            CAPROD AS PRODCD, PRODUCT, CURBAL
     FROM enriched
     WHERE DEPTYPE IN ('D','N') AND CURBAL < 0 AND CAPROD IN ('42110','42310')
+""").pl()
+
+dyposn_pl = con.execute(f"""
+    SELECT DATE '{reptdate.isoformat()}' AS REPTDATE,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42120' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVG,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND CURBAL>=0 THEN CURBAL END), 0) AS TOTSAVGI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD IN ('42110','42180') THEN CURBAL END), 0) AS TOTDMND,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODCD='42310' THEN CURBAL END), 0) AS TOTDMNDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=105 THEN CURBAL END), 0) AS TOTVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT=104 THEN CURBAL END), 0) AS TOTVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=105 THEN CURBAL END), 0) AS OVDVOSF,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND PRODUCT=104 THEN CURBAL END), 0) AS OVDVOSC,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL<0 AND ODPROD IN ('34180','34380') THEN ABS(CURBAL) END), 0) AS TOTOVFT,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42130' THEN CURBAL END), 0) AS TOTFD,
+        COALESCE(SUM(CASE WHEN DEPTYPE='C' AND PRODCD='42132' THEN CURBAL END), 0) AS TOTFDI,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACESA,
+        COALESCE(SUM(CASE WHEN DEPTYPE IN ('D','N') AND CURBAL>=0 AND PRODUCT IN ({ACE_LIST}) THEN CURBAL END), 0) AS ACECA,
+        COALESCE(SUM(CASE WHEN DEPTYPE='S' AND PRODCD='42320' AND PRODUCT=214 AND CURBAL>=0 THEN CURBAL END), 0) AS TOTMBSA
+    FROM enriched
 """).pl()
 
 dyibu_pl = con.execute("""
@@ -360,7 +433,7 @@ dymvnt_pl = con.execute(f"""
     SELECT REPTDATE, BRANCH, ACCTNO,
            REPLACE(REPLACE(COALESCE(NAME, ''), ',', ' '), '"', ' ') AS NAME,
            DEBIT, CREDIT, DEPTYPE,
-           PRODUCT, CURBAL, APPRLIMT, CUSTCODE, SECOND
+           PRODUCT, CURBAL, APPRLIMT
     FROM enriched
     WHERE (DEPTYPE = 'S' AND ABS(MOVEMENT) >= 50000)
        OR (DEPTYPE IN ('D','N') AND DPTYPE = 'D' AND (
@@ -417,41 +490,78 @@ dyace_pl = con.execute(f"""
     GROUP BY REPTDATE, MVRANGE
 """).pl()
 
-# SDRNGE: RACE and BDATE available in enriched
 if is_weekly_or_monthend:
     sdrnge_pl = con.execute(f"""
         WITH savg AS (
             SELECT BRANCH, PRODUCT, PRODCD,
-                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE_FMT,
+                CASE WHEN RACE IN ('0','1','2','3') THEN RACE ELSE '0' END AS RACE,
                 CASE
                     WHEN BDATE IS NULL OR BDATE = 0 THEN 0
                     ELSE LEAST({MAXAGE}, GREATEST({AGEBELOW},
                         {reptyear} - CAST(SUBSTR(REGEXP_REPLACE(CAST(BDATE AS VARCHAR), '[^0-9]', '', 'g'), 1, 4) AS BIGINT)))
                 END AS AGE,
                 CASE
-                    WHEN CURBAL < 500 THEN 500 WHEN CURBAL < 1000 THEN 1000
-                    WHEN CURBAL < 5000 THEN 5000 WHEN CURBAL < 10000 THEN 10000
-                    WHEN CURBAL < 20000 THEN 20000 WHEN CURBAL < 50000 THEN 50000
-                    WHEN CURBAL < 100000 THEN 100000 WHEN CURBAL < 200000 THEN 200000
-                    ELSE 200001
+                    WHEN CURBAL < 5 THEN 5
+                    WHEN CURBAL < 10 THEN 10
+                    WHEN CURBAL < 50 THEN 50
+                    WHEN CURBAL < 100 THEN 100
+                    WHEN CURBAL < 500 THEN 500
+                    WHEN CURBAL < 1000 THEN 1000
+                    WHEN CURBAL < 1500 THEN 1500
+                    WHEN CURBAL < 2000 THEN 2000
+                    WHEN CURBAL < 2500 THEN 2500
+                    WHEN CURBAL < 3000 THEN 3000
+                    WHEN CURBAL < 3500 THEN 3500
+                    WHEN CURBAL < 4000 THEN 4000
+                    WHEN CURBAL < 4500 THEN 4500
+                    WHEN CURBAL < 5000 THEN 5000
+                    WHEN CURBAL < 6000 THEN 6000
+                    WHEN CURBAL < 7000 THEN 7000
+                    WHEN CURBAL < 8000 THEN 8000
+                    WHEN CURBAL < 9000 THEN 9000
+                    WHEN CURBAL < 10000 THEN 10000
+                    WHEN CURBAL < 15000 THEN 15000
+                    WHEN CURBAL < 20000 THEN 20000
+                    WHEN CURBAL < 25000 THEN 25000
+                    WHEN CURBAL < 30000 THEN 30000
+                    WHEN CURBAL < 35000 THEN 35000
+                    WHEN CURBAL < 40000 THEN 40000
+                    WHEN CURBAL < 45000 THEN 45000
+                    WHEN CURBAL < 50000 THEN 50000
+                    WHEN CURBAL < 55000 THEN 55000
+                    WHEN CURBAL < 60000 THEN 60000
+                    WHEN CURBAL < 65000 THEN 65000
+                    WHEN CURBAL < 70000 THEN 70000
+                    WHEN CURBAL < 75000 THEN 75000
+                    WHEN CURBAL < 80000 THEN 80000
+                    WHEN CURBAL < 85000 THEN 85000
+                    WHEN CURBAL < 90000 THEN 90000
+                    WHEN CURBAL < 95000 THEN 95000
+                    WHEN CURBAL < 100000 THEN 100000
+                    WHEN CURBAL < 150000 THEN 150000
+                    WHEN CURBAL < 200000 THEN 200000
+                    WHEN CURBAL < 300000 THEN 300000
+                    WHEN CURBAL < 500000 THEN 500000
+                    WHEN CURBAL < 1000000 THEN 1000000
+                    WHEN CURBAL < 2000000 THEN 2000000
+                    WHEN CURBAL < 3000000 THEN 3000000
+                    WHEN CURBAL < 4000000 THEN 4000000
+                    WHEN CURBAL < 5000000 THEN 5000000
+                    WHEN CURBAL < 10000000 THEN 10000000
+                    ELSE 10000001
                 END AS RANGE,
-                CASE
-                    WHEN CURBAL < 1000 THEN 1000 WHEN CURBAL < 5000 THEN 5000
-                    WHEN CURBAL < 10000 THEN 10000 WHEN CURBAL < 50000 THEN 50000
-                    WHEN CURBAL < 100000 THEN 100000 ELSE 100001
-                END AS R2NGE,
                 CURBAL, ACCYTD
             FROM enriched WHERE DEPTYPE = 'S' AND CURBAL >= 0
         )
-        SELECT BRANCH, RACE_FMT AS RACE, PRODCD, PRODUCT, RANGE, AGE, R2NGE,
+        SELECT BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE,
                COUNT(*) AS NOACCT, SUM(CURBAL) AS CURBAL, SUM(ACCYTD) AS ACCYTD
-        FROM savg GROUP BY BRANCH, RACE_FMT, PRODCD, PRODUCT, RANGE, AGE, R2NGE
+        FROM savg GROUP BY BRANCH, RACE, PRODCD, PRODUCT, RANGE, AGE
     """).pl()
 else:
     sdrnge_pl = pl.DataFrame([])
 
 con.close()
-print(f"  OK Summaries computed  ({time.time()-t0:.1f}s)")
+print(f"  ✓ Summaries computed  ({time.time()-t0:.1f}s)")
 print(f"    DDMV={len(ddmv_pl):,}  DYIBU={len(dyibu_pl):,}  DYMVNT={len(dymvnt_pl):,}  "
       f"DYBRDP={len(dybrdp_pl):,}  DYDDCR={len(dyddcr_pl):,}  "
       f"DYDPS={len(dydps_pl):,}  DYACE={len(dyace_pl):,}")
@@ -466,42 +576,38 @@ print("=" * 70)
 
 def save_sas(df_polars, libref, table):
     if len(df_polars) == 0:
-        print(f"  WARN {libref}.{table}: No data"); return
+        print(f"  ⚠ {libref}.{table}: No data"); return
     sas.df2sd(df_polars.to_pandas(), table=table, libref=libref, replace=True)
-    print(f"  OK {libref}.{table}  ({len(df_polars):,} rows)")
+    print(f"  ✓ {libref}.{table}  ({len(df_polars):,} rows)")
 
 def upsert_sas(df_new, libref, table):
     if len(df_new) == 0:
-        print(f"  WARN {libref}.{table}: No data"); return
+        print(f"  ⚠ {libref}.{table}: No data"); return
     pdf = df_new.to_pandas()
     if reptday == 1:
         sas.df2sd(pdf, table=table, libref=libref, replace=True)
-        print(f"  OK {libref}.{table} (new)"); return
+        print(f"  ✓ {libref}.{table} (new)"); return
     if not sas.exist(table, libref=libref):
         sas.df2sd(pdf, table=table, libref=libref)
-        print(f"  OK {libref}.{table} (created)"); return
+        print(f"  ✓ {libref}.{table} (created)"); return
     dt_str = reptdate.strftime('%d%b%Y').upper()
     sas.submit(f"""
         data {libref}.{table}; set {libref}.{table};
           if REPTDATE = '{dt_str}'d then delete; run;
     """)
     sas.df2sd(pdf, table=table, libref=libref, replace=False)
-    print(f"  OK {libref}.{table} (appended)")
+    print(f"  ✓ {libref}.{table} (appended)")
 
 def append_ddmv(df_new):
+    """Islamic SAS: PROC APPEND DATA=DDMV BASE=MIS.DDMV (no dedupe date)."""
     if len(df_new) == 0:
-        print("  WARN MISQ.DDMV: No data"); return
+        print("  ⚠ MIS.DDMV: No data"); return
     pdf = df_new.to_pandas()
-    if not sas.exist('DDMV', libref=SAS_LIB_MISQ):
-        sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ)
-        print(f"  OK MISQ.DDMV (created, {len(df_new):,})"); return
-    dt_str = reptdat3.strftime('%d%b%Y').upper()
-    sas.submit(f"""
-        data {SAS_LIB_MISQ}.DDMV; set {SAS_LIB_MISQ}.DDMV;
-          if REPTDATE = '{dt_str}'d then delete; run;
-    """)
-    sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MISQ, replace=False)
-    print(f"  OK MISQ.DDMV (appended, {len(df_new):,})")
+    if not sas.exist('DDMV', libref=SAS_LIB_MIS):
+        sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS)
+        print(f"  ✓ MIS.DDMV (created, {len(df_new):,})"); return
+    sas.df2sd(pdf, table='DDMV', libref=SAS_LIB_MIS, replace=False)
+    print(f"  ✓ MIS.DDMV (appended, {len(df_new):,})")
 
 def import_dydp_via_datastep(csv_path, libref, table):
     print(f"  Reading {csv_path}")
@@ -513,17 +619,17 @@ def import_dydp_via_datastep(csv_path, libref, table):
           length REPTDATE 8 BRANCH 8 ACCTNO 8 NAME $50 DEBIT 8 CREDIT 8
                  DEPTYPE $1 DPTYPE $1 PRODUCT 8 PRODCD $8 CURBAL 8
                  DYDPBAL 8 APPRLIMT 8 ACCYTD 8 OPENDT 8 MOVEMENT 8
-                 MVRANGE 8 CUSTCODE 8 SECOND 8;
+                 MVRANGE 8;
           infile "{csv_path}" dlm=',' dsd firstobs=2 lrecl=2000 missover truncover;
           input REPTDATE BRANCH ACCTNO NAME $ DEBIT CREDIT DEPTYPE $
                 DPTYPE $ PRODUCT PRODCD $ CURBAL DYDPBAL APPRLIMT
-                ACCYTD OPENDT MOVEMENT MVRANGE CUSTCODE SECOND;
+                ACCYTD OPENDT MOVEMENT MVRANGE;
           REPTDATE = input(put(REPTDATE, 8.), yymmdd8.);
           format REPTDATE yymmdd10.;
         run;
     """)
     elapsed = time.time() - t0
-    print(f"  OK DATA step import: {elapsed:.1f}s")
+    print(f"  ✓ DATA step import: {elapsed:.1f}s")
 
     log = rc.get('LOG', '')
     error_count = 0
@@ -531,13 +637,13 @@ def import_dydp_via_datastep(csv_path, libref, table):
         if 'ERROR' in line.upper():
             error_count += 1
             if error_count <= 5:
-                print(f"  WARN {line.strip()}")
+                print(f"  ⚠ {line.strip()}")
     if error_count > 5:
-        print(f"  WARN ... and {error_count - 5} more ERROR lines (suppressed)")
+        print(f"  ⚠ ... and {error_count - 5} more ERROR lines (suppressed)")
 
     n = sas_scalar(f"proc sql; select count(*) as N from {libref}.{table}")
     if n is not None:
-        print(f"  OK {libref}.{table} has {int(n):,} rows")
+        print(f"  ✓ {libref}.{table} has {int(n):,} rows")
     return elapsed
 
 print(f"\nImporting DYDP from {DYDP_CSV} via DATA step...")
@@ -546,11 +652,12 @@ import_dydp_via_datastep(DYDP_CSV, SAS_LIB_TEMP, 'DYDP')
 
 try:
     os.remove(DYDP_CSV)
-    print(f"  OK removed scratch CSV")
+    print(f"  ✓ removed scratch CSV")
 except OSError as e:
-    print(f"  WARN {e}")
+    print(f"  ⚠ {e}")
 
-# All monthly MIS files (DYPOSN removed)
+# All monthly MIS files (Islamic → /exdwh/host/mis/pibb/D{yyyy})
+upsert_sas(dyposn_pl, SAS_LIB_MIS, f'DYPOSN{reptmon:02d}')
 upsert_sas(dymvnt_pl, SAS_LIB_MIS, f'DYMVNT{reptmon:02d}')
 upsert_sas(dyibu_pl,  SAS_LIB_MIS, f'DYIBU{reptmon:02d}')
 upsert_sas(dyddcr_pl, SAS_LIB_MIS, f'DYDDCR{reptmon:02d}')
@@ -561,6 +668,7 @@ upsert_sas(dyace_pl,  SAS_LIB_MIS, f'DYACE{reptmon:02d}')
 if is_weekly_or_monthend and len(sdrnge_pl) > 0:
     save_sas(sdrnge_pl, SAS_LIB_MIS, f'SDRNGE{reptmon:02d}')
 
+# Islamic DDMV goes to MIS.DDMV (not MISQ.DDMV), simple append
 append_ddmv(ddmv_pl)
 
 # ============================================================================
@@ -568,11 +676,10 @@ append_ddmv(ddmv_pl)
 # ============================================================================
 
 print("\n" + "=" * 70)
-print("EIBDDEPE Complete")
+print("✓ EIIDDEPE Complete (Islamic)")
 print("=" * 70)
 print(f"Report Date : {reptdate.strftime('%d/%m/%Y')} (Week {nowk})")
 print(f"Input File  : {INPUT_FILE}")
-print(f"DDMV dedupe : {reptdat3.strftime('%d/%m/%Y')} (REPTDATE - 31)")
 print(f"Output dirs : MIS  = {MIS_PATH}")
 print(f"              MISQ = {MISQ_PATH}")
 print(f"              TEMP = {TEMP_PATH}")
