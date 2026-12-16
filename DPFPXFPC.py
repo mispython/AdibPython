@@ -1,581 +1,1833 @@
-#!/usr/bin/env python3
-"""
-EIIDLOAN - Islamic Daily Loan Movement Report
-Tracks daily changes in term loans, revolving credit, and HP accounts
-
-Inputs:
-  - EIIDLOAN/DATEFILE     : flat file (no extension)
-  - EIIDLOAN/LKP_BRANCH   : flat file (no extension)
-  - a_lnnote/enrh_ln_note_d{REPTDAY}.sas7bdat : SAS7BDAT (pyreadstat, chunked),
-                                                filtered to ENTITY_CD = 'PIBB'
-  - EIIDLOAN/lndly{prevday}.sas7bdat          : SAS7BDAT (previous-day snapshot,
-                                                branch column may be PENDBRH or BRANCH)
-
-Outputs (in EIIDLOAN output dir), all SAS7BDAT (written via saspy):
-  - lndly{DD}.sas7bdat
-  - mloan_<rdate>.sas7bdat, mcred_<rdate>.sas7bdat, mhp_<rdate>.sas7bdat
-  - dmloan_<rdate>.sas7bdat, dmcred_<rdate>.sas7bdat, dmhp_<rdate>.sas7bdat
-
-SAS-faithful date logic:
-  REPTDATE = INPUT(SUBSTR(PUT(EXTDATE, Z11.), 1, 8), MMDDYY8.);
-  PREVDATE = REPTDATE - 1;
-  DLETDATE = REPTDATE - 3;
-  IF MONTH(REPTDATE)=1 AND DAY(REPTDATE)=1 THEN YY=YEAR(REPTDATE)-1;
-                                            ELSE YY=YEAR(REPTDATE);
-
-SAS-faithful previous-day source:
-  DATA PLNNOTE / PHPLOAN / PREVCRE;
-    SET MIS1.LNDLY&PREVDAY;   <-- lndly{prevday}.sas7bdat
-    ...
-"""
-
-import duckdb
-import re
-from pathlib import Path
-from datetime import datetime, timedelta
-import pyreadstat
-import pandas as pd
-import tempfile
-import saspy
-
-
-# ---------------------------------------------------------------------------
-# TESTING CONTROLS
-# ---------------------------------------------------------------------------
-TESTING  = False     # set to False to process full data
-MAX_ROWS = None   # cap rows read per SAS7BDAT input when TESTING is True
-
-
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
-DATEFILE_PATH  = Path('/sasdata/rawdata/ln')
-BRANCH_PATH    = Path('/sasdata/rawdata/lookup')
-LNNOTE_DIR     = Path('/sas/ln/dwh/enrichment')
-
-
-CHUNK_SIZE = 5_000_000   # large enough to load each lndly file in one pass
-
-# Entity filter applied to today's LNNOTE feed
-ENTITY_CD = 'PIBB'
-
-TMP_DB_DIR = Path(tempfile.gettempdir()) / 'eiidloan_duckdb'
-TMP_DB_DIR.mkdir(parents=True, exist_ok=True)
-
-con = duckdb.connect()
-con.execute(f"SET temp_directory = '{TMP_DB_DIR}'")
-con.execute("SET preserve_insertion_order = false")
-
-
-# ---------------------------------------------------------------------------
-# 1. Read DATEFILE (flat file)
-# ---------------------------------------------------------------------------
-print(f"Reading DATEFILE: {DATEFILE_PATH}")
-with open(DATEFILE_PATH, 'r') as f:
-    first_line = f.readline().rstrip('\n')
-
-extdate      = int(first_line[0:11].strip())
-extdate_z11  = f"{extdate:011d}"
-reptdate_str = extdate_z11[0:8]                          # MMDDYYYY
-reptdate     = datetime.strptime(reptdate_str, '%m%d%Y') # no delta applied
-
-prevdate = reptdate - timedelta(days=1)
-dletdate = reptdate - timedelta(days=3)
-
-reptday = reptdate.day
-prevday = prevdate.day
-dletday = dletdate.day
-
-yy       = reptdate.year - 1 if (reptdate.month == 1 and reptdate.day == 1) else reptdate.year
-reptyear = reptdate.year
-prevyear = yy
-reptmon  = reptdate.month
-rdate    = reptdate.strftime('%d/%m/%Y')
-reptdate_num = int(reptdate.strftime('%y%m%d'))
-
-OUTPUT_DIR     = Path(f'/exdwh/host/mis/pibb/D{reptyear}')
-
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-# Previous-day file sits in PREVYEAR's folder (matters on 1 January)
-LNDLY_PREVYEAR = Path(f'/exdwh/host/mis/pibb/D{prevyear}/lndly{prevday:02d}.sas7bdat')
-
-print(f"Islamic Daily Loan Movement - {rdate}")
-print(f"  EXTDATE  : {extdate}")
-print(f"  REPTDATE : {reptdate.date()}  (num: {reptdate_num})")
-print(f"  PREVDATE : {prevdate.date()}")
-print(f"  DLETDATE : {dletdate.date()}")
-print(f"  REPTMON  : {reptmon:02d}")
-print(f"  REPTDAY  : {reptday:02d}")
-print(f"  LNDLY_PREVYEAR : {LNDLY_PREVYEAR}")
-if TESTING:
-    print(f"  *** TESTING MODE: row cap = {MAX_ROWS:,} per SAS7BDAT input ***")
-
-
-# ---------------------------------------------------------------------------
-# SAS session + libref writability probe
-# ---------------------------------------------------------------------------
-sas = saspy.SASsession()
-
-_PROBE_LIB  = '_probe'   # SAS libref: <= 8 chars, letters/digits/underscore
-_probe_path = str(OUTPUT_DIR).replace("'", "''")
-_probe      = sas.submit(f"libname {_PROBE_LIB} '{_probe_path}';")
-_probe_log  = _probe.get('LOG', '') if isinstance(_probe, dict) else str(_probe)
-if 'ERROR' in _probe_log.upper():
-    print("---- LIBREF PROBE FAILED — SAS cannot write to OUTPUT_DIR ----")
-    print(_probe_log)
-    raise RuntimeError(
-        f"SAS process cannot create libref at {OUTPUT_DIR}. "
-        f"Check mount/permissions between the Python and SAS subprocesses."
-    )
-sas.submit(f"libname {_PROBE_LIB} clear;")
-print(f"SAS libref probe OK for {OUTPUT_DIR}")
-
-
-# ---------------------------------------------------------------------------
-# Helper: SAS-safe names
-# ---------------------------------------------------------------------------
-_SAS_MEMBER_RE = re.compile(r'[^A-Za-z0-9_]')
-
-def _sas_member_name(stem: str) -> str:
-    name = _SAS_MEMBER_RE.sub('_', stem)
-    if not name or not (name[0].isalpha() or name[0] == '_'):
-        name = 'ds_' + name
-    return name[:32]
-
-def _sanitize_columns(df: pd.DataFrame) -> pd.DataFrame:
-    new_cols = []
-    for c in df.columns:
-        c2 = _SAS_MEMBER_RE.sub('_', str(c))
-        if not c2 or not (c2[0].isalpha() or c2[0] == '_'):
-            c2 = 'c_' + c2
-        new_cols.append(c2[:32])
-    df = df.copy()
-    df.columns = new_cols
-    return df
-
-
-# ---------------------------------------------------------------------------
-# Helper: write a DuckDB table to a SAS7BDAT file via saspy
-# ---------------------------------------------------------------------------
-def write_sas7bdat(table_name: str, out_path: Path):
-    df = _sanitize_columns(con.execute(f"SELECT * FROM {table_name}").df())
-
-    desired_stem = out_path.stem
-    sas_ds_name  = _sas_member_name(desired_stem)
-
-    sas_lib      = 'eiidout'
-    sas_lib_path = str(out_path.parent).replace("'", "''")
-    sas.submit(f"libname {sas_lib} '{sas_lib_path}';")
-
-    try:
-        sas.df2sd(df, table=sas_ds_name, libref=sas_lib, replace=True)
-    except Exception:
-        print(f"---- SAS LOG for {table_name} ----")
-        print(sas.lastlog())
-        raise
-    finally:
-        sas.submit(f"libname {sas_lib} clear;")
-
-    if sas_ds_name != desired_stem:
-        sanitised_path = out_path.parent / f"{sas_ds_name}.sas7bdat"
-        if sanitised_path.exists():
-            sanitised_path.replace(out_path)
-        else:
-            print(f"  WARNING: expected sanitised file {sanitised_path} not found "
-                  f"after SAS write of {desired_stem}")
-
-    print(f"  Wrote {out_path} ({len(df):,} rows)")
-
-
-# ---------------------------------------------------------------------------
-# Helper: stream a SAS7BDAT file into a DuckDB table.
-# ---------------------------------------------------------------------------
-def ingest_sas7bdat_to_table(sas_file: Path, table_name: str, select_cols: list):
-    """
-    Stream `sas_file` in chunks and INSERT the selected columns into `table_name`.
-
-    `select_cols` must be UPPERCASE names. The branch column may be provided as
-    either `PENDBRH` (raw enrh_ln_note feed) or `BRANCH` (our own lndly snapshot);
-    the helper normalises either to `BRANCH`/`branch`.
-    """
-    if not sas_file.exists():
-        raise FileNotFoundError(f"SAS7BDAT not found: {sas_file}")
-
-    _, meta = pyreadstat.read_sas7bdat(str(sas_file), metadataonly=True)
-    total = meta.number_rows
-    cols_upper = [c.upper() for c in meta.column_names]
-
-    # Branch column may be named PENDBRH (raw feed) or BRANCH (lndly snapshot).
-    if 'PENDBRH' in cols_upper:
-        branch_col = 'PENDBRH'
-    elif 'BRANCH' in cols_upper:
-        branch_col = 'BRANCH'
-    else:
-        raise ValueError(f"{sas_file.name}: neither PENDBRH nor BRANCH column present")
-
-    # Resolve required list against the actual branch column name
-    resolved_cols = []
-    for c in select_cols:
-        resolved_cols.append(branch_col if c == 'PENDBRH' else c)
-
-    miss = [c for c in resolved_cols if c not in cols_upper]
-    if miss:
-        raise ValueError(f"{sas_file.name}: missing columns {miss} "
-                         f"(available: {cols_upper})")
-
-    limit = total
-    if TESTING and MAX_ROWS is not None:
-        limit = min(total, MAX_ROWS)
-        print(f"  Ingesting {sas_file.name}: {total:,} rows available "
-              f"(TESTING cap -> reading {limit:,}); branch col = {branch_col}")
-    else:
-        print(f"  Ingesting {sas_file.name}: {total:,} rows; branch col = {branch_col}")
-
-    con.execute(f"""
-        CREATE OR REPLACE TABLE {table_name} (
-            acctno   BIGINT,
-            noteno   BIGINT,
-            name     VARCHAR,
-            balance  DOUBLE,
-            loantype BIGINT,
-            curbal   DOUBLE,
-            branch   BIGINT
-        )
-    """)
-
-    offset = 0       # rows READ from the file (before filtering)
-    kept = 0         # rows INSERTED into the table (after filtering)
-    chunk_idx = 0
-    while offset < limit:
-        chunk_idx += 1
-        read_n = min(CHUNK_SIZE, limit - offset)
-        df_chunk, _ = pyreadstat.read_sas7bdat(
-            str(sas_file), row_offset=offset, row_limit=read_n
-        )
-        if df_chunk.empty:
-            break
-
-        # Advance by rows read, not rows kept, so no chunk is read twice
-        offset += len(df_chunk)
-
-        df_chunk.columns = [c.upper() for c in df_chunk.columns]
-
-        df_chunk = df_chunk[resolved_cols].copy()
-
-        if branch_col != 'BRANCH':
-            df_chunk = df_chunk.rename(columns={branch_col: 'BRANCH'})
-
-        for c in ['ACCTNO', 'NOTENO', 'BALANCE', 'LOANTYPE', 'CURBAL', 'BRANCH']:
-            if c in df_chunk.columns:
-                df_chunk[c] = pd.to_numeric(df_chunk[c], errors='coerce')
-
-        df_chunk['ACCTNO']   = df_chunk['ACCTNO'].astype('Int64')
-        df_chunk['NOTENO']   = df_chunk['NOTENO'].astype('Int64')
-        df_chunk['LOANTYPE'] = df_chunk['LOANTYPE'].astype('Int64')
-        df_chunk['BRANCH']   = df_chunk['BRANCH'].astype('Int64')
-        df_chunk['BALANCE']  = df_chunk['BALANCE'].astype('float64')
-        df_chunk['CURBAL']   = df_chunk['CURBAL'].astype('float64')
-
-        df_chunk = df_chunk.rename(columns={
-            'ACCTNO':   'acctno',
-            'NOTENO':   'noteno',
-            'NAME':     'name',
-            'BALANCE':  'balance',
-            'LOANTYPE': 'loantype',
-            'CURBAL':   'curbal',
-            'BRANCH':   'branch',
-        })
-
-        con.register(f'_chunk_{table_name}_{chunk_idx}', df_chunk)
-        con.execute(f"INSERT INTO {table_name} SELECT * FROM _chunk_{table_name}_{chunk_idx}")
-        con.unregister(f'_chunk_{table_name}_{chunk_idx}')
-
-        kept += len(df_chunk)
-        print(f"    chunk {chunk_idx}: read {offset:,} / {limit:,}; kept {kept:,}")
-        del df_chunk
-
-    print(f"  Finished {table_name}: {kept:,} rows kept of {offset:,} read")
-
-
-# ---------------------------------------------------------------------------
-# 2-3. SAS filters today's LNNOTE and writes LNDLY{reptday} in one pass,
-#      so only the needed rows and columns ever reach Python.
-# ---------------------------------------------------------------------------
-lnnote_file = LNNOTE_DIR / f"enrh_ln_note_d{reptday:02d}.sas7bdat"
-if not lnnote_file.exists():
-    raise FileNotFoundError(f"SAS7BDAT not found: {lnnote_file}")
-
-lndly_today_sas = OUTPUT_DIR / f"lndly{reptday:02d}.sas7bdat"
-obs_opt = f"obs={MAX_ROWS}" if TESTING and MAX_ROWS is not None else ""
-in_path  = str(LNNOTE_DIR).replace("'", "''")
-out_path = str(OUTPUT_DIR).replace("'", "''")
-
-print(f"Filtering LNNOTE in SAS: {lnnote_file}")
-started = datetime.now()
-result = sas.submit(f"""
-    libname lnin '{in_path}' access=readonly;
-    libname lnout '{out_path}';
-    data lnout.lndly{reptday:02d};
-        set lnin.{lnnote_file.stem}
-            (keep=acctno noteno name balance loantype curbal pendbrh entity_cd
-             where=(entity_cd='{ENTITY_CD}') {obs_opt});
-        rename pendbrh=branch;
-        drop entity_cd;
-    run;
-    libname lnin clear;
-    libname lnout clear;
-""")
-
-# Stop on failure, otherwise an old lndly file of the same day could be read
-if re.search(r'^ERROR', result['LOG'], re.MULTILINE):
-    print(result['LOG'])
-    raise RuntimeError("SAS failed to build today's LNDLY file")
-print(f"  SAS step finished in {datetime.now() - started}")
-
-REQUIRED_COLS = ['ACCTNO', 'NOTENO', 'NAME', 'BALANCE', 'LOANTYPE', 'CURBAL', 'PENDBRH']
-ingest_sas7bdat_to_table(lndly_today_sas, 'loan_raw', REQUIRED_COLS)
-
-con.execute("CREATE OR REPLACE VIEW loan AS SELECT * FROM loan_raw")
-
-
-# ---------------------------------------------------------------------------
-# 4. Split into LNNOTE / REVCRE / HPLOAN
-# ---------------------------------------------------------------------------
-REVCRE_TYPES = (302, 350, 364, 365, 506, 902, 903, 910, 925, 951)
-HPLOAN_TYPES = (128, 130, 380, 381, 700, 705)
-revcre_in = ",".join(str(x) for x in REVCRE_TYPES)
-hploan_in = ",".join(str(x) for x in HPLOAN_TYPES)
-
-con.execute(f"CREATE OR REPLACE TABLE lnnote AS SELECT * FROM loan WHERE loantype NOT IN ({revcre_in}, {hploan_in})")
-con.execute(f"CREATE OR REPLACE TABLE revcre AS SELECT * FROM loan WHERE loantype IN ({revcre_in})")
-con.execute(f"CREATE OR REPLACE TABLE hploan AS SELECT * FROM loan WHERE loantype IN ({hploan_in})")
-
-
-# ---------------------------------------------------------------------------
-# 5. Current-day branch summaries
-# ---------------------------------------------------------------------------
-con.execute("CREATE OR REPLACE TABLE loansum AS SELECT branch, COUNT(*) AS noacct, SUM(balance) AS brlnamt FROM lnnote GROUP BY branch")
-con.execute("CREATE OR REPLACE TABLE revsumm AS SELECT branch, COUNT(*) AS revacc, SUM(balance) AS brrvamt FROM revcre GROUP BY branch")
-con.execute("CREATE OR REPLACE TABLE hpsumm  AS SELECT branch, COUNT(*) AS hpacc,  SUM(balance) AS brhpamt FROM hploan GROUP BY branch")
-
-
-# ---------------------------------------------------------------------------
-# 6. Previous-day input (SAS: SET MIS1.LNDLY&PREVDAY)
-#    Source: lndly{prevday}.sas7bdat
-# ---------------------------------------------------------------------------
-print(f"Reading previous day (SAS7BDAT): {LNDLY_PREVYEAR}")
-
-HAVE_PREV   = False
-prev_source = None
-
-if LNDLY_PREVYEAR.exists():
-    ingest_sas7bdat_to_table(
-        LNDLY_PREVYEAR, 'prev_loan',
-        ['ACCTNO', 'NOTENO', 'NAME', 'BALANCE', 'LOANTYPE', 'CURBAL', 'PENDBRH']
-    )
-    HAVE_PREV   = True
-    prev_source = str(LNDLY_PREVYEAR)
-else:
-    print("  WARNING: no previous-day SAS7BDAT found — previous-day tables will be empty.")
-
-if HAVE_PREV:
-    print(f"  Using previous-day source: {prev_source}")
-    con.execute(f"CREATE OR REPLACE TABLE plnnote  AS SELECT * FROM prev_loan WHERE loantype NOT IN ({revcre_in}, {hploan_in})")
-    con.execute(f"CREATE OR REPLACE TABLE prevcre  AS SELECT * FROM prev_loan WHERE loantype IN ({revcre_in})")
-    con.execute(f"CREATE OR REPLACE TABLE phploan  AS SELECT * FROM prev_loan WHERE loantype IN ({hploan_in})")
-
-    con.execute("CREATE OR REPLACE TABLE ploansum AS SELECT branch, COUNT(*) AS pnoacct, SUM(balance) AS pbrlnamt FROM plnnote GROUP BY branch")
-    con.execute("CREATE OR REPLACE TABLE prevsumm AS SELECT branch, COUNT(*) AS prevacc, SUM(balance) AS pbrrvamt FROM prevcre GROUP BY branch")
-    con.execute("CREATE OR REPLACE TABLE phpsumm  AS SELECT branch, COUNT(*) AS phpacc,  SUM(balance) AS pbrhpamt FROM phploan GROUP BY branch")
-else:
-    con.execute("CREATE OR REPLACE TABLE ploansum AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS pnoacct, 0::DOUBLE AS pbrlnamt WHERE FALSE")
-    con.execute("CREATE OR REPLACE TABLE prevsumm AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS prevacc, 0::DOUBLE AS pbrrvamt WHERE FALSE")
-    con.execute("CREATE OR REPLACE TABLE phpsumm  AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS phpacc,  0::DOUBLE AS pbrhpamt WHERE FALSE")
-
-
-# ---------------------------------------------------------------------------
-# 7. Read LKP_BRANCH (flat file)
-# ---------------------------------------------------------------------------
-print(f"Reading LKP_BRANCH: {BRANCH_PATH}")
-
-branch_rows = []
-with open(BRANCH_PATH, 'r') as f:
-    for line in f:
-        line = line.rstrip('\n')
-        if not line.strip():
-            continue
-        branch_s = line[1:4].strip()
-        abbrev   = line[5:8].strip()
-        brchname = line[11:41].strip()
-        if not branch_s:
-            continue
-        try:
-            branch_val = int(branch_s)
-        except ValueError:
-            continue
-        branch_rows.append({'branch': branch_val, 'abbrev': abbrev, 'brchname': brchname})
-
-branch_df = pd.DataFrame(branch_rows, columns=['branch', 'abbrev', 'brchname'])
-print(f"  Loaded {len(branch_df)} branch records")
-
-con.register('branch_df', branch_df)
-con.execute("CREATE OR REPLACE TABLE branch AS SELECT branch, abbrev, brchname FROM branch_df")
-
-
-# ---------------------------------------------------------------------------
-# 8. MLOAN / MCRED / MHP
-# ---------------------------------------------------------------------------
-con.execute("""
-    CREATE OR REPLACE TABLE mloan AS
-    SELECT l.branch, b.abbrev, b.brchname,
-        COALESCE(l.brlnamt,  0) AS brlnamt,
-        COALESCE(p.pbrlnamt, 0) AS pbrlnamt,
-        COALESCE(l.noacct,   0) AS noacct,
-        COALESCE(l.brlnamt,  0) - COALESCE(p.pbrlnamt, 0) AS varianln
-    FROM loansum l
-    LEFT JOIN ploansum p ON l.branch = p.branch
-    LEFT JOIN branch   b ON l.branch = b.branch
-""")
-con.execute("""
-    CREATE OR REPLACE TABLE mcred AS
-    SELECT r.branch, b.abbrev, b.brchname,
-        COALESCE(r.brrvamt,  0) AS brrvamt,
-        COALESCE(p.pbrrvamt, 0) AS pbrrvamt,
-        COALESCE(r.revacc,   0) AS revacc,
-        COALESCE(r.brrvamt,  0) - COALESCE(p.pbrrvamt, 0) AS varianrv
-    FROM revsumm r
-    LEFT JOIN prevsumm p ON r.branch = p.branch
-    LEFT JOIN branch   b ON r.branch = b.branch
-""")
-con.execute("""
-    CREATE OR REPLACE TABLE mhp AS
-    SELECT h.branch, b.abbrev, b.brchname,
-        COALESCE(h.brhpamt,  0) AS brhpamt,
-        COALESCE(p.pbrhpamt, 0) AS pbrhpamt,
-        COALESCE(h.hpacc,    0) AS hpacc,
-        COALESCE(h.brhpamt,  0) - COALESCE(p.pbrhpamt, 0) AS varianhp
-    FROM hpsumm h
-    LEFT JOIN phpsumm p ON h.branch = p.branch
-    LEFT JOIN branch  b ON h.branch = b.branch
-""")
-
-rdate_file = rdate.replace('/', '-')
-write_sas7bdat('mloan', OUTPUT_DIR / f"mloan_{rdate_file}.sas7bdat")
-write_sas7bdat('mcred', OUTPUT_DIR / f"mcred_{rdate_file}.sas7bdat")
-write_sas7bdat('mhp',   OUTPUT_DIR / f"mhp_{rdate_file}.sas7bdat")
-
-
-# ---------------------------------------------------------------------------
-# 9. Per-account movement reports (only if previous-day data was available)
-# ---------------------------------------------------------------------------
-if HAVE_PREV:
-    con.execute("CREATE OR REPLACE TABLE dloan1  AS SELECT acctno, SUM(balance) AS dltotol FROM lnnote GROUP BY acctno")
-    con.execute("CREATE OR REPLACE TABLE dcred1  AS SELECT acctno, SUM(balance) AS drtotol FROM revcre GROUP BY acctno")
-    con.execute("CREATE OR REPLACE TABLE dhp1    AS SELECT acctno, SUM(balance) AS dhptotol FROM hploan GROUP BY acctno")
-    con.execute("CREATE OR REPLACE TABLE pdloan1 AS SELECT acctno, SUM(balance) AS pdltotol FROM plnnote GROUP BY acctno")
-    con.execute("CREATE OR REPLACE TABLE pdcred1 AS SELECT acctno, SUM(balance) AS pdrtotol FROM prevcre GROUP BY acctno")
-    con.execute("CREATE OR REPLACE TABLE pdhp1   AS SELECT acctno, SUM(balance) AS pdhptoto FROM phploan GROUP BY acctno")
-
-    con.execute("""
-        CREATE OR REPLACE TABLE dmloan_check AS
-        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
-               COALESCE(d.dltotol, 0) AS dltotol,
-               COALESCE(p.pdltotol, 0) AS pdltotol
-        FROM dloan1 d FULL OUTER JOIN pdloan1 p ON d.acctno = p.acctno
-        WHERE ABS(COALESCE(d.dltotol, 0) - COALESCE(p.pdltotol, 0)) >= 500000
-    """)
-    con.execute("""
-        CREATE OR REPLACE TABLE dmcred_check AS
-        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
-               COALESCE(d.drtotol, 0) AS drtotol,
-               COALESCE(p.pdrtotol, 0) AS pdrtotol
-        FROM dcred1 d FULL OUTER JOIN pdcred1 p ON d.acctno = p.acctno
-        WHERE ABS(COALESCE(d.drtotol, 0) - COALESCE(p.pdrtotol, 0)) >= 500000
-    """)
-    con.execute("""
-        CREATE OR REPLACE TABLE dmhp_check AS
-        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
-               COALESCE(d.dhptotol, 0) AS dhptotol,
-               COALESCE(p.pdhptoto, 0) AS pdhptoto
-        FROM dhp1 d FULL OUTER JOIN pdhp1 p ON d.acctno = p.acctno
-        WHERE ABS(COALESCE(d.dhptotol, 0) - COALESCE(p.pdhptoto, 0)) >= 500000
-    """)
-
-    con.execute("""
-        CREATE OR REPLACE TABLE dmloan AS
-        SELECT DISTINCT ON (l.acctno)
-            l.acctno, l.name, l.branch, b.abbrev,
-            c.dltotol, c.pdltotol, c.dltotol - c.pdltotol AS movement
-        FROM lnnote l
-        JOIN dmloan_check c ON l.acctno = c.acctno
-        LEFT JOIN branch  b ON l.branch = b.branch
-        ORDER BY l.acctno, l.noteno
-    """)
-    con.execute("""
-        CREATE OR REPLACE TABLE dmcred AS
-        SELECT DISTINCT ON (r.acctno)
-            r.acctno, r.name, r.branch, b.abbrev,
-            c.drtotol, c.pdrtotol, c.drtotol - c.pdrtotol AS movement
-        FROM revcre r
-        JOIN dmcred_check c ON r.acctno = c.acctno
-        LEFT JOIN branch   b ON r.branch = b.branch
-        ORDER BY r.acctno, r.noteno
-    """)
-    con.execute("""
-        CREATE OR REPLACE TABLE dmhp AS
-        SELECT DISTINCT ON (h.acctno)
-            h.acctno, h.name, h.branch, b.abbrev,
-            c.dhptotol, c.pdhptoto, c.dhptotol - c.pdhptoto AS movement
-        FROM hploan h
-        JOIN dmhp_check c ON h.acctno = c.acctno
-        LEFT JOIN branch  b ON h.branch = b.branch
-        ORDER BY h.acctno, h.noteno
-    """)
-
-    write_sas7bdat('dmloan', OUTPUT_DIR / f"dmloan_{rdate_file}.sas7bdat")
-    write_sas7bdat('dmcred', OUTPUT_DIR / f"dmcred_{rdate_file}.sas7bdat")
-    write_sas7bdat('dmhp',   OUTPUT_DIR / f"dmhp_{rdate_file}.sas7bdat")
-
-    loan_mvmt = con.execute("SELECT COUNT(*) FROM dmloan").fetchone()[0]
-    cred_mvmt = con.execute("SELECT COUNT(*) FROM dmcred").fetchone()[0]
-    hp_mvmt   = con.execute("SELECT COUNT(*) FROM dmhp").fetchone()[0]
-else:
-    print("  Skipping movement reports (no previous-day source found).")
-    loan_mvmt = cred_mvmt = hp_mvmt = 0
-
-
-# ---------------------------------------------------------------------------
-# 10. Summary
-# ---------------------------------------------------------------------------
-print(f"""
-Islamic Daily Loan Movement Report Complete
-Date: {rdate}
-
-Previous-day source used: {prev_source or 'NONE (movement reports skipped)'}
-
-Branch Summaries:
-  1. MLOAN - Term Loan Outstanding by Branch
-  2. MCRED - Revolving Credit Outstanding by Branch
-  3. MHP   - HP Outstanding by Branch
-
-Customer Movements (>= RM 500K):
-  - Term Loans       : {loan_mvmt} accounts
-  - Revolving Credit : {cred_mvmt} accounts
-  - HP Loans         : {hp_mvmt} accounts
-
-Output Files (SAS7BDAT):
-  - mloan_{rdate_file}.sas7bdat
-  - mcred_{rdate_file}.sas7bdat
-  - mhp_{rdate_file}.sas7bdat
-  - dmloan_{rdate_file}.sas7bdat   (emitted only if previous-day source present)
-  - dmcred_{rdate_file}.sas7bdat   (emitted only if previous-day source present)
-  - dmhp_{rdate_file}.sas7bdat     (emitted only if previous-day source present)
-  - lndly{reptday:02d}.sas7bdat
-
-Testing mode: {'ON' if TESTING else 'OFF'} (MAX_ROWS = {MAX_ROWS if TESTING else 'n/a'})
-""")
-
-con.close()
-sas.endsas()
-print(f"Completed: {OUTPUT_DIR}")
+The SAS System
+
+1          ;*';*";*/;quit;run;
+2          OPTIONS PAGENO=MIN;
+3          %LET _CLIENTTASKLABEL='Program';
+4          %LET _CLIENTPROCESSFLOWNAME='Standalone Not In Project';
+5          %LET _CLIENTPROJECTPATH='';
+6          %LET _CLIENTPROJECTPATHHOST='';
+7          %LET _CLIENTPROJECTNAME='';
+8          %LET _SASPROGRAMFILE='';
+9          %LET _SASPROGRAMFILEHOST='';
+10         
+11         ODS _ALL_ CLOSE;
+12         OPTIONS DEV=SVG;
+13         GOPTIONS XPIXELS=0 YPIXELS=0;
+14         %macro HTML5AccessibleGraphSupported;
+15             %if %_SAS_VERCOMP_FV(9,4,4, 0,0,0) >= 0 %then ACCESSIBLE_GRAPH;
+16         %mend;
+17         FILENAME EGHTML TEMP;
+18         ODS HTML5(ID=EGHTML) FILE=EGHTML
+19             OPTIONS(BITMAP_MODE='INLINE')
+20             %HTML5AccessibleGraphSupported
+21             ENCODING='utf-8'
+22             STYLE=HtmlBlue
+23             NOGTITLE
+24             NOGFOOTNOTE
+25             GPATH=&sasworklocation
+26         ;
+NOTE: Writing HTML5(EGHTML) Body file: EGHTML
+27         
+28         FILENAME DP '/host_pq/dwh/input/DEPOSIT/';
+29         
+30         /*OPTIONS YEARCUTOFF=1990;*/
+31         *;
+
+
+32         DATA REPTDATE;
+33            KEEP REPTDATE;
+34         
+35         	REPTDATE = today() -1;
+36            CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
+37            CALL SYMPUT('REPTMON',PUT(MONTH(REPTDATE),Z2.));
+38            CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
+39            CALL SYMPUT('RDATE',PUT(REPTDATE,8.));
+40         RUN;
+
+NOTE: Compression was disabled for data set WORK.REPTDATE because compression overhead would increase the size of the data set.
+NOTE: The data set WORK.REPTDATE has 1 observations and 1 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+41         *;
+42         */ LIBNAME MIS "/exdwh/host/mis/D&REPTYEAR";
+43         LIBNAME MIS "/stgsrcsys/host/uat/maa/python/input/";
+NOTE: Libref MIS was successfully assigned as follows: 
+      Engine:        V9 
+      Physical Name: /stgsrcsys/host/uat/maa/python/input
+44         *;
+The SAS System
+
+45         DATA FD;
+46            KEEP BRANCH ACCTNO CURBAL INTPLAN LMATDT;
+47            INFILE DP("DPDARPGS_FB_20261215") LRECL=1747 RECFM=F PAD;
+48            INPUT @3 BANKNO PD2. @24 REPTNO PD3. @27 FMTCODE PD2. @;
+49            IF BANKNO = 33 AND REPTNO = 4001 AND FMTCODE IN (1,2);
+50            INPUT @106 BRANCH  PD4.
+51                  @110 ACCTNO  PD6.
+52                  @155 OPENIND $1.
+53                  @156 CURBAL  PD6.2
+54                  @208 INTPLAN PD2.
+55                  @392 LMATDATE PD6.;
+56            IF OPENIND IN ('D','O')       AND
+57               ((340 <= INTPLAN <= 359)   OR
+58                (448 <= INTPLAN <= 459)   OR
+59                (461 <= INTPLAN <= 469)   OR
+60                (580 <= INTPLAN <= 599)   OR
+61                (660 <= INTPLAN <= 740));
+62            IF LMATDATE NE (0) THEN DO;
+63               LMDATES = INPUT(SUBSTR(PUT(LMATDATE,Z11.),1,8),MMDDYY8.);
+64               LMATDT  = LMDATES;
+65            END;
+66            ELSE LMATDT = 0;
+67         
+68         
+69         
+70         *;
+71         *------------------------------------------------*
+72         *  SUMMARISE BY BRANCH, INTPLAN BEFORE STORING   *
+73         *------------------------------------------------*;
+
+NOTE: The infile library DP is:
+      Directory=/host_pq/dwh/input/DEPOSIT,
+      Owner Name=root,Group Name=sas,
+      Access Permission=drwxrwxr-x,
+      Last Modified=16Dec2026:18:00:28
+
+NOTE: The infile DP("DPDARPGS_FB_20261215") is:
+      Filename=/host_pq/dwh/input/DEPOSIT/DPDARPGS_FB_20261215,
+      Owner Name=root,Group Name=sas,
+      Access Permission=-rwxrwxr-x,
+      Last Modified=16Dec2026:02:54:41,
+      File Size (bytes)=73759784769
+
+NOTE: Invalid data for BANKNO in line 1 3-4.
+NOTE: Invalid data for REPTNO in line 1 24-26.
+NOTE: Invalid data for FMTCODE in line 1 27-28.
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+1   CHAR  .}......ððððððððððððððð.............................................................................
+    ZONE  07000000FFFFFFFFFFFFFFF00000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0D0F000C00000000000000000C0C0C0000000000000000000000000000000000000000000000000000000000000000000000
+
+     101  ....... &4... &4... &5...@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000011223911223811223000444444444444444444444444444444444444444444444444444444444444444444444444444
+    NUMR  0000C25064F24064F26065F00000000000000000000000000000000000000000000000000000000000000000000000000000
+     201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=1
+NOTE: Invalid data for BANKNO in line 2 3-4.
+NOTE: Invalid data for REPTNO in line 2 24-26.
+NOTE: Invalid data for FMTCODE in line 2 27-28.
+
+2   CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_@ñô@@@ñ@....% &&.ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...P.?Ö...7.<.............%.&...p2_......u.÷öõôððò@@
+    ZONE  0000100020000754FF444F4008022228CECD4CC4CCDD4444000513D000383000000000000021280073500000070FFFFFFF44
+    NUMR  0000C000F10012F0140001007C95066C331501803866000000007F600175C00000C00100C9546F2202F0000F15F765400200
+
+     201  @@0..oÔ0/ÁÕ....x<....T,.......$&&...p2O.%.&..oÔ....4.âÁ@ñ.........8.\ÉÕ..................É@ô@.......
+    ZONE  443006D32CD00007300005200000002227007340212806D000030EC4F000000000305CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500028C00004C00000C9466F2202F9546F0F400004C210100000C00185C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........7.<ô÷ðöñòðñõõõð.% &&....
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000383FFFFFFFFFFFF022228000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00175C47061201555095066C004
+
+     401  yE,@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  742400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  95C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=2
+NOTE: Invalid data for BANKNO in line 3 3-4.
+NOTE: Invalid data for REPTNO in line 3 24-26.
+NOTE: Invalid data for FMTCODE in line 3 27-28.
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+3   CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....7.<....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000003830001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000175C000F
+
+     301  .............................7.<....................................................................
+    ZONE  0000000000000000000000000000038300010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000175C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................7.<.....7.<......x<......................x<.....5."),......`..|..
+    ZONE  0000000000000000000000000000000000038300000383000000730000000000000000000000730000038222000000698700
+    NUMR  0000000C000F0000000C000F000F0C0000175C0000175C0000028C0000000C0000000C0000028C000055429C000006039C00
+
+     601  .................................BE.......T,......................................A,................
+    ZONE  0000000000000000000000000000000004411900005200000000000000000000000000000000000000420000000000000000
+    NUMR  0000000C0000000C000F0000000C000052568C00004C00000C000000C000000C0000000C000F0000021C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............7.<.....5."),........................................................................
+    ZONE  0000000000000003830000038222000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000175C000055429C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=3
+NOTE: Invalid data for BANKNO in line 4 3-4.
+NOTE: Invalid data for REPTNO in line 4 24-26.
+NOTE: Invalid data for FMTCODE in line 4 27-28.
+
+4   CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....7.<....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000003830001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000175C000F
+
+     301  .............................7.<....................................................................
+    ZONE  0000000000000000000000000000038300010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000175C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................7.<.....7.<......x<......................x<.....5."),......`..|..
+    ZONE  0000000000000000000000000000000000038300000383000000730000000000000000000000730000038222000000698700
+    NUMR  0000000C000F0000000C000F000F0C0000175C0000175C0000028C0000000C0000000C0000028C000055429C000006039C00
+
+     601  .................................BE.......T,......................................A,................
+    ZONE  0000000000000000000000000000000004411900005200000000000000000000000000000000000000420000000000000000
+    NUMR  0000000C0000000C000F0000000C000052568C00004C00000C000000C000000C0000000C000F0000021C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............7.<.....5."),........................................................................
+    ZONE  0000000000000003830000038222000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000175C000055429C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=4
+NOTE: Invalid data for BANKNO in line 5 3-4.
+NOTE: Invalid data for REPTNO in line 5 24-26.
+NOTE: Invalid data for FMTCODE in line 5 27-28.
+
+5   CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_@ñô@@@ñ@..... &"<ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...ApoÖ...Xr................./..p!.........÷öõôððò@@
+    ZONE  0000100020000754FF444F4008012223CECD4CC4CCDD4444000476D000571000000000000011020072100000080FFFFFFF44
+    NUMR  0000C000F10012F0140001007C81062C331501803866000000110F600382C00000C00300C2194F2201F0000F10F765400200
+
+     201  @@0..oÔ0/ÁÕ....A.....$|........&"/..p!...../.oÔ....$|âÁ@ñ.........Xr.ÉÕ..................É@ô@.......
+    ZONE  443006D32CD00004800002700000001222007200110206D000027EC4F000000000571CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500071C00024C00000C8062F2201F2194F0F400024C210100000C00382C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........Xr.ô÷ðöñòðñõõõð.. &"<...
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000571FFFFFFFFFFFF012223000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00382C47061201555081062C004
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     401  ...@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  911400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  35C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=5
+NOTE: Invalid data for BANKNO in line 6 3-4.
+NOTE: Invalid data for REPTNO in line 6 24-26.
+NOTE: Invalid data for FMTCODE in line 6 27-28.
+
+6   CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....Xr.....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000005710001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000382C000F
+
+     301  .............................Xr.....................................................................
+    ZONE  0000000000000000000000000000057100010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000382C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................Xr......Xr.......A.......................A....."(.R7l......i.b...
+    ZONE  0000000000000000000000000000000000057100000571000000480000000000000000000000480000228536000001606000
+    NUMR  0000000C000F0000000C000F000F0C0000382C0000382C0000071C0000000C0000000C0000071C000028327C000007932C00
+
+     601  ................................"FRU.l....$|......................................El................
+    ZONE  0000000000000000000000000000000024559600002700000000000000000000000000000000000000460000000000000000
+    NUMR  0000000C0000000C000F0000000C000026259C00024C00000C000000C000000C0000000C000F0000065C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............Xr....."(.R7l........................................................................
+    ZONE  0000000000000005710000228536000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000382C000028327C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=6
+NOTE: Invalid data for BANKNO in line 7 3-4.
+NOTE: Invalid data for REPTNO in line 7 24-26.
+NOTE: Invalid data for FMTCODE in line 7 27-28.
+
+7   CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....Xr.....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000005710001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000382C000F
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     301  .............................Xr.....................................................................
+    ZONE  0000000000000000000000000000057100010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000382C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................Xr......Xr.......A.......................A....."(.R7l......i.b...
+    ZONE  0000000000000000000000000000000000057100000571000000480000000000000000000000480000228536000001606000
+    NUMR  0000000C000F0000000C000F000F0C0000382C0000382C0000071C0000000C0000000C0000071C000028327C000007932C00
+
+     601  ................................"FRU.l....$|......................................El................
+    ZONE  0000000000000000000000000000000024559600002700000000000000000000000000000000000000460000000000000000
+    NUMR  0000000C0000000C000F0000000C000026259C00024C00000C000000C000000C0000000C000F0000065C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............Xr....."(.R7l........................................................................
+    ZONE  0000000000000005710000228536000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000382C000028327C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=7
+NOTE: Invalid data for BANKNO in line 8 3-4.
+NOTE: Invalid data for REPTNO in line 8 24-26.
+NOTE: Invalid data for FMTCODE in line 8 27-28.
+
+8   CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_@ñô@@@ñ@..... &&.ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...B..Ö...S.|.........0.........a!.......p.÷öõôððò@@
+    ZONE  0000100020000754FF444F4008012220CECD4CC4CCDD4444000419D000507000000000300011180062700000070FFFFFFF44
+    NUMR  0000C000F10012F0140001007C97066C331501803866000000126F600130C00000C00100C6796F2211F0000F10F765400200
+
+     201  @@0..?Ô0.ÁÕ.....<....d.........&%...a!o......?Ô....BLâÁ@ñ.........S"LÉÕ..................É@ô@.......
+    ZONE  443003D31CD00001300006100000001229006260111803D000044EC4F000000000524CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500024C00004C00000C9665F2211F6796F0F400002C210100000C00132C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........S.|ô÷ðöñòðñõõõð.. &&....
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000507FFFFFFFFFFFF012220000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00130C47061201555097066C004
+
+     401  eu<@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  673400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  55C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=8
+NOTE: Invalid data for BANKNO in line 9 3-4.
+NOTE: Invalid data for REPTNO in line 9 24-26.
+NOTE: Invalid data for FMTCODE in line 9 27-28.
+
+9   CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....S.|....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000005070001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000130C000F
+
+     301  .............................S.|....................................................................
+    ZONE  0000000000000000000000000000050700010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000130C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................S.|.....S.|.......<.......................<.....3.2F........cF...
+    ZONE  0000000000000000000000000000000000050700000507000000130000000000000000000000130000039349000000164900
+    NUMR  0000000C000F0000000C000F000F0C0000130C0000130C0000024C0000000C0000000C0000024C000063926C000007236C00
+
+     601  .................................A........d.......................................`.................
+    ZONE  0000000000000000000000000000000004199800006100000000000000000000000000000000000000610000000000000000
+    NUMR  0000000C0000000C000F0000000C000061153C00004C00000C000000C000000C0000000C000F0000020C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1601  ...............S.|.....3.2F.........................................................................
+    ZONE  0000000000000005070000039349000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000130C000063926C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=9
+NOTE: Invalid data for BANKNO in line 10 3-4.
+NOTE: Invalid data for REPTNO in line 10 24-26.
+NOTE: Invalid data for FMTCODE in line 10 27-28.
+
+10  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....S.|....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000005070001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000130C000F
+
+     301  .............................S.|....................................................................
+    ZONE  0000000000000000000000000000050700010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000130C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................S.|.....S.|.......<.......................<.....3.2F........cF...
+    ZONE  0000000000000000000000000000000000050700000507000000130000000000000000000000130000039349000000164900
+    NUMR  0000000C000F0000000C000F000F0C0000130C0000130C0000024C0000000C0000000C0000024C000063926C000007236C00
+
+     601  .................................A........d.......................................`.................
+    ZONE  0000000000000000000000000000000004199800006100000000000000000000000000000000000000610000000000000000
+    NUMR  0000000C0000000C000F0000000C000061153C00004C00000C000000C000000C0000000C000F0000020C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............S.|.....3.2F.........................................................................
+    ZONE  0000000000000005070000039349000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000130C000063926C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=10
+NOTE: Invalid data for BANKNO in line 11 3-4.
+NOTE: Invalid data for REPTNO in line 11 24-26.
+NOTE: Invalid data for FMTCODE in line 11 27-28.
+
+11  CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_@ñô@@@ñ@..... &'.ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...Bc.Ö...'P............... '...p._......e.÷öõôððò@@
+    ZONE  0000100020000754FF444F4008102228CECD4CC4CCDD4444000469D000259000000000000102290071500000060FFFFFFF44
+    NUMR  0000C000F10012F0140001007C05067C331501803866000000123F600270C00000C00200C0507F2200F0000F15F765400200
+
+     201  @@0..?Ô0.ÁÕ..........t.........&'...p.O.. '..?Ô....B|âÁ@ñ.........'.<ÉÕ..................É@ô@.......
+    ZONE  443003D31CD00001000007100000010227007141022903D000047EC4F000000000283CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500046C00004C00000C0467F2200F0507F0F400002C210100000C00272C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........'P.ô÷ðöñòðñõõõð.. &'....
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000259FFFFFFFFFFFF102228000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00270C47061201555005067C004
+
+     401  R.\@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  505400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  25C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=11
+NOTE: Invalid data for BANKNO in line 12 3-4.
+NOTE: Invalid data for REPTNO in line 12 24-26.
+NOTE: Invalid data for FMTCODE in line 12 27-28.
+
+12  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....'P.....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000002590001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000270C000F
+
+     301  .............................'P.....................................................................
+    ZONE  0000000000000000000000000000025900010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000270C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................'P......'P......................................0b@........(FX...
+    ZONE  0000000000000000000000000000000000025900000259000000100000000000000000000000100000036480000001245100
+    NUMR  0000000C000F0000000C000F000F0C0000270C0000270C0000046C0000000C0000000C0000046C000070207C000000868C00
+
+     601  .................................@..E.....t.......................................u<................
+    ZONE  0000000000000000000000000000000004984100007100000000000000000000000000000000000000730000000000000000
+    NUMR  0000000C0000000C000F0000000C000070075C00004C00000C000000C000000C0000000C000F0000035C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............'P......0b@..........................................................................
+    ZONE  0000000000000002590000036480000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000270C000070207C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=12
+NOTE: Invalid data for BANKNO in line 13 3-4.
+NOTE: Invalid data for REPTNO in line 13 24-26.
+NOTE: Invalid data for FMTCODE in line 13 27-28.
+
+13  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....'P.....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000002590001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000270C000F
+
+     301  .............................'P.....................................................................
+    ZONE  0000000000000000000000000000025900010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000270C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................'P......'P......................................0b@........(FX...
+    ZONE  0000000000000000000000000000000000025900000259000000100000000000000000000000100000036480000001245100
+    NUMR  0000000C000F0000000C000F000F0C0000270C0000270C0000046C0000000C0000000C0000046C000070207C000000868C00
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     601  .................................@..E.....t.......................................u<................
+    ZONE  0000000000000000000000000000000004984100007100000000000000000000000000000000000000730000000000000000
+    NUMR  0000000C0000000C000F0000000C000070075C00004C00000C000000C000000C0000000C000F0000035C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............'P......0b@..........................................................................
+    ZONE  0000000000000002590000036480000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000270C000070207C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=13
+NOTE: Invalid data for BANKNO in line 14 3-4.
+NOTE: Invalid data for REPTNO in line 14 24-26.
+NOTE: Invalid data for FMTCODE in line 14 27-28.
+
+14  CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     101  ......../....r_@ñô@@@ñ@..... &1<ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...Bs.Ö...'b,.............. 1O..p .......e.÷öõôððò@@
+    ZONE  0000100020000754FF444F4008102233CECD4CC4CCDD4444000478D000262000000000000102340072900000060FFFFFFF44
+    NUMR  0000C000F10012F0140001007C19061C331501803866000000123F600272C00000C00200C1901F2200F0000F15F765400200
+
+     201  @@0..?Ô0.ÁÕ.....<....8.........&1/..p ... 1O.?Ô...."lâÁ@ñ.........'w|ÉÕ..................É@ô@.......
+    ZONE  443003D31CD00001300003100000010232007281023403D000026EC4F000000000277CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500043C00008C00000C1861F2200F1901F0F400002C210100000C00277C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........'b,ô÷ðöñòðñõõõð.. &1<...
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000262FFFFFFFFFFFF102233000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00272C47061201555019061C004
+
+     401  R.\@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  505400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  25C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=14
+NOTE: Invalid data for BANKNO in line 15 3-4.
+NOTE: Invalid data for REPTNO in line 15 24-26.
+NOTE: Invalid data for FMTCODE in line 15 27-28.
+
+15  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....'b,....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000002620001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000272C000F
+
+     301  .............................'b,....................................................................
+    ZONE  0000000000000000000000000000026200010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000272C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     501  ...................................'b,.....'b,.......<.......................<.....ppV........(.f<..
+    ZONE  0000000000000000000000000000000000026200000262000000130000000000000000000000130000077580000001296300
+    NUMR  0000000C000F0000000C000F000F0C0000272C0000272C0000043C0000000C0000000C0000043C000030060C000000876C00
+
+     601  ...................................TF<....8.......................................u\................
+    ZONE  0000000000000000000000000000000008954300003100000000000000000000000000000000000000750000000000000000
+    NUMR  0000000C0000000C000F0000000C000030946C00008C00000C000000C000000C0000000C000F0000035C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............'b,.....ppV..........................................................................
+    ZONE  0000000000000002620000077580000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000272C000030060C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=15
+NOTE: Invalid data for BANKNO in line 16 3-4.
+NOTE: Invalid data for REPTNO in line 16 24-26.
+NOTE: Invalid data for FMTCODE in line 16 27-28.
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+16  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,.......-......................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001D00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....'b,....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000002620001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000272C000F
+
+     301  .............................'b,....................................................................
+    ZONE  0000000000000000000000000000026200010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000272C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................'b,.....'b,.......<.......................<.....ppV........(.f<..
+    ZONE  0000000000000000000000000000000000026200000262000000130000000000000000000000130000077580000001296300
+    NUMR  0000000C000F0000000C000F000F0C0000272C0000272C0000043C0000000C0000000C0000043C000030060C000000876C00
+
+     601  ...................................TF<....8.......................................u\................
+    ZONE  0000000000000000000000000000000008954300003100000000000000000000000000000000000000750000000000000000
+    NUMR  0000000C0000000C000F0000000C000030946C00008C00000C000000C000000C0000000C000F0000035C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0........................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003100000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............'b,.....ppV..........................................................................
+    ZONE  0000000000000002620000077580000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000272C000030060C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=16
+NOTE: Invalid data for BANKNO in line 17 3-4.
+NOTE: Invalid data for REPTNO in line 17 24-26.
+NOTE: Invalid data for FMTCODE in line 17 27-28.
+
+17  CHAR  .µ.?....ÂÙÁÕÃÈ@@......,...............ÔèÙ@@@@@....;.Ð½..............................................
+    ZONE  0B030000CDCDCC440000002001010180000000DED44444800039DB0000000000000000000000000000000000000000000000
+    NUMR  153F000C29153800000000C40C0C0C00000002489000000000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_@ñô@@@ñ@..... &4.ÃãÁÕ@ÁÈ@ÃÈÖÖ@@@@...By_Ö...C.L.............. 5...pa_......u.÷öõôððò@@
+    ZONE  0000100020000754FF444F4008112239CECD4CC4CCDD4444000475D000404000000000000112300076500000070FFFFFFF44
+    NUMR  0000C000F10012F0140001007C25064C331501803866000000129F600339C00000C00300C2505F2201F0000F15F765400200
+
+     201  @@0..oÔ0/ÁÕ....Y,.....|........&4...paO.. 5..oÔ.....lâÁ@ñ.........C.\ÉÕ..................É@ô@.......
+    ZONE  443006D32CD00005200000700000011238007641123006D000006EC4F000000000405CD000000000000000000C4F40000000
+    NUMR  000C0F40F1500069C00001C00000C2464F2201F2505F0F400001C210100000C00339C9500000C00000C00000C904000C0000
+
+     301  ..Õ..Õ..........................................ÔèÙ.......À@è..0.è..........C.Lô÷ðöñòðñõõõð.. &4....
+    ZONE  00D00D000000000000000000000000000000000000000000DED0000000C4E0030E0000000000404FFFFFFFFFFFF112239000
+    NUMR  0C50F500000C000000000000000000000000000000000000489001000C0080C0C8000000C00339C47061201555025064C004
+
+     401  yE,@...@...,............ð............@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  742400040002000000000000F000000000000444444444444444444444444444444444444444444444444444444444444444
+    NUMR  95C000C0000C00000F00000F000000C00000C000000000000000000000000000000000000000000000000000000000000000
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=17
+NOTE: Invalid data for BANKNO in line 18 3-4.
+NOTE: Invalid data for REPTNO in line 18 24-26.
+NOTE: Invalid data for FMTCODE in line 18 27-28.
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+18  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.,..ÔèÙ@@@@@........Ã@@@@@@@..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060201DED4444480000000C44444448000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C4890000000000002300000000000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÄÅ×ÃÁã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....C.L....
+    ZONE  4CCDCCE44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000004040001
+    NUMR  04573130000000000000000000000000000000034957300000000000000000000000000000000010000017250000339C000F
+
+     301  .............................C.L....................................................................
+    ZONE  0000000000000000000000000000040400010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000339C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................C.L.....C.L......Y,......................Y,......1.........D..L..
+    ZONE  0000000000000000000000000000000000040400000404000000520000000000000000000000520000003099000001491400
+    NUMR  0000000C000F0000000C000F000F0C0000339C0000339C0000069C0000000C0000000C0000069C000000132C000006470C00
+
+     601  ..................................v..<.....|.......................................L................
+    ZONE  0000000000000000000000000000000001700300000700000000000000000000000000000000000000040000000000000000
+    NUMR  0000000C0000000C000F0000000C000006613C00001C00000C000000C000000C0000000C000F0000060C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............C.L......1...........................................................................
+    ZONE  0000000000000004040000003099000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000339C000000132C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=18
+NOTE: Invalid data for BANKNO in line 19 3-4.
+NOTE: Invalid data for REPTNO in line 19 24-26.
+NOTE: Invalid data for FMTCODE in line 19 27-28.
+
+19  CHAR  .¹.?....ÂÁÓÁÕÃÉÕÇ@ÄÅ×ã@..l.l..ÔèÙ@@@@@...............,..............................................
+    ZONE  0B030000CCDCDCCDC4CCDE40060601DED4444480000000800000028000000200000000000000000000000000000000000000
+    NUMR  693F000C21315395704573011C0C0C48900000000000020000001C0000001E00000000000000000000000000000000000000
+
+     101  .....@@@@@@@@@@@@@@@@@@@@ÃäÙÙÃè@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ÃÖâãÃã@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  0000144444444444444444444CEDDCE44444444444444444444444444444444CDEECE4444444444444444444444444444444
+    NUMR  0000C00000000000000000000349938000000000000000000000000000000003623330000000000000000000000000000000
+
+     201  @ÁÃãè×Å@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ãÄÉÕ×Ó@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ðñðððððñ÷òõ.....C.L....
+    ZONE  4CCEEDC44444444444444444444444444444444ECCDDD44444444444444444444444444444444FFFFFFFFFFF000004040001
+    NUMR  01338750000000000000000000000000000000034957300000000000000000000000000000000010000017250000339C000F
+
+     301  .............................C.L....................................................................
+    ZONE  0000000000000000000000000000040400010000000000000000000100000000000000000000000000000000000000000000
+    NUMR  0000000C000F0000000C000F0000339C000F000F000F000F000F000F0000000C000F0000000C000F0000000C000F0000000C
+
+     401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F0000000C000F
+
+     501  ...................................C.L.....C.L......Y,......................Y,......1.........D..L..
+    ZONE  0000000000000000000000000000000000040400000404000000520000000000000000000000520000003099000001491400
+    NUMR  0000000C000F0000000C000F000F0C0000339C0000339C0000069C0000000C0000000C0000069C000000132C000006470C00
+
+     601  ..................................v..<.....|.......................................L................
+    ZONE  0000000000000000000000000000000001700300000700000000000000000000000000000000000000040000000000000000
+    NUMR  0000000C0000000C000F0000000C000006613C00001C00000C000000C000000C0000000C000F0000060C0000000C000F0000
+
+     701  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  000C000F000000000C000000000C0000000C0000000C0000000C000C0000000C000C000000000C000000000C000000000C00
+
+     801  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C0000000C000C0000000C00000C0000000C0000
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     901  ..0..../.../Ã.....................................................................................Õ.
+    ZONE  003000020002C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000D0
+    NUMR  0C0F000F000F3000000000C0000000C0000000C0000000C0000000C00000000C00000000C00000000C000000C00000000C50
+
+    1001  ...........................................................................0/.......................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000003200000000000000000000000
+    NUMR  00000000C000000000C0000000C0000000C000000000C0000000C000F0000000000000000000F00000C0000000C000F00000
+
+    1101  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00C0000000C0000000C0000000C0000000C0000000C0000000C0000000C00C0000000C0000000C0000000C0000000C000000
+
+    1201  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C0000000C0000000C0000000C0000000C0C000000C000C000000C000C000000C000C000000C000C000000C000C000000C00
+
+    1301  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  0C000000C000C000000000C000000000C000000000C000000000C000000000C000C000000000C000C000000000C000000000
+
+    1401  ....................................................................................................
+    ZONE  0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  C000000000C000000000C000000000C00000C00000C00000C00000C00000C00000C000000000C000000000C000000000C000
+
+    1501  .........................................................................................ÔèÙ........
+    ZONE  00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000DED00000000
+    NUMR  C000000000C000C000000000C00000C000000000C000000000C000000000C0000000C000000000C000000000C489000000C0
+
+    1601  ...............C.L......1...........................................................................
+    ZONE  0000000000000004040000003099000000000000000000000000000000000000000000000000000000000000000000000000
+    NUMR  00000C000C0000339C000000132C0000000000000000C000000000C00000C00000C00000C0000000C000C0000000C000C000
+
+    1701  .........@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  00000000044444444444444444444444444444444444444
+    NUMR  0000C000C00000000000000000000000000000000000000
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=19
+NOTE: Invalid data for BANKNO in line 20 3-4.
+NOTE: Invalid data for REPTNO in line 20 24-26.
+NOTE: Invalid data for FMTCODE in line 20 27-28.
+WARNING: Limit set by ERRORS= option reached.  Further errors of this type will not be printed.
+
+20  CHAR  ...?....ÂÙÁÕÃÈ@@......,.@....................,....;.Ð½..............................................
+    ZONE  08030000CDCDCC44000000204001018000000080000002800039DB0000000000000000000000000000000000000000000000
+    NUMR  253F000C29153800000000C30C0C0C000000020000001C0000BA0D0000000000000000000000000000000000000000000000
+
+     101  ......../....r_Ã...By_Ö...C.L.. &4... '.o.......u..oÔÇÙÖäÕÄ@ÆÓÖÖÙ@ÂÁÕÇäÕÁÕ@×äÂÓÉÃ@ÂÁÕÒ@@ö@ÑÁÓÁÕ@âäÓã
+    ZONE  000010002000075C000475D00040411223901221600000007006DCDDEDC4CDDDD4CCDCEDCD4DECDCC4CCDD44F4DCDCD4EEDE
+    NUMR  0000C000F10012F300129F600339C25064F65076F00000F15F0F479645406366902157451507423930215200601131502433
+
+     201  ÁÕ@âäÓÁÉÔÁÕ@@@@@@@@@@@@õðððð@ÒäÁÓÁ@ÓäÔ×äÙ@@@@@@@@@@@@@@@@@.2..q.ãÁÕ@ÁÈ@ÃÈÖÖ@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  CD4EEDCCDCD444444444444FFFFF4DECDC4DEDDED44444444444444444030071ECD4CC4CCDD4444444444444444444444444
+    NUMR  150243194150000000000005000002413103447490000000000000000002721F315018038660000000000000000000000000
+     301  @@@@òøö`ðø`ðô@ÈÅÙÉãÁÇÅ@ÃÖÕÄÖÔÉÕÉäÔ@@@@@@@@@@ÑÓÕ@×ÁÈÁÕÇ@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@õóððð@ÒäÁÓÁ@ÓäÔ×
+     401  äÙ@@@@@@@@@@@@@@@@@@@@@@ÔÁÓÁèâÉÁ@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@Õ@@@@@@@@@@@@@@@
+The SAS System
+
+RULE:     ----+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0                      
+
+     601  @@@@@ÙÉÕÇÇÉã@ÔÁÓÁèâÉÁ@@@@ò.....<0.ð0/ñ@...ÔèÙ@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    ZONE  44444DCDCCCE4DCDCEECC4444F00001330F32F4000DED4444444444444444444444444444444444444444444444444444444
+    NUMR  0000099577930413182910000200035C0F00F1000C4890000000000000000000000000000000000000000000000000000000
+     701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     801  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+     901  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1001  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1101  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1201  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1301  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1401  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1501  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1601  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+    1701  @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+BANKNO=0 REPTNO=0 FMTCODE=0 BRANCH=0 ACCTNO=0 OPENIND=  CURBAL=0 INTPLAN=0 LMATDATE=0 LMDATES=0 LMATDT=0 _ERROR_=1 _N_=20
+NOTE: A total of 42220827 records were read from the infile library DP.
+NOTE: 42220827 records were read from the infile DP("DPDARPGS_FB_20261215").
+NOTE: The data set WORK.FD has 0 observations and 5 variables.
+NOTE: DATA statement used (Total process time):
+      real time           7:43.24
+      cpu time            56.43 seconds
+      
+
+74         PROC SORT DATA=FD OUT=AC NODUPKEYS;
+75            BY BRANCH INTPLAN ACCTNO;
+76         *;
+
+NOTE: Input data set is empty.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK.AC has 0 observations and 5 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.01 seconds
+      
+
+77         PROC SUMMARY NWAY;
+78            CLASS BRANCH INTPLAN;
+79            OUTPUT OUT=AC1(DROP=_TYPE_ RENAME=_FREQ_=FDINO);
+80         *;
+
+NOTE: Compression was disabled for data set WORK.AC1 because compression overhead would increase the size of the data set.
+NOTE: No observations in data set WORK.AC.
+NOTE: The data set WORK.AC1 has 0 observations and 3 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+81         PROC SUMMARY DATA=FD NWAY;
+82            CLASS BRANCH INTPLAN;
+83            VAR CURBAL;
+84            OUTPUT OUT=FD1(DROP=_TYPE_ RENAME=_FREQ_=FDINO2) SUM=FDI;
+85         *;
+
+NOTE: No observations in data set WORK.FD.
+NOTE: The data set WORK.FD1 has 0 observations and 4 variables.
+The SAS System
+
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+86         DATA DYIBUF;
+87            MERGE AC1 FD1;
+88            BY BRANCH INTPLAN;
+89            IF _N_ = 1 THEN SET REPTDATE;
+90         *;
+91         *----------------------------------------------------*
+92         *  SUMMARISE BY BRANCH, INTPLAN BEFORE PRIVATISATION *
+93         *----------------------------------------------------*;
+
+NOTE: There were 0 observations read from the data set WORK.AC1.
+NOTE: There were 0 observations read from the data set WORK.FD1.
+NOTE: The data set WORK.DYIBUF has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+94         PROC SORT DATA=FD OUT=BAC NODUPKEYS;
+95            BY BRANCH INTPLAN ACCTNO;
+96            WHERE LMATDT < '04SEP04'D AND LMATDT NE 0;
+
+NOTE: Input data set is empty.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK.BAC has 0 observations and 5 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+97         PROC SUMMARY NWAY;
+98            CLASS BRANCH INTPLAN;
+99            OUTPUT OUT=BAC(DROP=_TYPE_ RENAME=_FREQ_=FDINO);
+100        *;
+
+NOTE: Compression was disabled for data set WORK.BAC because compression overhead would increase the size of the data set.
+NOTE: No observations in data set WORK.BAC.
+NOTE: The data set WORK.BAC has 0 observations and 3 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.02 seconds
+      
+
+101        PROC SUMMARY DATA=FD NWAY;
+102           WHERE LMATDT < '04SEP04'D AND LMATDT NE 0;
+103           CLASS BRANCH INTPLAN;
+104           VAR CURBAL;
+105           OUTPUT OUT=BFD(DROP=_TYPE_ RENAME=_FREQ_=FDINO2) SUM=FDI;
+106        *;
+
+NOTE: No observations in data set WORK.FD.
+NOTE: The data set WORK.BFD has 0 observations and 4 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+The SAS System
+
+      cpu time            0.01 seconds
+      
+
+107        DATA DYIBUB;
+108           MERGE BAC BFD;
+109           BY BRANCH INTPLAN;
+110           IF _N_ = 1 THEN SET REPTDATE;
+111        *;
+112        *---------------------------------------------------*
+113        *  SUMMARISE BY BRANCH, INTPLAN AFTER PRIVATISATION *
+114        *  04SEP04 UNTIL 15APR06.                           *
+115        *---------------------------------------------------*;
+
+NOTE: There were 0 observations read from the data set WORK.BAC.
+NOTE: There were 0 observations read from the data set WORK.BFD.
+NOTE: The data set WORK.DYIBUB has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+116        PROC SORT DATA=FD OUT=AAC NODUPKEYS;
+117           BY BRANCH INTPLAN ACCTNO;
+118           WHERE LMATDT >= '04SEP04'D AND LMATDT <= '15APR06'D;
+119        *;
+
+NOTE: Input data set is empty.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK.AAC has 0 observations and 5 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+120        PROC SUMMARY NWAY;
+121           CLASS BRANCH INTPLAN;
+122           OUTPUT OUT=AAC(DROP=_TYPE_ RENAME=_FREQ_=FDINO);
+123        *;
+
+NOTE: Compression was disabled for data set WORK.AAC because compression overhead would increase the size of the data set.
+NOTE: No observations in data set WORK.AAC.
+NOTE: The data set WORK.AAC has 0 observations and 3 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+124        PROC SUMMARY DATA=FD NWAY;
+125           WHERE LMATDT >= '04SEP04'D AND LMATDT <= '15APR06'D;
+126           CLASS BRANCH INTPLAN;
+127           VAR CURBAL;
+128           OUTPUT OUT=AFD(DROP=_TYPE_ RENAME=_FREQ_=FDINO2) SUM=FDI;
+129        *;
+
+NOTE: No observations in data set WORK.FD.
+NOTE: The data set WORK.AFD has 0 observations and 4 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.00 seconds
+The SAS System
+
+      cpu time            0.02 seconds
+      
+
+130        DATA DYIBUA;
+131           MERGE AAC AFD;
+132           BY BRANCH INTPLAN;
+133           IF _N_ = 1 THEN SET REPTDATE;
+134        *;
+135        *---------------------------------------------------*
+136        *  SUMMARISE BY BRANCH  INTPLAN AFTER PRIVATISATION *
+137        *  16SEP04 UNTIL 15SEP08.                           *
+138        *---------------------------------------------------*;
+
+NOTE: There were 0 observations read from the data set WORK.AAC.
+NOTE: There were 0 observations read from the data set WORK.AFD.
+NOTE: The data set WORK.DYIBUA has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+139        PROC SORT DATA=FD OUT=NAC NODUPKEYS;
+140           BY BRANCH INTPLAN ACCTNO;
+141           WHERE LMATDT >= '16APR06'D AND LMATDT <= '15SEP08'D;
+142        *;
+
+NOTE: Input data set is empty.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK.NAC has 0 observations and 5 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+143        PROC SUMMARY NWAY;
+144           CLASS BRANCH INTPLAN;
+145           OUTPUT OUT=NAC(DROP=_TYPE_ RENAME=_FREQ_=FDINO);
+146        *;
+
+NOTE: Compression was disabled for data set WORK.NAC because compression overhead would increase the size of the data set.
+NOTE: No observations in data set WORK.NAC.
+NOTE: The data set WORK.NAC has 0 observations and 3 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.00 seconds
+      
+
+147        PROC SUMMARY DATA=FD NWAY;
+148           WHERE LMATDT >= '16APR06'D AND LMATDT <= '15SEP08'D;
+149           CLASS BRANCH INTPLAN;
+150           VAR CURBAL;
+151           OUTPUT OUT=NFD(DROP=_TYPE_ RENAME=_FREQ_=FDINO2) SUM=FDI;
+152        *;
+
+NOTE: No observations in data set WORK.FD.
+NOTE: The data set WORK.NFD has 0 observations and 4 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+The SAS System
+
+      cpu time            0.01 seconds
+      
+
+153        DATA DYIBUN;
+154           MERGE NAC NFD;
+155           BY BRANCH INTPLAN;
+156           IF _N_ = 1 THEN SET REPTDATE;
+157        *;
+158        *---------------------------------------------------*
+159        *  SUMMARISE BY BRANCH INTPLAN AFTER PRIVATISATION  *
+160        *  16SEP04 UNTIL 15SEP08.                           *
+161        *---------------------------------------------------*;
+
+NOTE: There were 0 observations read from the data set WORK.NAC.
+NOTE: There were 0 observations read from the data set WORK.NFD.
+NOTE: The data set WORK.DYIBUN has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+162        PROC SORT DATA=FD OUT=YAC NODUPKEYS;
+163           BY BRANCH INTPLAN ACCTNO;
+164           WHERE LMATDT >= '16SEP08'D;
+165        *;
+
+NOTE: Input data set is empty.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK.YAC has 0 observations and 5 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+166        PROC SUMMARY NWAY;
+167           CLASS BRANCH INTPLAN;
+168           OUTPUT OUT=YAC(DROP=_TYPE_ RENAME=_FREQ_=FDINO);
+169        *;
+
+NOTE: Compression was disabled for data set WORK.YAC because compression overhead would increase the size of the data set.
+NOTE: No observations in data set WORK.YAC.
+NOTE: The data set WORK.YAC has 0 observations and 3 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.00 seconds
+      
+
+170        PROC SUMMARY DATA=FD NWAY;
+171           WHERE LMATDT >= '16SEP08'D;
+172           CLASS BRANCH INTPLAN;
+173           VAR CURBAL;
+174           OUTPUT OUT=YFD(DROP=_TYPE_ RENAME=_FREQ_=FDINO2) SUM=FDI;
+175        *;
+
+NOTE: No observations in data set WORK.FD.
+NOTE: The data set WORK.YFD has 0 observations and 4 variables.
+NOTE: PROCEDURE SUMMARY used (Total process time):
+      real time           0.01 seconds
+The SAS System
+
+      cpu time            0.00 seconds
+      
+
+176        DATA DYIBUY;
+177           MERGE YAC YFD;
+178           BY BRANCH INTPLAN;
+179           IF _N_ = 1 THEN SET REPTDATE;
+180        *;
+181        %MACRO MISAPPD;
+182           %IF "&REPTDAY" EQ "01"  %THEN %DO;
+183              PROC DATASETS LIB=MIS NOLIST;
+184                 DELETE DYIBUF&REPTMON;
+185              RUN;
+186              PROC DATASETS LIB=MIS NOLIST;
+187                 DELETE DYIBUB&REPTMON;
+188              RUN;
+189              PROC DATASETS LIB=MIS NOLIST;
+190                 DELETE DYIBUA&REPTMON;
+191              RUN;
+192              PROC DATASETS LIB=MIS NOLIST;
+193                 DELETE DYIBUN&REPTMON;
+194              RUN;
+195              PROC DATASETS LIB=MIS NOLIST;
+196                 DELETE DYIBUY&REPTMON;
+197              RUN;
+198           %END;
+199           %ELSE %DO;
+200              DATA MIS.DYIBUY&REPTMON;
+201                 SET MIS.DYIBUY&REPTMON;
+202                 IF REPTDATE EQ &RDATE THEN DELETE;
+203              RUN;
+204              DATA MIS.DYIBUF&REPTMON;
+205                 SET MIS.DYIBUF&REPTMON;
+206                 IF REPTDATE EQ &RDATE THEN DELETE;
+207              RUN;
+208              DATA MIS.DYIBUB&REPTMON;
+209                 SET MIS.DYIBUB&REPTMON;
+210                 IF REPTDATE EQ &RDATE THEN DELETE;
+211              RUN;
+212              DATA MIS.DYIBUA&REPTMON;
+213                 SET MIS.DYIBUA&REPTMON;
+214                 IF REPTDATE EQ &RDATE THEN DELETE;
+215              RUN;
+216              DATA MIS.DYIBUN&REPTMON;
+217                 SET MIS.DYIBUN&REPTMON;
+218                 IF REPTDATE EQ &RDATE THEN DELETE;
+219              RUN;
+220           %END;
+221           PROC APPEND DATA=DYIBUF BASE=MIS.DYIBUF&REPTMON; RUN;
+222           PROC APPEND DATA=DYIBUB BASE=MIS.DYIBUB&REPTMON; RUN;
+223           PROC APPEND DATA=DYIBUA BASE=MIS.DYIBUA&REPTMON; RUN;
+224           PROC APPEND DATA=DYIBUN BASE=MIS.DYIBUN&REPTMON; RUN;
+225           PROC APPEND DATA=DYIBUY BASE=MIS.DYIBUY&REPTMON; RUN;
+226        %MEND MISAPPD;
+227        %MISAPPD
+
+NOTE: There were 0 observations read from the data set WORK.YAC.
+NOTE: There were 0 observations read from the data set WORK.YFD.
+The SAS System
+
+NOTE: The data set WORK.DYIBUY has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.02 seconds
+      
+
+
+NOTE: There were 9029 observations read from the data set MIS.DYIBUY12.
+NOTE: The data set MIS.DYIBUY12 has 9029 observations and 6 variables.
+NOTE: Compressing data set MIS.DYIBUY12 increased size by 28.57 percent. 
+      Compressed is 9 pages; un-compressed would require 7 pages.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 64315 observations read from the data set MIS.DYIBUF12.
+NOTE: The data set MIS.DYIBUF12 has 64315 observations and 6 variables.
+NOTE: Compressing data set MIS.DYIBUF12 increased size by 14.58 percent. 
+      Compressed is 55 pages; un-compressed would require 48 pages.
+NOTE: DATA statement used (Total process time):
+      real time           0.04 seconds
+      cpu time            0.04 seconds
+      
+
+
+NOTE: There were 0 observations read from the data set MIS.DYIBUB12.
+NOTE: The data set MIS.DYIBUB12 has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 0 observations read from the data set MIS.DYIBUA12.
+NOTE: The data set MIS.DYIBUA12 has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 0 observations read from the data set MIS.DYIBUN12.
+NOTE: The data set MIS.DYIBUN12 has 0 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: Appending WORK.DYIBUF to MIS.DYIBUF12.
+NOTE: There were 0 observations read from the data set WORK.DYIBUF.
+NOTE: 0 observations added.
+NOTE: The data set MIS.DYIBUF12 has 64315 observations and 6 variables.
+NOTE: PROCEDURE APPEND used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.01 seconds
+The SAS System
+
+      
+
+
+NOTE: Appending WORK.DYIBUB to MIS.DYIBUB12.
+NOTE: There were 0 observations read from the data set WORK.DYIBUB.
+NOTE: 0 observations added.
+NOTE: The data set MIS.DYIBUB12 has 0 observations and 6 variables.
+NOTE: PROCEDURE APPEND used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: Appending WORK.DYIBUA to MIS.DYIBUA12.
+NOTE: There were 0 observations read from the data set WORK.DYIBUA.
+NOTE: 0 observations added.
+NOTE: The data set MIS.DYIBUA12 has 0 observations and 6 variables.
+NOTE: PROCEDURE APPEND used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: Appending WORK.DYIBUN to MIS.DYIBUN12.
+NOTE: There were 0 observations read from the data set WORK.DYIBUN.
+NOTE: 0 observations added.
+NOTE: The data set MIS.DYIBUN12 has 0 observations and 6 variables.
+NOTE: PROCEDURE APPEND used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: Appending WORK.DYIBUY to MIS.DYIBUY12.
+NOTE: There were 0 observations read from the data set WORK.DYIBUY.
+NOTE: 0 observations added.
+NOTE: The data set MIS.DYIBUY12 has 9029 observations and 6 variables.
+NOTE: PROCEDURE APPEND used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+228        /*
+229        
+230        
+231        %LET _CLIENTTASKLABEL=;
+232        %LET _CLIENTPROCESSFLOWNAME=;
+233        %LET _CLIENTPROJECTPATH=;
+234        %LET _CLIENTPROJECTPATHHOST=;
+235        %LET _CLIENTPROJECTNAME=;
+236        %LET _SASPROGRAMFILE=;
+237        %LET _SASPROGRAMFILEHOST=;
+238        
+239        ;*';*";*/;quit;run;
+240        ODS _ALL_ CLOSE;
+241        
+242        
+243        QUIT; RUN;
+The SAS System
+
+244        
