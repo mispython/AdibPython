@@ -1,933 +1,581 @@
-# eibdcitx.py - COMPLETE PRODUCTION VERSION
-import polars as pl
-from datetime import date, datetime, timedelta
-import pyreadstat
-import os
-import codecs
+#!/usr/bin/env python3
+"""
+EIIDLOAN - Islamic Daily Loan Movement Report
+Tracks daily changes in term loans, revolving credit, and HP accounts
+
+Inputs:
+  - EIIDLOAN/DATEFILE     : flat file (no extension)
+  - EIIDLOAN/LKP_BRANCH   : flat file (no extension)
+  - a_lnnote/enrh_ln_note_d{REPTDAY}.sas7bdat : SAS7BDAT (pyreadstat, chunked),
+                                                filtered to ENTITY_CD = 'PIBB'
+  - EIIDLOAN/lndly{prevday}.sas7bdat          : SAS7BDAT (previous-day snapshot,
+                                                branch column may be PENDBRH or BRANCH)
+
+Outputs (in EIIDLOAN output dir), all SAS7BDAT (written via saspy):
+  - lndly{DD}.sas7bdat
+  - mloan_<rdate>.sas7bdat, mcred_<rdate>.sas7bdat, mhp_<rdate>.sas7bdat
+  - dmloan_<rdate>.sas7bdat, dmcred_<rdate>.sas7bdat, dmhp_<rdate>.sas7bdat
+
+SAS-faithful date logic:
+  REPTDATE = INPUT(SUBSTR(PUT(EXTDATE, Z11.), 1, 8), MMDDYY8.);
+  PREVDATE = REPTDATE - 1;
+  DLETDATE = REPTDATE - 3;
+  IF MONTH(REPTDATE)=1 AND DAY(REPTDATE)=1 THEN YY=YEAR(REPTDATE)-1;
+                                            ELSE YY=YEAR(REPTDATE);
+
+SAS-faithful previous-day source:
+  DATA PLNNOTE / PHPLOAN / PREVCRE;
+    SET MIS1.LNDLY&PREVDAY;   <-- lndly{prevday}.sas7bdat
+    ...
+"""
+
+import duckdb
+import re
 from pathlib import Path
+from datetime import datetime, timedelta
+import pyreadstat
+import pandas as pd
+import tempfile
+import saspy
 
-# ===================================================================
-# PATH CONFIGURATION
-# ===================================================================
 
-INPUT_PATHS = {
-    "DPFL": "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPFL.txt", #NEED TO DOWNLOAD FROM HOST
-    "EQFL": "/sasdata/rawdata/eq/UTSASDCID_{yyyy}{mm}{dd}.txt",
-    "CRA": "/sasdata/rawdata/deposit/DPCRATXT_{yyyy}{mm}{dd}",
-    "EQRATE": "/dwh/eq_d/eqrate{yy}{mm}{dd}.sas7bdat",
-    "MNITB_SAVING": "/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat",
-    "MNITB_CURRENT": "/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat",
-    "DCID": "/dcid{mm}{dd}.sas7bdat", #FROM EIBDDCIA
-}
+# ---------------------------------------------------------------------------
+# TESTING CONTROLS
+# ---------------------------------------------------------------------------
+TESTING  = False     # set to False to process full data
+MAX_ROWS = None   # cap rows read per SAS7BDAT input when TESTING is True
 
-PARQUET_CACHE = {
-    "MNITB_SAVING": "/host_pq/mis/parquet/citx/intg_dp_acct_saving.parquet",
-    "MNITB_CURRENT": "/host_pq/mis/parquet/citx/intg_dp_acct_current.parquet",
-}
 
-OUTPUT_PATHS = {
-    "SAS": "/exdwh/host/kapiti/sasdata_dly/dci{mon}{wk}.sas7bdat",
-    "TEXT": "/host_pq/mis/output/report/DCITXT.txt",
-}
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+DATEFILE_PATH  = Path('/sasdata/rawdata/ln')
+BRANCH_PATH    = Path('/sasdata/rawdata/lookup')
+LNNOTE_DIR     = Path('/sas/ln/dwh/enrichment')
 
-EQC_KEEP_COLS = ['TICKETNO','CUSTICKETNO','BRANCH','INVCURR','ALTCURR',
-                 'INVAMT','ALTAMT','TENOR','STATUSIND','DCIRT','STARTDT',
-                 'MATDT','PREMPAID','TYPE']
 
-EQI_KEEP_COLS = ['TICKETNO','CUSTNAME','CUSTRES','CUSTLOC','FISSCODE',
-                 'CUSTICKETNO','BRANCH','INVCURR','ALTCURR','EQCUSTYP',
-                 'INVAMT','ALTAMT','TENOR','STATUSIND','STARTDT',
-                 'MATDT','PREMREC','TYPE']
+CHUNK_SIZE = 5_000_000   # large enough to load each lndly file in one pass
 
-BNM_CODES = {
-    "ACCINTRM": "4911095000000Y",
-    "PREMIUM": "4929996000000Y"
-}
+# Entity filter applied to today's LNNOTE feed
+ENTITY_CD = 'PIBB'
 
-REPORT_CONFIG = {
-    "MIN_CUSTCODE": 80,
-    "VALID_STATUSES": ["ACT","CEP","CEU","CCU","CMU"],
-    "JPY_CURRENCY": "JPY",
-    "MYR_CURRENCY": "MYR",
-    "DECIMAL_PLACES_JPY": 0,
-    "DECIMAL_PLACES_OTHER": 2
-}
+TMP_DB_DIR = Path(tempfile.gettempdir()) / 'eiidloan_duckdb'
+TMP_DB_DIR.mkdir(parents=True, exist_ok=True)
 
-ELDAY_MAPPING = {
-    1:'DAYA', 9:'DAYA', 16:'DAYA', 23:'DAYA',
-    2:'DAYB',10:'DAYB', 17:'DAYB', 24:'DAYB',
-    3:'DAYC',11:'DAYC', 18:'DAYC', 25:'DAYC',
-    4:'DAYD',12:'DAYD', 19:'DAYD', 26:'DAYD',
-    5:'DAYE',13:'DAYE', 20:'DAYE', 27:'DAYE',
-    6:'DAYF',14:'DAYF', 21:'DAYF', 28:'DAYF',
-    7:'DAYG',29:'DAYG',
-    30:'DAYH',
-    8:'DAYI',15:'DAYI', 22:'DAYI', 31:'DAYI'
-}
+con = duckdb.connect()
+con.execute(f"SET temp_directory = '{TMP_DB_DIR}'")
+con.execute("SET preserve_insertion_order = false")
 
-# ===================================================================
-# CRA EBCDIC / PACKED-DECIMAL LAYOUT
-# ===================================================================
-CRA_LAYOUT = [
-    ('BRANCH',              0,   3, 'text',   0),
-    ('CUSTICKETNO',         6,  60, 'text',   0),
-    ('INVCURAC',           66,   6, 'pd',     0),
-    ('CUSTNAME',           72, 140, 'text',   0),
-    ('INVAMT',            442,   7, 'pd',     2),
-    ('STARTDT',           449,  10, 'date',   0),
-    ('MATDT',             459,  10, 'date',   0),
-    ('DCIRT',             476,   7, 'pd',     7),
-    ('TENOR',             485,   2, 'pd',     0),
-    ('INV_STATUS',        487,   3, 'text',   0),
-    ('ACCINT',            493,   8, 'pd',     6),
-    ('CUSTCODE_DB2',      838,   2, 'zoned',  0),
-]
 
-CRA_RECORD_LENGTH = 942
+# ---------------------------------------------------------------------------
+# 1. Read DATEFILE (flat file)
+# ---------------------------------------------------------------------------
+print(f"Reading DATEFILE: {DATEFILE_PATH}")
+with open(DATEFILE_PATH, 'r') as f:
+    first_line = f.readline().rstrip('\n')
 
-# ===================================================================
-# HELPER FUNCTIONS
-# ===================================================================
+extdate      = int(first_line[0:11].strip())
+extdate_z11  = f"{extdate:011d}"
+reptdate_str = extdate_z11[0:8]                          # MMDDYYYY
+reptdate     = datetime.strptime(reptdate_str, '%m%d%Y') # no delta applied
 
-def ensure_directory(path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+prevdate = reptdate - timedelta(days=1)
+dletdate = reptdate - timedelta(days=3)
 
-def format_path_with_date(path, date_vars):
-    result = path
-    for key, value in date_vars.items():
-        result = result.replace(f'{{{key}}}', str(value))
-    return result
+reptday = reptdate.day
+prevday = prevdate.day
+dletday = dletdate.day
 
-def get_input_path(file_key, date_vars):
-    return format_path_with_date(INPUT_PATHS[file_key], date_vars)
+yy       = reptdate.year - 1 if (reptdate.month == 1 and reptdate.day == 1) else reptdate.year
+reptyear = reptdate.year
+prevyear = yy
+reptmon  = reptdate.month
+rdate    = reptdate.strftime('%d/%m/%Y')
+reptdate_num = int(reptdate.strftime('%y%m%d'))
 
-def get_output_path(file_key, date_vars):
-    return format_path_with_date(OUTPUT_PATHS[file_key], date_vars)
+OUTPUT_DIR     = Path(f'/exdwh/host/mis/pibb/D{reptyear}')
 
-def unpack_packed_decimal(raw_bytes, decimal_places=0):
-    if not raw_bytes:
-        return None
-    digits = []
-    for b in raw_bytes[:-1]:
-        digits.append((b >> 4) & 0x0F)
-        digits.append(b & 0x0F)
-    last_byte = raw_bytes[-1]
-    digits.append((last_byte >> 4) & 0x0F)
-    sign_nibble = last_byte & 0x0F
-    if any(d > 9 for d in digits):
-        return None
-    digit_str = ''.join(str(d) for d in digits)
-    value = int(digit_str) if digit_str else 0
-    if sign_nibble == 0xD:
-        value = -value
-    if decimal_places > 0:
-        value = value / (10 ** decimal_places)
-    return value
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-def decode_ebcdic_text(raw_bytes):
-    try:
-        return raw_bytes.decode('cp037').strip()
-    except Exception:
-        return raw_bytes.decode('cp037', errors='replace').strip()
+# Previous-day file sits in PREVYEAR's folder (matters on 1 January)
+LNDLY_PREVYEAR = Path(f'/exdwh/host/mis/pibb/D{prevyear}/lndly{prevday:02d}.sas7bdat')
 
-def parse_ebcdic_yymmdd10(text):
-    text = text.strip()
-    if not text:
-        return None
-    text = text.replace('/', '-')
-    parts = text.split('-')
-    if len(parts) == 3 and all(p.isdigit() for p in parts):
-        yyyy, mm, dd = parts
-        return f"{yyyy}-{mm.zfill(2)}-{dd.zfill(2)}"
-    return text
+print(f"Islamic Daily Loan Movement - {rdate}")
+print(f"  EXTDATE  : {extdate}")
+print(f"  REPTDATE : {reptdate.date()}  (num: {reptdate_num})")
+print(f"  PREVDATE : {prevdate.date()}")
+print(f"  DLETDATE : {dletdate.date()}")
+print(f"  REPTMON  : {reptmon:02d}")
+print(f"  REPTDAY  : {reptday:02d}")
+print(f"  LNDLY_PREVYEAR : {LNDLY_PREVYEAR}")
+if TESTING:
+    print(f"  *** TESTING MODE: row cap = {MAX_ROWS:,} per SAS7BDAT input ***")
 
-def load_cra_ebcdic_file(file_path, record_length=CRA_RECORD_LENGTH, layout=CRA_LAYOUT):
-    with open(file_path, 'rb') as f:
-        raw = f.read()
-    total_len = len(raw)
-    if total_len == 0:
-        schema = {}
-        for name, _, _, kind, _ in layout:
-            schema[name] = pl.Float64 if kind == 'pd' else (pl.Int64 if kind == 'zoned' else pl.Utf8)
-        return pl.DataFrame(schema=schema)
-    if total_len % record_length != 0:
-        print(f"  Warning: CRA file size ({total_len} bytes) not multiple of {record_length}")
-    num_records = total_len // record_length
-    data = []
-    for i in range(num_records):
-        rec = raw[i * record_length: (i + 1) * record_length]
-        if not rec.strip(b'\x00'):
-            continue
-        row = {}
-        for field_name, start, length, kind, decimals in layout:
-            chunk = rec[start:start + length]
-            if kind == 'text':
-                row[field_name] = decode_ebcdic_text(chunk)
-            elif kind == 'date':
-                row[field_name] = parse_ebcdic_yymmdd10(decode_ebcdic_text(chunk))
-            elif kind == 'pd':
-                row[field_name] = unpack_packed_decimal(chunk, decimals)
-            elif kind == 'zoned':
-                text = decode_ebcdic_text(chunk)
-                try:
-                    row[field_name] = int(text) if text.strip() else None
-                except ValueError:
-                    row[field_name] = None
-        data.append(row)
-    if not data:
-        schema = {}
-        for name, _, _, kind, _ in layout:
-            schema[name] = pl.Float64 if kind == 'pd' else (pl.Int64 if kind == 'zoned' else pl.Utf8)
-        return pl.DataFrame(schema=schema)
-    df = pl.DataFrame(data)
-    if 'INVCURAC' in df.columns:
-        df = df.with_columns(pl.col('INVCURAC').cast(pl.Int64, strict=False))
-    if 'TENOR' in df.columns:
-        df = df.with_columns(pl.col('TENOR').cast(pl.Int64, strict=False))
+
+# ---------------------------------------------------------------------------
+# SAS session + libref writability probe
+# ---------------------------------------------------------------------------
+sas = saspy.SASsession()
+
+_PROBE_LIB  = '_probe'   # SAS libref: <= 8 chars, letters/digits/underscore
+_probe_path = str(OUTPUT_DIR).replace("'", "''")
+_probe      = sas.submit(f"libname {_PROBE_LIB} '{_probe_path}';")
+_probe_log  = _probe.get('LOG', '') if isinstance(_probe, dict) else str(_probe)
+if 'ERROR' in _probe_log.upper():
+    print("---- LIBREF PROBE FAILED — SAS cannot write to OUTPUT_DIR ----")
+    print(_probe_log)
+    raise RuntimeError(
+        f"SAS process cannot create libref at {OUTPUT_DIR}. "
+        f"Check mount/permissions between the Python and SAS subprocesses."
+    )
+sas.submit(f"libname {_PROBE_LIB} clear;")
+print(f"SAS libref probe OK for {OUTPUT_DIR}")
+
+
+# ---------------------------------------------------------------------------
+# Helper: SAS-safe names
+# ---------------------------------------------------------------------------
+_SAS_MEMBER_RE = re.compile(r'[^A-Za-z0-9_]')
+
+def _sas_member_name(stem: str) -> str:
+    name = _SAS_MEMBER_RE.sub('_', stem)
+    if not name or not (name[0].isalpha() or name[0] == '_'):
+        name = 'ds_' + name
+    return name[:32]
+
+def _sanitize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    new_cols = []
+    for c in df.columns:
+        c2 = _SAS_MEMBER_RE.sub('_', str(c))
+        if not c2 or not (c2[0].isalpha() or c2[0] == '_'):
+            c2 = 'c_' + c2
+        new_cols.append(c2[:32])
+    df = df.copy()
+    df.columns = new_cols
     return df
 
-def load_fixed_width_file(file_path, widths, columns, dtypes=None, encoding='utf-8', implied_decimals=None):
-    implied_decimals = implied_decimals or {}
+
+# ---------------------------------------------------------------------------
+# Helper: write a DuckDB table to a SAS7BDAT file via saspy
+# ---------------------------------------------------------------------------
+def write_sas7bdat(table_name: str, out_path: Path):
+    df = _sanitize_columns(con.execute(f"SELECT * FROM {table_name}").df())
+
+    desired_stem = out_path.stem
+    sas_ds_name  = _sas_member_name(desired_stem)
+
+    sas_lib      = 'eiidout'
+    sas_lib_path = str(out_path.parent).replace("'", "''")
+    sas.submit(f"libname {sas_lib} '{sas_lib_path}';")
+
     try:
-        with open(file_path, 'r', encoding=encoding) as f:
-            lines = f.readlines()
-    except UnicodeDecodeError:
-        with open(file_path, 'r', encoding='latin-1') as f:
-            lines = f.readlines()
+        sas.df2sd(df, table=sas_ds_name, libref=sas_lib, replace=True)
     except Exception:
-        with open(file_path, 'rb') as f:
-            content = f.read()
-        lines = content.decode('latin-1', errors='replace').splitlines(keepends=True)
-    data = []
-    for line in lines:
+        print(f"---- SAS LOG for {table_name} ----")
+        print(sas.lastlog())
+        raise
+    finally:
+        sas.submit(f"libname {sas_lib} clear;")
+
+    if sas_ds_name != desired_stem:
+        sanitised_path = out_path.parent / f"{sas_ds_name}.sas7bdat"
+        if sanitised_path.exists():
+            sanitised_path.replace(out_path)
+        else:
+            print(f"  WARNING: expected sanitised file {sanitised_path} not found "
+                  f"after SAS write of {desired_stem}")
+
+    print(f"  Wrote {out_path} ({len(df):,} rows)")
+
+
+# ---------------------------------------------------------------------------
+# Helper: stream a SAS7BDAT file into a DuckDB table.
+# ---------------------------------------------------------------------------
+def ingest_sas7bdat_to_table(sas_file: Path, table_name: str, select_cols: list):
+    """
+    Stream `sas_file` in chunks and INSERT the selected columns into `table_name`.
+
+    `select_cols` must be UPPERCASE names. The branch column may be provided as
+    either `PENDBRH` (raw enrh_ln_note feed) or `BRANCH` (our own lndly snapshot);
+    the helper normalises either to `BRANCH`/`branch`.
+    """
+    if not sas_file.exists():
+        raise FileNotFoundError(f"SAS7BDAT not found: {sas_file}")
+
+    _, meta = pyreadstat.read_sas7bdat(str(sas_file), metadataonly=True)
+    total = meta.number_rows
+    cols_upper = [c.upper() for c in meta.column_names]
+
+    # Branch column may be named PENDBRH (raw feed) or BRANCH (lndly snapshot).
+    if 'PENDBRH' in cols_upper:
+        branch_col = 'PENDBRH'
+    elif 'BRANCH' in cols_upper:
+        branch_col = 'BRANCH'
+    else:
+        raise ValueError(f"{sas_file.name}: neither PENDBRH nor BRANCH column present")
+
+    # Resolve required list against the actual branch column name
+    resolved_cols = []
+    for c in select_cols:
+        resolved_cols.append(branch_col if c == 'PENDBRH' else c)
+
+    miss = [c for c in resolved_cols if c not in cols_upper]
+    if miss:
+        raise ValueError(f"{sas_file.name}: missing columns {miss} "
+                         f"(available: {cols_upper})")
+
+    limit = total
+    if TESTING and MAX_ROWS is not None:
+        limit = min(total, MAX_ROWS)
+        print(f"  Ingesting {sas_file.name}: {total:,} rows available "
+              f"(TESTING cap -> reading {limit:,}); branch col = {branch_col}")
+    else:
+        print(f"  Ingesting {sas_file.name}: {total:,} rows; branch col = {branch_col}")
+
+    con.execute(f"""
+        CREATE OR REPLACE TABLE {table_name} (
+            acctno   BIGINT,
+            noteno   BIGINT,
+            name     VARCHAR,
+            balance  DOUBLE,
+            loantype BIGINT,
+            curbal   DOUBLE,
+            branch   BIGINT
+        )
+    """)
+
+    offset = 0       # rows READ from the file (before filtering)
+    kept = 0         # rows INSERTED into the table (after filtering)
+    chunk_idx = 0
+    while offset < limit:
+        chunk_idx += 1
+        read_n = min(CHUNK_SIZE, limit - offset)
+        df_chunk, _ = pyreadstat.read_sas7bdat(
+            str(sas_file), row_offset=offset, row_limit=read_n
+        )
+        if df_chunk.empty:
+            break
+
+        # Advance by rows read, not rows kept, so no chunk is read twice
+        offset += len(df_chunk)
+
+        df_chunk.columns = [c.upper() for c in df_chunk.columns]
+
+        df_chunk = df_chunk[resolved_cols].copy()
+
+        if branch_col != 'BRANCH':
+            df_chunk = df_chunk.rename(columns={branch_col: 'BRANCH'})
+
+        for c in ['ACCTNO', 'NOTENO', 'BALANCE', 'LOANTYPE', 'CURBAL', 'BRANCH']:
+            if c in df_chunk.columns:
+                df_chunk[c] = pd.to_numeric(df_chunk[c], errors='coerce')
+
+        df_chunk['ACCTNO']   = df_chunk['ACCTNO'].astype('Int64')
+        df_chunk['NOTENO']   = df_chunk['NOTENO'].astype('Int64')
+        df_chunk['LOANTYPE'] = df_chunk['LOANTYPE'].astype('Int64')
+        df_chunk['BRANCH']   = df_chunk['BRANCH'].astype('Int64')
+        df_chunk['BALANCE']  = df_chunk['BALANCE'].astype('float64')
+        df_chunk['CURBAL']   = df_chunk['CURBAL'].astype('float64')
+
+        df_chunk = df_chunk.rename(columns={
+            'ACCTNO':   'acctno',
+            'NOTENO':   'noteno',
+            'NAME':     'name',
+            'BALANCE':  'balance',
+            'LOANTYPE': 'loantype',
+            'CURBAL':   'curbal',
+            'BRANCH':   'branch',
+        })
+
+        con.register(f'_chunk_{table_name}_{chunk_idx}', df_chunk)
+        con.execute(f"INSERT INTO {table_name} SELECT * FROM _chunk_{table_name}_{chunk_idx}")
+        con.unregister(f'_chunk_{table_name}_{chunk_idx}')
+
+        kept += len(df_chunk)
+        print(f"    chunk {chunk_idx}: read {offset:,} / {limit:,}; kept {kept:,}")
+        del df_chunk
+
+    print(f"  Finished {table_name}: {kept:,} rows kept of {offset:,} read")
+
+
+# ---------------------------------------------------------------------------
+# 2-3. SAS filters today's LNNOTE and writes LNDLY{reptday} in one pass,
+#      so only the needed rows and columns ever reach Python.
+# ---------------------------------------------------------------------------
+lnnote_file = LNNOTE_DIR / f"enrh_ln_note_d{reptday:02d}.sas7bdat"
+if not lnnote_file.exists():
+    raise FileNotFoundError(f"SAS7BDAT not found: {lnnote_file}")
+
+lndly_today_sas = OUTPUT_DIR / f"lndly{reptday:02d}.sas7bdat"
+obs_opt = f"obs={MAX_ROWS}" if TESTING and MAX_ROWS is not None else ""
+in_path  = str(LNNOTE_DIR).replace("'", "''")
+out_path = str(OUTPUT_DIR).replace("'", "''")
+
+print(f"Filtering LNNOTE in SAS: {lnnote_file}")
+started = datetime.now()
+result = sas.submit(f"""
+    libname lnin '{in_path}' access=readonly;
+    libname lnout '{out_path}';
+    data lnout.lndly{reptday:02d};
+        set lnin.{lnnote_file.stem}
+            (keep=acctno noteno name balance loantype curbal pendbrh entity_cd
+             where=(entity_cd='{ENTITY_CD}') {obs_opt});
+        rename pendbrh=branch;
+        drop entity_cd;
+    run;
+    libname lnin clear;
+    libname lnout clear;
+""")
+
+# Stop on failure, otherwise an old lndly file of the same day could be read
+if re.search(r'^ERROR', result['LOG'], re.MULTILINE):
+    print(result['LOG'])
+    raise RuntimeError("SAS failed to build today's LNDLY file")
+print(f"  SAS step finished in {datetime.now() - started}")
+
+REQUIRED_COLS = ['ACCTNO', 'NOTENO', 'NAME', 'BALANCE', 'LOANTYPE', 'CURBAL', 'PENDBRH']
+ingest_sas7bdat_to_table(lndly_today_sas, 'loan_raw', REQUIRED_COLS)
+
+con.execute("CREATE OR REPLACE VIEW loan AS SELECT * FROM loan_raw")
+
+
+# ---------------------------------------------------------------------------
+# 4. Split into LNNOTE / REVCRE / HPLOAN
+# ---------------------------------------------------------------------------
+REVCRE_TYPES = (302, 350, 364, 365, 506, 902, 903, 910, 925, 951)
+HPLOAN_TYPES = (128, 130, 380, 381, 700, 705)
+revcre_in = ",".join(str(x) for x in REVCRE_TYPES)
+hploan_in = ",".join(str(x) for x in HPLOAN_TYPES)
+
+con.execute(f"CREATE OR REPLACE TABLE lnnote AS SELECT * FROM loan WHERE loantype NOT IN ({revcre_in}, {hploan_in})")
+con.execute(f"CREATE OR REPLACE TABLE revcre AS SELECT * FROM loan WHERE loantype IN ({revcre_in})")
+con.execute(f"CREATE OR REPLACE TABLE hploan AS SELECT * FROM loan WHERE loantype IN ({hploan_in})")
+
+
+# ---------------------------------------------------------------------------
+# 5. Current-day branch summaries
+# ---------------------------------------------------------------------------
+con.execute("CREATE OR REPLACE TABLE loansum AS SELECT branch, COUNT(*) AS noacct, SUM(balance) AS brlnamt FROM lnnote GROUP BY branch")
+con.execute("CREATE OR REPLACE TABLE revsumm AS SELECT branch, COUNT(*) AS revacc, SUM(balance) AS brrvamt FROM revcre GROUP BY branch")
+con.execute("CREATE OR REPLACE TABLE hpsumm  AS SELECT branch, COUNT(*) AS hpacc,  SUM(balance) AS brhpamt FROM hploan GROUP BY branch")
+
+
+# ---------------------------------------------------------------------------
+# 6. Previous-day input (SAS: SET MIS1.LNDLY&PREVDAY)
+#    Source: lndly{prevday}.sas7bdat
+# ---------------------------------------------------------------------------
+print(f"Reading previous day (SAS7BDAT): {LNDLY_PREVYEAR}")
+
+HAVE_PREV   = False
+prev_source = None
+
+if LNDLY_PREVYEAR.exists():
+    ingest_sas7bdat_to_table(
+        LNDLY_PREVYEAR, 'prev_loan',
+        ['ACCTNO', 'NOTENO', 'NAME', 'BALANCE', 'LOANTYPE', 'CURBAL', 'PENDBRH']
+    )
+    HAVE_PREV   = True
+    prev_source = str(LNDLY_PREVYEAR)
+else:
+    print("  WARNING: no previous-day SAS7BDAT found — previous-day tables will be empty.")
+
+if HAVE_PREV:
+    print(f"  Using previous-day source: {prev_source}")
+    con.execute(f"CREATE OR REPLACE TABLE plnnote  AS SELECT * FROM prev_loan WHERE loantype NOT IN ({revcre_in}, {hploan_in})")
+    con.execute(f"CREATE OR REPLACE TABLE prevcre  AS SELECT * FROM prev_loan WHERE loantype IN ({revcre_in})")
+    con.execute(f"CREATE OR REPLACE TABLE phploan  AS SELECT * FROM prev_loan WHERE loantype IN ({hploan_in})")
+
+    con.execute("CREATE OR REPLACE TABLE ploansum AS SELECT branch, COUNT(*) AS pnoacct, SUM(balance) AS pbrlnamt FROM plnnote GROUP BY branch")
+    con.execute("CREATE OR REPLACE TABLE prevsumm AS SELECT branch, COUNT(*) AS prevacc, SUM(balance) AS pbrrvamt FROM prevcre GROUP BY branch")
+    con.execute("CREATE OR REPLACE TABLE phpsumm  AS SELECT branch, COUNT(*) AS phpacc,  SUM(balance) AS pbrhpamt FROM phploan GROUP BY branch")
+else:
+    con.execute("CREATE OR REPLACE TABLE ploansum AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS pnoacct, 0::DOUBLE AS pbrlnamt WHERE FALSE")
+    con.execute("CREATE OR REPLACE TABLE prevsumm AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS prevacc, 0::DOUBLE AS pbrrvamt WHERE FALSE")
+    con.execute("CREATE OR REPLACE TABLE phpsumm  AS SELECT NULL::BIGINT AS branch, 0::BIGINT AS phpacc,  0::DOUBLE AS pbrhpamt WHERE FALSE")
+
+
+# ---------------------------------------------------------------------------
+# 7. Read LKP_BRANCH (flat file)
+# ---------------------------------------------------------------------------
+print(f"Reading LKP_BRANCH: {BRANCH_PATH}")
+
+branch_rows = []
+with open(BRANCH_PATH, 'r') as f:
+    for line in f:
+        line = line.rstrip('\n')
         if not line.strip():
             continue
-        row = {}
-        start = 0
-        for i, width in enumerate(widths):
-            field = line[start:start+width].strip()
-            col_name = columns[i]
-            decimals = implied_decimals.get(col_name)
-            if decimals is not None:
-                try:
-                    if field:
-                        sign = -1 if field.startswith('-') else 1
-                        digits_str = field.lstrip('-').strip()
-                        row[col_name] = sign * int(digits_str) / (10 ** decimals) if digits_str else None
-                    else:
-                        row[col_name] = None
-                except Exception:
-                    row[col_name] = None
-            elif dtypes and col_name in dtypes:
-                dtype = dtypes[col_name]
-                if dtype == pl.Int64:
-                    try:
-                        row[col_name] = int(field) if field else None
-                    except Exception:
-                        row[col_name] = None
-                elif dtype == pl.Float64:
-                    try:
-                        row[col_name] = float(field) if field else None
-                    except Exception:
-                        row[col_name] = None
-                else:
-                    row[col_name] = field
-            else:
-                row[col_name] = field
-            start += width
-        data.append(row)
-    if data:
-        return pl.DataFrame(data)
-    schema = {col: (dtypes[col] if dtypes and col in dtypes else pl.Utf8) for col in columns}
-    return pl.DataFrame(schema=schema)
-
-def load_eqfl_file(file_path, separator='|', columns=None, dtypes=None):
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-    except UnicodeDecodeError:
-        with open(file_path, 'r', encoding='latin-1') as f:
-            lines = f.readlines()
-    data = []
-    for line in lines:
-        line = line.strip()
-        if not line:
+        branch_s = line[1:4].strip()
+        abbrev   = line[5:8].strip()
+        brchname = line[11:41].strip()
+        if not branch_s:
             continue
-        fields = line.split(separator)
-        if len(fields) > len(columns):
-            fields = fields[:len(columns)]
-        elif len(fields) < len(columns):
-            fields.extend([None] * (len(columns) - len(fields)))
-        row = {}
-        for i, col_name in enumerate(columns):
-            field = fields[i].strip() if i < len(fields) and fields[i] else ''
-            if dtypes and col_name in dtypes:
-                dtype = dtypes[col_name]
-                if dtype == pl.Int64:
-                    try:
-                        row[col_name] = int(field) if field else None
-                    except Exception:
-                        row[col_name] = None
-                elif dtype == pl.Float64:
-                    try:
-                        row[col_name] = float(field) if field else None
-                    except Exception:
-                        row[col_name] = None
-                else:
-                    row[col_name] = field
-            else:
-                row[col_name] = field
-        data.append(row)
-    if data:
-        return pl.DataFrame(data)
-    schema = {col: (dtypes[col] if dtypes and col in dtypes else pl.Utf8) for col in columns}
-    return pl.DataFrame(schema=schema)
-
-def load_sas_file_fast(file_path, columns_to_keep=None):
-    try:
         try:
-            df, _ = pyreadstat.read_sas7bdat(file_path, columns=columns_to_keep)
-            return pl.DataFrame(df)
-        except TypeError:
-            print(f"  Note: pyreadstat doesn't support column selection, loading full file then filtering...")
-            df, _ = pyreadstat.read_sas7bdat(file_path)
-            pl_df = pl.DataFrame(df)
-            if columns_to_keep:
-                existing = [c for c in columns_to_keep if c in pl_df.columns]
-                if existing:
-                    return pl_df.select(existing)
-            return pl_df
-    except Exception as e:
-        print(f"Error loading SAS file {file_path}: {e}")
-        raise
+            branch_val = int(branch_s)
+        except ValueError:
+            continue
+        branch_rows.append({'branch': branch_val, 'abbrev': abbrev, 'brchname': brchname})
 
-def load_mnitb_with_cache(file_path, cache_path, columns_to_keep=None):
-    if columns_to_keep is None:
-        columns_to_keep = ['ACCTNO', 'CUSTCODE']
-    ensure_directory(cache_path)
-    if os.path.exists(cache_path):
-        print(f"  ✓ Loading from Parquet cache: {cache_path}")
-        return pl.read_parquet(cache_path)
-    print(f"  Converting SAS to Parquet (first time, this may take a moment)...")
-    try:
-        try:
-            df, _ = pyreadstat.read_sas7bdat(file_path, columns=columns_to_keep)
-            pl_df = pl.DataFrame(df)
-        except TypeError:
-            print(f"  Note: pyreadstat doesn't support column selection, loading full file then filtering...")
-            df, _ = pyreadstat.read_sas7bdat(file_path)
-            pl_df = pl.DataFrame(df)
-            existing = [c for c in columns_to_keep if c in pl_df.columns]
-            if existing:
-                pl_df = pl_df.select(existing)
-        pl_df.write_parquet(cache_path)
-        print(f"  ✓ Converted and cached: {cache_path}")
-        return pl_df
-    except Exception as e:
-        print(f"  ✗ Error loading SAS file {file_path}: {e}")
-        raise
+branch_df = pd.DataFrame(branch_rows, columns=['branch', 'abbrev', 'brchname'])
+print(f"  Loaded {len(branch_df)} branch records")
 
-def ensure_join_key_type(df, column_name, target_type=pl.Int64):
-    if column_name in df.columns:
-        return df.with_columns([pl.col(column_name).cast(target_type)])
-    return df
+con.register('branch_df', branch_df)
+con.execute("CREATE OR REPLACE TABLE branch AS SELECT branch, abbrev, brchname FROM branch_df")
 
-def format_ddmmyy8(date_str):
-    if not date_str:
-        return ''
-    s = str(date_str).strip()
-    if not s:
-        return ''
-    if len(s) == 8 and s[2] == '/' and s[5] == '/':
-        return s
-    s = s.replace('/', '-')
-    parts = s.split('-')
-    if len(parts) == 3 and all(p.strip().isdigit() for p in parts):
-        yyyy, mm, dd = parts
-        yy = yyyy[-2:] if len(yyyy) == 4 else yyyy.zfill(2)
-        return f"{dd.zfill(2)}/{mm.zfill(2)}/{yy}"
-    return s
 
-def safe_concat(frames):
-    real_frames = [f for f in frames if f.width > 0]
-    if not real_frames:
-        return pl.DataFrame()
-    if len(real_frames) == 1:
-        return real_frames[0]
-    aligned_frames = []
-    for f in real_frames:
-        if 'CUSTCODE' in f.columns:
-            f = f.with_columns([pl.col('CUSTCODE').cast(pl.Int64, strict=False)])
-        aligned_frames.append(f)
-    return pl.concat(aligned_frames, how="diagonal_relaxed")
+# ---------------------------------------------------------------------------
+# 8. MLOAN / MCRED / MHP
+# ---------------------------------------------------------------------------
+con.execute("""
+    CREATE OR REPLACE TABLE mloan AS
+    SELECT l.branch, b.abbrev, b.brchname,
+        COALESCE(l.brlnamt,  0) AS brlnamt,
+        COALESCE(p.pbrlnamt, 0) AS pbrlnamt,
+        COALESCE(l.noacct,   0) AS noacct,
+        COALESCE(l.brlnamt,  0) - COALESCE(p.pbrlnamt, 0) AS varianln
+    FROM loansum l
+    LEFT JOIN ploansum p ON l.branch = p.branch
+    LEFT JOIN branch   b ON l.branch = b.branch
+""")
+con.execute("""
+    CREATE OR REPLACE TABLE mcred AS
+    SELECT r.branch, b.abbrev, b.brchname,
+        COALESCE(r.brrvamt,  0) AS brrvamt,
+        COALESCE(p.pbrrvamt, 0) AS pbrrvamt,
+        COALESCE(r.revacc,   0) AS revacc,
+        COALESCE(r.brrvamt,  0) - COALESCE(p.pbrrvamt, 0) AS varianrv
+    FROM revsumm r
+    LEFT JOIN prevsumm p ON r.branch = p.branch
+    LEFT JOIN branch   b ON r.branch = b.branch
+""")
+con.execute("""
+    CREATE OR REPLACE TABLE mhp AS
+    SELECT h.branch, b.abbrev, b.brchname,
+        COALESCE(h.brhpamt,  0) AS brhpamt,
+        COALESCE(p.pbrhpamt, 0) AS pbrhpamt,
+        COALESCE(h.hpacc,    0) AS hpacc,
+        COALESCE(h.brhpamt,  0) - COALESCE(p.pbrhpamt, 0) AS varianhp
+    FROM hpsumm h
+    LEFT JOIN phpsumm p ON h.branch = p.branch
+    LEFT JOIN branch  b ON h.branch = b.branch
+""")
 
-def to_float(val):
-    if val is None:
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
+rdate_file = rdate.replace('/', '-')
+write_sas7bdat('mloan', OUTPUT_DIR / f"mloan_{rdate_file}.sas7bdat")
+write_sas7bdat('mcred', OUTPUT_DIR / f"mcred_{rdate_file}.sas7bdat")
+write_sas7bdat('mhp',   OUTPUT_DIR / f"mhp_{rdate_file}.sas7bdat")
 
-def to_int(val):
-    if val is None:
-        return None
-    try:
-        return int(float(val))
-    except (TypeError, ValueError):
-        return None
 
-def write_sas_file(df, file_path):
-    """
-    Write DataFrame to SAS7BDAT using multiple methods.
-    Tries pyreadstat (if available), then saspy, then CSV fallback.
-    """
-    # Method 1: Try pyreadstat (version 1.1.0+ supports writing)
-    try:
-        import pyreadstat
-        # Check if write_sas7bdat exists in pyreadstat
-        if hasattr(pyreadstat, 'write_sas7bdat'):
-            print("  Writing SAS dataset using pyreadstat...")
-            df_pd = df.to_pandas()
-            pyreadstat.write_sas7bdat(df_pd, file_path)
-            if os.path.exists(file_path):
-                print(f"  ✓ SAS dataset written using pyreadstat: {file_path}")
-                return True
-    except (ImportError, AttributeError, Exception) as e:
-        print(f"  Note: pyreadstat write not available")
-    
-    # Method 2: Try saspy with proper libref handling
-    try:
-        import saspy
-        print("  Connecting to SAS session...")
-        sas = saspy.SASsession()
-        
-        df_pd = df.to_pandas()
-        filename = os.path.basename(file_path)
-        dataset_name = filename.replace('.sas7bdat', '')
-        output_dir = os.path.dirname(file_path)
-        
-        # Ensure output directory exists
-        ensure_directory(file_path)
-        
-        # Write to WORK library first (this always works)
-        print(f"  Writing dataset to WORK library: {dataset_name}...")
-        sas.df2sd(df_pd, table=dataset_name, libref='work')
-        
-        # Now create the permanent library and copy from WORK
-        print(f"  Creating permanent library at: {output_dir}")
-        sas.submit(f'''
-            libname outlib "{output_dir}";
-            proc copy in=work out=outlib;
-                select {dataset_name};
-            run;
-        ''')
-        
-        # Verify the file was created
-        if os.path.exists(file_path):
-            print(f"  ✓ SAS dataset written: {file_path}")
-            return True
-        else:
-            print(f"  Warning: SAS dataset may not have been written to {file_path}")
-            return False
-            
-    except ImportError:
-        print("  ⚠ saspy not available.")
-    except Exception as e:
-        print(f"  ✗ saspy error: {e}")
-    
-    # Method 3: Fallback to CSV
-    csv_path = file_path.replace('.sas7bdat', '.csv')
-    df.write_csv(csv_path)
-    print(f"  ✓ CSV fallback written: {csv_path}")
-    print(f"  To convert to SAS, use:")
-    print(f"    proc import datafile='{csv_path}' out={os.path.basename(file_path).replace('.sas7bdat', '')} dbms=csv replace;")
-    return False
+# ---------------------------------------------------------------------------
+# 9. Per-account movement reports (only if previous-day data was available)
+# ---------------------------------------------------------------------------
+if HAVE_PREV:
+    con.execute("CREATE OR REPLACE TABLE dloan1  AS SELECT acctno, SUM(balance) AS dltotol FROM lnnote GROUP BY acctno")
+    con.execute("CREATE OR REPLACE TABLE dcred1  AS SELECT acctno, SUM(balance) AS drtotol FROM revcre GROUP BY acctno")
+    con.execute("CREATE OR REPLACE TABLE dhp1    AS SELECT acctno, SUM(balance) AS dhptotol FROM hploan GROUP BY acctno")
+    con.execute("CREATE OR REPLACE TABLE pdloan1 AS SELECT acctno, SUM(balance) AS pdltotol FROM plnnote GROUP BY acctno")
+    con.execute("CREATE OR REPLACE TABLE pdcred1 AS SELECT acctno, SUM(balance) AS pdrtotol FROM prevcre GROUP BY acctno")
+    con.execute("CREATE OR REPLACE TABLE pdhp1   AS SELECT acctno, SUM(balance) AS pdhptoto FROM phploan GROUP BY acctno")
 
-# ===================================================================
-# DCITXT FORMATTING - EXACTLY MATCHING SAS PROC PRINT
-# ===================================================================
+    con.execute("""
+        CREATE OR REPLACE TABLE dmloan_check AS
+        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
+               COALESCE(d.dltotol, 0) AS dltotol,
+               COALESCE(p.pdltotol, 0) AS pdltotol
+        FROM dloan1 d FULL OUTER JOIN pdloan1 p ON d.acctno = p.acctno
+        WHERE ABS(COALESCE(d.dltotol, 0) - COALESCE(p.pdltotol, 0)) >= 500000
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE dmcred_check AS
+        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
+               COALESCE(d.drtotol, 0) AS drtotol,
+               COALESCE(p.pdrtotol, 0) AS pdrtotol
+        FROM dcred1 d FULL OUTER JOIN pdcred1 p ON d.acctno = p.acctno
+        WHERE ABS(COALESCE(d.drtotol, 0) - COALESCE(p.pdrtotol, 0)) >= 500000
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE dmhp_check AS
+        SELECT COALESCE(d.acctno, p.acctno) AS acctno,
+               COALESCE(d.dhptotol, 0) AS dhptotol,
+               COALESCE(p.pdhptoto, 0) AS pdhptoto
+        FROM dhp1 d FULL OUTER JOIN pdhp1 p ON d.acctno = p.acctno
+        WHERE ABS(COALESCE(d.dhptotol, 0) - COALESCE(p.pdhptoto, 0)) >= 500000
+    """)
 
-def write_cus_row(f_obj, obs, row):
-    """Write a customer row with safe type conversion"""
-    # Get values with safe conversion
-    custcode = to_int(row.get('CUSTCODE', 0)) or 0
-    invamt = to_float(row.get('INVAMT', 0)) or 0.0
-    altamt = to_float(row.get('ALTAMT', 0)) or 0.0
-    tenor = to_int(row.get('TENOR', 0)) or 0
-    spotrt = to_float(row.get('SPOTRT', 0)) or 0.0
-    dcirt = to_float(row.get('DCIRT', 0)) or 0.0
-    accint = to_float(row.get('ACCINT', 0)) or 0.0
-    accintrm = to_float(row.get('ACCINTRM', 0)) or 0.0
-    prempaid = to_float(row.get('PREMPAID', 0)) or 0.0
-    prempaidrm = to_float(row.get('PREMPAIDRM', 0)) or 0.0
-    
-    f_obj.write(
-        f"{obs:>4} "
-        f"{str(row.get('CUSTICKETNO','') or ''):<26} "
-        f"{str(row.get('TICKETNO','') or ''):<10} "
-        f"{str(row.get('CUSTNAME','') or ''):<30} "
-        f"{custcode:>8} "
-        f"{str(row.get('BRANCH','') or ''):<8} "
-        f"{str(row.get('INVCURAC','') or ''):<12} "
-        f"{str(row.get('ALTCURAC','') or ''):<12} "
-        f"{str(row.get('INVCURR','') or ''):<8} "
-        f"{str(row.get('ALTCURR','') or ''):<8} "
-        f"{invamt:>12.2f} "
-        f"{altamt:>12.2f} "
-        f"{tenor:>6} "
-        f"{spotrt:>12.7f} "
-        f"{dcirt:>8.5f} "
-        f"{str(row.get('STATUSIND','') or ''):<12} "
-        f"{format_ddmmyy8(row.get('STARTDT','')):>12} "
-        f"{format_ddmmyy8(row.get('MATDT','')):>12} "
-        f"{accint:>10.2f} "
-        f"{accintrm:>10.2f} "
-        f"{prempaid:>10.2f} "
-        f"{prempaidrm:>10.2f}\n"
-    )
+    con.execute("""
+        CREATE OR REPLACE TABLE dmloan AS
+        SELECT DISTINCT ON (l.acctno)
+            l.acctno, l.name, l.branch, b.abbrev,
+            c.dltotol, c.pdltotol, c.dltotol - c.pdltotol AS movement
+        FROM lnnote l
+        JOIN dmloan_check c ON l.acctno = c.acctno
+        LEFT JOIN branch  b ON l.branch = b.branch
+        ORDER BY l.acctno, l.noteno
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE dmcred AS
+        SELECT DISTINCT ON (r.acctno)
+            r.acctno, r.name, r.branch, b.abbrev,
+            c.drtotol, c.pdrtotol, c.drtotol - c.pdrtotol AS movement
+        FROM revcre r
+        JOIN dmcred_check c ON r.acctno = c.acctno
+        LEFT JOIN branch   b ON r.branch = b.branch
+        ORDER BY r.acctno, r.noteno
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE dmhp AS
+        SELECT DISTINCT ON (h.acctno)
+            h.acctno, h.name, h.branch, b.abbrev,
+            c.dhptotol, c.pdhptoto, c.dhptotol - c.pdhptoto AS movement
+        FROM hploan h
+        JOIN dmhp_check c ON h.acctno = c.acctno
+        LEFT JOIN branch  b ON h.branch = b.branch
+        ORDER BY h.acctno, h.noteno
+    """)
 
-def write_ibn_row(f_obj, obs, row):
-    """Write an interbank row with safe type conversion"""
-    invamt = to_float(row.get('INVAMT', 0)) or 0.0
-    altamt = to_float(row.get('ALTAMT', 0)) or 0.0
-    tenor = to_int(row.get('TENOR', 0)) or 0
-    spotrt = to_float(row.get('SPOTRT', 0)) or 0.0
-    premrec = to_float(row.get('PREMREC', 0)) or 0.0
-    premreccrm = to_float(row.get('PREMRECRM', 0)) or 0.0
-    
-    f_obj.write(
-        f"{obs:>4} "
-        f"{str(row.get('CUSTICKETNO','') or ''):<20} "
-        f"{str(row.get('TICKETNO','') or ''):<10} "
-        f"{str(row.get('CUSTNAME','') or ''):<30} "
-        f"{str(row.get('CUSTRES','') or ''):<8} "
-        f"{str(row.get('CUSTLOC','') or ''):<10} "
-        f"{str(row.get('FISSCODE','') or ''):<10} "
-        f"{str(row.get('EQCUSTYP','') or ''):<10} "
-        f"{str(row.get('BRANCH','') or ''):<8} "
-        f"{str(row.get('INVCURR','') or ''):<8} "
-        f"{str(row.get('ALTCURR','') or ''):<8} "
-        f"{invamt:>12.2f} "
-        f"{altamt:>12.2f} "
-        f"{tenor:>6} "
-        f"{spotrt:>12.7f} "
-        f"{str(row.get('STATUSIND','') or ''):<12} "
-        f"{format_ddmmyy8(row.get('STARTDT','')):>12} "
-        f"{format_ddmmyy8(row.get('MATDT','')):>12} "
-        f"{premrec:>10.2f} "
-        f"{premreccrm:>10.2f}\n"
-    )
+    write_sas7bdat('dmloan', OUTPUT_DIR / f"dmloan_{rdate_file}.sas7bdat")
+    write_sas7bdat('dmcred', OUTPUT_DIR / f"dmcred_{rdate_file}.sas7bdat")
+    write_sas7bdat('dmhp',   OUTPUT_DIR / f"dmhp_{rdate_file}.sas7bdat")
 
-# ===================================================================
-# MAIN PROCESSING
-# ===================================================================
+    loan_mvmt = con.execute("SELECT COUNT(*) FROM dmloan").fetchone()[0]
+    cred_mvmt = con.execute("SELECT COUNT(*) FROM dmcred").fetchone()[0]
+    hp_mvmt   = con.execute("SELECT COUNT(*) FROM dmhp").fetchone()[0]
+else:
+    print("  Skipping movement reports (no previous-day source found).")
+    loan_mvmt = cred_mvmt = hp_mvmt = 0
 
-def main():
-    today = date.today() - timedelta(days=2)
-    REPTDAY = f"{today.day:02d}"
-    REPTMON = f"{today.month:02d}"
-    REPTYEAR = f"{today.year % 100:02d}"
-    REPTYEAR4 = f"{today.year:04d}"
-    RDATE = today.strftime("%d/%m/%y")
 
-    day = today.day
-    if 1 <= day <= 8: WK = "1"
-    elif 9 <= day <= 15: WK = "2"
-    elif 16 <= day <= 22: WK = "3"
-    else: WK = "4"
+# ---------------------------------------------------------------------------
+# 10. Summary
+# ---------------------------------------------------------------------------
+print(f"""
+Islamic Daily Loan Movement Report Complete
+Date: {rdate}
 
-    date_vars = {
-        'yyyy': REPTYEAR4, 'yy': REPTYEAR, 'mm': REPTMON, 'dd': REPTDAY,
-        'date': f"{REPTYEAR}{REPTMON}{REPTDAY}",
-        'day': REPTDAY, 'mon': REPTMON, 'year': REPTYEAR,
-        'wk': WK, 'rdate': RDATE
-    }
+Previous-day source used: {prev_source or 'NONE (movement reports skipped)'}
 
-    print(f"Running EIBDCITX for {RDATE} (WK={WK})")
-    print("=" * 80)
+Branch Summaries:
+  1. MLOAN - Term Loan Outstanding by Branch
+  2. MCRED - Revolving Credit Outstanding by Branch
+  3. MHP   - HP Outstanding by Branch
 
-    for output_path in OUTPUT_PATHS.values():
-        ensure_directory(output_path)
+Customer Movements (>= RM 500K):
+  - Term Loans       : {loan_mvmt} accounts
+  - Revolving Credit : {cred_mvmt} accounts
+  - HP Loans         : {hp_mvmt} accounts
 
-    # -------------------------------------------------------------------
-    # Load datasets
-    # -------------------------------------------------------------------
-    print("\nLoading input files...")
+Output Files (SAS7BDAT):
+  - mloan_{rdate_file}.sas7bdat
+  - mcred_{rdate_file}.sas7bdat
+  - mhp_{rdate_file}.sas7bdat
+  - dmloan_{rdate_file}.sas7bdat   (emitted only if previous-day source present)
+  - dmcred_{rdate_file}.sas7bdat   (emitted only if previous-day source present)
+  - dmhp_{rdate_file}.sas7bdat     (emitted only if previous-day source present)
+  - lndly{reptday:02d}.sas7bdat
 
-    try:
-        dpfl_path = get_input_path("DPFL", date_vars)
-        dpfl = load_fixed_width_file(
-            dpfl_path,
-            [7, 26, 20, 5, 11, 11, 15],
-            ['TICKETNO', 'CUSTNAME', 'NEWIC', 'CUSTCODE', 'INVCURAC', 'ALTCURAC', 'ACCINT'],
-            {'TICKETNO': pl.Utf8, 'CUSTNAME': pl.Utf8, 'NEWIC': pl.Utf8,
-             'CUSTCODE': pl.Int64, 'INVCURAC': pl.Int64, 'ALTCURAC': pl.Int64, 'ACCINT': pl.Float64},
-            implied_decimals={'ACCINT': 6}
-        )
-        print(f"  ✓ Loaded DPFL: {len(dpfl):,} rows")
-    except Exception as e:
-        print(f"  ✗ Error loading DPFL: {e}"); return
+Testing mode: {'ON' if TESTING else 'OFF'} (MAX_ROWS = {MAX_ROWS if TESTING else 'n/a'})
+""")
 
-    try:
-        eqfl_path = get_input_path("EQFL", date_vars)
-        eqfl = load_eqfl_file(
-            eqfl_path,
-            separator='|',
-            columns=[
-                'CUSTICKETNO','TICKETNO','BRANCH','CUSTNAME','DEALID',
-                'FISSCODE','CUSTRES','CUSTMNE','CUSTLOC','EQCUSTYP',
-                'PRODUCT','INVCURR','ALTCURR','INVAMT','INVAMTRM',
-                'ALTAMT','TRADEDT','STARTDT','FIXINGDT','MATDT',
-                'STOPDT','TENOR','STRIKERT','SPOTRT','DCIRT',
-                'ACCINTAMT','TOTINTAMT','ACCINTRM','MMRT','RSPOTRT',
-                'PREMREC','PREMPAID','PROFIT','PROFITMYR','UNWINDCOST',
-                'STATUSIND','STATUS','TYPE'
-            ],
-            dtypes={'STARTDT': pl.Utf8, 'MATDT': pl.Utf8, 'ACCINTRM': pl.Float64,
-                    'ACCINTAMT': pl.Float64, 'TOTINTAMT': pl.Float64,
-                    'PREMPAID': pl.Float64, 'PREMREC': pl.Float64}
-        )
-        print(f"  ✓ Loaded EQFL: {len(eqfl):,} rows")
-    except Exception as e:
-        print(f"  ✗ Error loading EQFL: {e}"); return
-
-    try:
-        cra_path = get_input_path("CRA", date_vars)
-        if not os.path.exists(cra_path):
-            cra_path_txt = cra_path + ".txt"
-            if not os.path.exists(cra_path_txt):
-                print(f"  ✗ CRA file not found"); return
-            cra_path = cra_path_txt
-        cra = load_cra_ebcdic_file(cra_path)
-        print(f"  ✓ Loaded CRA: {len(cra):,} rows")
-        cra = ensure_join_key_type(cra, 'INVCURAC', pl.Int64)
-    except Exception as e:
-        print(f"  ✗ Error loading CRA: {e}"); return
-
-    try:
-        eqrate_path = get_input_path("EQRATE", date_vars)
-        eqrt = load_sas_file_fast(eqrate_path)
-        print(f"  ✓ Loaded EQRATE: {len(eqrt):,} rows")
-    except Exception as e:
-        print(f"  ✗ Error loading EQRATE: {e}"); return
-
-    try:
-        print(f"  Loading MNITB Saving...")
-        mnitb_saving = load_mnitb_with_cache(
-            get_input_path("MNITB_SAVING", date_vars),
-            PARQUET_CACHE["MNITB_SAVING"],
-            columns_to_keep=['ACCTNO', 'CUSTCODE']
-        )
-        print(f"  ✓ Loaded MNITB Saving: {len(mnitb_saving):,} rows")
-        
-        print(f"  Loading MNITB Current...")
-        mnitb_current = load_mnitb_with_cache(
-            get_input_path("MNITB_CURRENT", date_vars),
-            PARQUET_CACHE["MNITB_CURRENT"],
-            columns_to_keep=['ACCTNO', 'CUSTCODE']
-        )
-        print(f"  ✓ Loaded MNITB Current: {len(mnitb_current):,} rows")
-    except Exception as e:
-        print(f"  ✗ Error loading MNITB files: {e}"); return
-
-    try:
-        dcid_path = get_input_path("DCID", date_vars)
-        dcid = load_sas_file_fast(dcid_path, columns_to_keep=['TICKETNO', 'CUSTCODE'])
-        print(f"  ✓ Loaded DCID: {len(dcid):,} rows")
-    except Exception as e:
-        print(f"  ✗ Error loading DCID: {e}"); return
-
-    print("\n" + "=" * 80)
-
-    # -------------------------------------------------------------------
-    # Process DPST
-    # -------------------------------------------------------------------
-    print("\nProcessing DPST...")
-    dpst = dpfl.with_columns([pl.col("ACCINT").cast(pl.Float64)])
-    dpst = dpst.join(dcid, on="TICKETNO", how="left")
-    if 'CUSTCODE_right' in dpst.columns:
-        dpst = dpst.with_columns([
-            pl.coalesce([pl.col("CUSTCODE_right"), pl.col("CUSTCODE")]).alias("CUSTCODE")
-        ]).drop("CUSTCODE_right")
-    if 'CUSTCODE' in dpst.columns:
-        dpst = dpst.with_columns([pl.col("CUSTCODE").cast(pl.Int64, strict=False)])
-    print(f"  DPST after merge: {len(dpst):,} rows")
-
-    # -------------------------------------------------------------------
-    # Process EQ data
-    # -------------------------------------------------------------------
-    print("\nProcessing EQ data...")
-    eq = eqfl.with_columns([
-        pl.col("ACCINTRM").abs(),
-        pl.col("ACCINTAMT").abs(),
-        pl.col("TOTINTAMT").abs(),
-        pl.col("PREMPAID").abs(),
-        pl.col("PREMREC").abs()
-    ])
-    eq = eq.filter((pl.col("STARTDT") <= str(today)) & (pl.col("MATDT") >= str(today)))
-    print(f"  EQ after date filter: {len(eq):,} rows")
-
-    eqc = eq.filter(pl.col("TYPE") == "C").select(EQC_KEEP_COLS)
-    eqi = eq.filter(pl.col("TYPE") != "C").select(EQI_KEEP_COLS)
-    print(f"  EQC: {len(eqc):,} rows, EQI: {len(eqi):,} rows")
-
-    # -------------------------------------------------------------------
-    # Customer Leg
-    # -------------------------------------------------------------------
-    print("\nProcessing Customer Leg...")
-
-    eqdci = dpst.join(eqc, on="TICKETNO", how="inner")
-    eqdci = eqdci.filter(pl.col("CUSTCODE") >= REPORT_CONFIG["MIN_CUSTCODE"])
-    print(f"  EQDCI after join: {len(eqdci):,} rows")
-
-    dp_cra = cra.filter(pl.col("INV_STATUS").is_in(REPORT_CONFIG["VALID_STATUSES"]))
-    if len(dp_cra) == 0:
-        print("  Note: No CRA records with valid status")
-        dp_cra = pl.DataFrame(schema={
-            'BRANCH': pl.Utf8, 'CUSTICKETNO': pl.Utf8, 'INVCURAC': pl.Int64,
-            'CUSTNAME': pl.Utf8, 'INVAMT': pl.Float64, 'STARTDT': pl.Utf8,
-            'MATDT': pl.Utf8, 'DCIRT': pl.Float64, 'TENOR': pl.Int64,
-            'INV_STATUS': pl.Utf8, 'ACCINT': pl.Float64, 'CUSTCODE_DB2': pl.Int64,
-            'STATUSIND': pl.Utf8, 'INVCURR': pl.Utf8,
-            'PREMPAID': pl.Float64, 'TYPE': pl.Utf8
-        })
-    else:
-        dp_cra = dp_cra.with_columns([
-            pl.lit("Outstanding").alias("STATUSIND"),
-            pl.lit(REPORT_CONFIG["MYR_CURRENCY"]).alias("INVCURR"),
-            pl.lit(0.0).alias("PREMPAID"),
-            pl.lit(None).cast(pl.Utf8).alias("TYPE")
-        ])
-
-    depo = pl.concat([mnitb_saving, mnitb_current])
-    depo = depo.rename({"ACCTNO": "INVCURAC"})
-    depo = ensure_join_key_type(depo, 'INVCURAC', pl.Int64)
-    print(f"  DEPO combined: {len(depo):,} rows")
-
-    if dp_cra.width > 0 and depo.width > 0 and len(dp_cra) > 0:
-        dp_cra = dp_cra.join(depo, on="INVCURAC", how="inner")
-        if 'CUSTCODE_right' in dp_cra.columns:
-            dp_cra = dp_cra.with_columns([
-                pl.coalesce([pl.col("CUSTCODE_right"), pl.col("CUSTCODE")]).alias("CUSTCODE")
-            ]).drop("CUSTCODE_right")
-        if 'CUSTCODE' in dp_cra.columns:
-            dp_cra = dp_cra.with_columns([pl.col("CUSTCODE").cast(pl.Int64, strict=False)])
-        dp_cra = dp_cra.filter(pl.col("CUSTCODE") >= REPORT_CONFIG["MIN_CUSTCODE"])
-        print(f"  CRA after processing: {len(dp_cra):,} rows")
-    else:
-        print("  Note: No CRA or DEPO data to join")
-        dp_cra = pl.DataFrame()
-
-    eqdci = safe_concat([dp_cra, eqdci])
-    print(f"  Combined EQDCI: {len(eqdci):,} rows")
-
-    eqdci = eqdci.with_columns([pl.col("ACCINT").round(2)])
-
-    eqrt = eqrt.rename({"CURRENCY": "INVCURR", "SPOTRATE": "SPOTRT"})
-    eqdci = eqdci.join(eqrt.select(['INVCURR', 'SPOTRT']), on="INVCURR", how="left")
-
-    eqdci = eqdci.with_columns([
-        pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-          .then(pl.col("ACCINT").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-          .otherwise(pl.col("ACCINT").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-          .alias("ACCINTX"),
-        pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-          .then(pl.col("PREMPAID").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-          .otherwise(pl.col("PREMPAID").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-          .alias("PREMPAI")
-    ])
-    eqdci = eqdci.with_columns([
-        (pl.col("ACCINTX") * pl.col("SPOTRT")).alias("ACCINTRM"),
-        (pl.col("PREMPAI") * pl.col("SPOTRT")).alias("PREMPAIDRM")
-    ])
-
-    cusmyr = eqdci.filter(pl.col("INVCURR") == REPORT_CONFIG["MYR_CURRENCY"])
-    cusfcy = eqdci.filter(pl.col("INVCURR") != REPORT_CONFIG["MYR_CURRENCY"])
-    print(f"  Customer MYR: {len(cusmyr):,} rows, FCY: {len(cusfcy):,} rows")
-
-    # -------------------------------------------------------------------
-    # Interbank leg
-    # -------------------------------------------------------------------
-    print("\nProcessing Interbank Leg...")
-    ibnmyr = pl.DataFrame()
-    ibnfcy = pl.DataFrame()
-
-    if len(eqi) > 0:
-        eqdci_ib = eqi.filter(pl.col("FISSCODE") >= "80")
-        eqdci_ib = eqdci_ib.join(eqrt.select(['INVCURR', 'SPOTRT']), on="INVCURR", how="left")
-        eqdci_ib = eqdci_ib.with_columns([
-            pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-              .then(pl.col("PREMREC").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-              .otherwise(pl.col("PREMREC").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-              .alias("PREMREX")
-        ])
-        eqdci_ib = eqdci_ib.with_columns([
-            (pl.col("PREMREX") * pl.col("SPOTRT")).alias("PREMRECRM")
-        ])
-        ibnmyr = eqdci_ib.filter(pl.col("INVCURR") == REPORT_CONFIG["MYR_CURRENCY"])
-        ibnfcy = eqdci_ib.filter(pl.col("INVCURR") != REPORT_CONFIG["MYR_CURRENCY"])
-        print(f"  Interbank MYR: {len(ibnmyr):,} rows, FCY: {len(ibnfcy):,} rows")
-    else:
-        print("  No interbank data to process")
-
-    # -------------------------------------------------------------------
-    # Write DCITXT - EXACTLY MATCHING SAS PROC PRINT
-    # -------------------------------------------------------------------
-    text_path = get_output_path("TEXT", date_vars)
-    ensure_directory(text_path)
-    print(f"\nWriting DCITXT output to {text_path}...")
-    timestamp = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-
-    CUS_HDR = (" Obs CUSTICKETNO                    TICKETNO CUSTNAME                    "
-               "CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     "
-               "ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     "
-               "ACCINT   ACCINTRM   PREMPAID PREMPAIDRM\n")
-    IBN_HDR = (" Obs CUSTICKETNO TICKETNO CUSTNAME                        CUSTRES CUSTLOC"
-               "   FISSCODE  EQCUSTYP BRANCH   INVCURR ALTCURR     INVAMT     ALTAMT "
-               "TENOR      SPOTRT STATUSIND    STARTDT    MATDT   PREMREC PREMRECRM\n")
-
-    with open(text_path, "w") as f:
-        page = 1
-
-        # Customer MYR
-        f.write(f"{' '*52}PUBLIC BANK BERHAD{' '*60}{timestamp}   {page}\n")
-        f.write(f"{' '*82}DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT {RDATE}\n")
-        f.write(CUS_HDR)
-        for obs, row in enumerate(cusmyr.iter_rows(named=True), 1):
-            write_cus_row(f, obs, row)
-        if len(cusmyr) > 0:
-            f.write(f"{' '*77}{'='*10} {'='*10} {'='*10} {'='*10}\n")
-            f.write(f"{' '*77}"
-                    f"{cusmyr['ACCINT'].sum():>10.2f} "
-                    f"{cusmyr['ACCINTRM'].sum():>10.2f} "
-                    f"{cusmyr['PREMPAID'].sum():>10.2f} "
-                    f"{cusmyr['PREMPAIDRM'].sum():>10.2f}\n")
-
-        # Customer FCY
-        if len(cusfcy) > 0:
-            page += 1
-            ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-            f.write(f"\n{' '*52}PUBLIC BANK BERHAD{' '*60}{ts}   {page}\n")
-            f.write(f"{' '*82}DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR FCY AS AT {RDATE}\n")
-            f.write(CUS_HDR)
-            for obs, row in enumerate(cusfcy.iter_rows(named=True), 1):
-                write_cus_row(f, obs, row)
-            if len(cusfcy) > 0:
-                f.write(f"{' '*77}{'='*10} {'='*10} {'='*10} {'='*10}\n")
-                f.write(f"{' '*77}"
-                        f"{cusfcy['ACCINT'].sum():>10.2f} "
-                        f"{cusfcy['ACCINTRM'].sum():>10.2f} "
-                        f"{cusfcy['PREMPAID'].sum():>10.2f} "
-                        f"{cusfcy['PREMPAIDRM'].sum():>10.2f}\n")
-
-        # Interbank MYR
-        if len(ibnmyr) > 0:
-            page += 1
-            ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-            f.write(f"\n{' '*52}PUBLIC BANK BERHAD{' '*60}{ts}   {page}\n")
-            f.write(f"{' '*82}DAILY EXTRACTION OF DCI INTERBANK FOR MYR AS AT {RDATE}\n")
-            f.write(IBN_HDR)
-            for obs, row in enumerate(ibnmyr.iter_rows(named=True), 1):
-                write_ibn_row(f, obs, row)
-
-        # Interbank FCY
-        if len(ibnfcy) > 0:
-            page += 1
-            ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-            f.write(f"\n{' '*52}PUBLIC BANK BERHAD{' '*60}{ts}   {page}\n")
-            f.write(f"{' '*82}DAILY EXTRACTION OF DCI INTERBANK FOR FCY AS AT {RDATE}\n")
-            f.write(IBN_HDR)
-            for obs, row in enumerate(ibnfcy.iter_rows(named=True), 1):
-                write_ibn_row(f, obs, row)
-
-    print(f"  ✓ DCITXT written to {text_path}")
-
-    # -------------------------------------------------------------------
-    # Build DCI
-    # -------------------------------------------------------------------
-    print("\nBuilding DCI final output...")
-
-    dcimyr = pl.DataFrame()
-    if cusmyr.width > 0 or ibnmyr.width > 0:
-        frames = []
-        if cusmyr.width > 0:
-            frames.append(cusmyr)
-        if ibnmyr.width > 0:
-            frames.append(ibnmyr)
-        dcimyr = safe_concat(frames)
-        print(f"  Combined data: {len(dcimyr)} rows")
-    else:
-        print("  No data available")
-
-    dci_final = pl.DataFrame()
-    if len(dcimyr) > 0:
-        dcimyr = dcimyr.with_columns([
-            pl.when(pl.col("TYPE") == "C")
-              .then(pl.col("PREMPAID") if "PREMPAID" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
-              .otherwise(pl.col("PREMREC") if "PREMREC" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
-              .alias("PREMIUM"),
-            pl.lit(today).alias("REPTDATS")
-        ])
-
-        def calc_elday(d):
-            dd = d.day
-            mm = d.month
-            yy = d.year
-            elday = ELDAY_MAPPING.get(dd, 'DAYX')
-            if mm in (4, 6, 9, 11) and dd == 30:
-                elday = 'DAYI'
-            if mm == 2:
-                if dd == 28:
-                    elday = 'DAYI'
-                    if yy % 4 == 0:
-                        elday = 'DAYF'
-                if dd == 29 and yy % 4 == 0:
-                    elday = 'DAYI'
-            return elday
-
-        dcimyr = dcimyr.with_columns([
-            pl.col("REPTDATS").map_elements(calc_elday, return_dtype=pl.Utf8).alias("ELDAY")
-        ])
-
-        records = []
-        for row in dcimyr.iter_rows(named=True):
-            accintrm = row.get("ACCINTRM")
-            if accintrm not in (None, 0):
-                records.append({
-                    "BNMCODE": BNM_CODES["ACCINTRM"],
-                    "ELDAY": row["ELDAY"],
-                    "REPTDATS": row["REPTDATS"],
-                    "AMOUNT": accintrm
-                })
-            premium = row.get("PREMIUM")
-            if premium not in (None, 0):
-                records.append({
-                    "BNMCODE": BNM_CODES["PREMIUM"],
-                    "ELDAY": row["ELDAY"],
-                    "REPTDATS": row["REPTDATS"],
-                    "AMOUNT": premium
-                })
-
-        if records:
-            dci_final = pl.DataFrame(records).group_by(["BNMCODE", "ELDAY", "REPTDATS"]).agg(
-                pl.sum("AMOUNT").alias("AMOUNT")
-            )
-            print(f"  DCI final: {len(dci_final):,} records")
-
-    # -------------------------------------------------------------------
-    # Write outputs
-    # -------------------------------------------------------------------
-    print("\nWriting output files...")
-
-    sas_path = get_output_path("SAS", date_vars)
-    if len(dci_final) > 0:
-        print(f"\nWriting SAS dataset to {sas_path}...")
-        write_sas_file(dci_final, sas_path)
-
-    print("\n" + "=" * 80)
-    print(f"EIBDCITX completed successfully for {RDATE}!")
-    print("=" * 80)
-
-if __name__ == "__main__":
-    main()
+con.close()
+sas.endsas()
+print(f"Completed: {OUTPUT_DIR}")
