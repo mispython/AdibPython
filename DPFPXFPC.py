@@ -2,12 +2,6 @@
 EIBDMELW - Conventional BNM EL Daily Deposit Extract (Production Ready)
 SAS reference: daily_deposit_extraction (EL computation)
 
-Input : /host_pq/dp/parquet/year={reptyear}/month={reptmon}/day={reptday}/DPTRBLGS.parquet
-        (Hive-partitioned; path constructed from report date)
-
-Output: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIBDMELW/MELW{MM}{W}.sas7bdat
-        (via SASPy df2sd into SAS library XMISOUT)
-
 Includes:
 - PBBLNFMT : Loan formats (ACE products, ODPROD, ODCUSTCD, etc.)
 - PBBDPFMT : Deposit formats (SAPROD, CAPROD, FDPRODD, SACUSTCD, DDCUSTCD, FDCUSTCD)
