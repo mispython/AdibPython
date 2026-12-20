@@ -5,7 +5,7 @@ SAS reference: daily_deposit_extraction (EL computation)
 Input : /host_pq/dp/parquet/year={reptyear}/month={reptmon}/day={reptday}/DPTRBLGS.parquet
         (Hive-partitioned; path constructed from report date)
 
-Output: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIDMELW/MELW{MM}{W}.sas7bdat
+Output: /host_pq/mis/input/year/{yyyy}/pibb/MELW{MM}{W}.sas7bdat
         (via SASPy df2sd into SAS library XMISOUT)
 
 Includes:
@@ -59,7 +59,12 @@ import PBBLNFMT     as LNF        # Loan formats (ODPROD, ODCUSTCD)
 # CONFIG
 # ------------------------------------------------------------------
 PQ_BASE = '/host_pq/dp/parquet'
-BNM_DIR = '/host_pq/mis/input/year/{yyyy}/pibb'
+
+# Output base template. {yyyy} is substituted per-run inside main()
+# using the report year (derived from TBDATE). Do NOT create this
+# directory at import time — the year is unknown until the report
+# date has been parsed.
+BNM_BASE = '/host_pq/mis/input/year/{yyyy}/pibb'
 
 SASPY_CFGNAME = 'default'
 SAS_LIBREF    = 'XMISOUT'
@@ -67,8 +72,6 @@ SAS_LIBREF    = 'XMISOUT'
 EMIT_ZERO_ROWS  = True
 PROGRESS_EVERY  = 500_000
 WEEK_START_DAYS = ('01', '09', '16', '23')
-
-os.makedirs(BNM_DIR, exist_ok=True)
 
 
 # ------------------------------------------------------------------
@@ -185,9 +188,12 @@ def _find_latest_partition(base: str):
     return f'{y:04d}', f'{mo:02d}', f'{d:02d}'
 
 
-def _resolve_input_path(cli_arg_date=None) -> str:
+def _resolve_input_path(cli_arg_date=None):
     """
     Resolve the Hive-partitioned input parquet path.
+
+    Returns a tuple: (parquet_path, partition_date_tuple)
+    where partition_date_tuple is (year_str, month_str, day_str).
 
     Resolution order:
       1. CLI arg YYYY-MM-DD / YYYYMMDD → use that partition (must exist)
@@ -205,7 +211,7 @@ def _resolve_input_path(cli_arg_date=None) -> str:
                     print(f"ERROR: requested partition missing: {path}")
                     sys.exit(1)
                 print(f"Using CLI date {dt.isoformat()} → {path}")
-                return path
+                return path, (y, mo, d)
             except ValueError:
                 continue
         print(f"ERROR: CLI date '{cli_arg_date}' not YYYY-MM-DD or YYYYMMDD")
@@ -234,11 +240,11 @@ def _resolve_input_path(cli_arg_date=None) -> str:
     preferred = _hive_path(y2, mo2, d2)
     if os.path.exists(preferred):
         print(f"Using TBDATE-derived partition: {preferred}")
-        return preferred
+        return preferred, (y2, mo2, d2)
 
     print(f"WARN: TBDATE={reptdate.isoformat()} but partition {preferred} missing.")
     print(f"      Falling back to latest available: {probe}")
-    return probe
+    return probe, (y, mo, d)
 
 
 # ------------------------------------------------------------------
@@ -282,7 +288,7 @@ def main() -> int:
 
     # ---------- resolve input path ----------
     cli_date = sys.argv[1] if len(sys.argv) > 1 else None
-    input_path = _resolve_input_path(cli_date)
+    input_path, (part_y, part_mo, part_d) = _resolve_input_path(cli_date)
     print(f"\nReading {input_path} ...")
     try:
         df_in = pl.read_parquet(input_path)
@@ -323,6 +329,16 @@ def main() -> int:
     print(f"Week: {nowk}, Month: {reptmon}, Day: {reptday}")
     print("=" * 60)
 
+    # ---------- resolve output directory (per-run, year from TBDATE) ----------
+    yyyy = f'{reptdate.year:04d}'
+    bnm_dir = BNM_BASE.format(yyyy=yyyy)
+    try:
+        os.makedirs(bnm_dir, exist_ok=True)
+    except Exception as e:
+        print(f"FATAL: cannot create output directory {bnm_dir}: {e}")
+        return 1
+    print(f"Output directory: {bnm_dir}")
+
     # ---------- ELDAY ----------
     def _elday_for(day_, nowk_, date_):
         m = {
@@ -361,8 +377,8 @@ def main() -> int:
         return 1
 
     try:
-        sas.saslib(SAS_LIBREF, path=BNM_DIR)
-        print(f"SAS library {SAS_LIBREF} assigned to {BNM_DIR}")
+        sas.saslib(SAS_LIBREF, path=bnm_dir)
+        print(f"SAS library {SAS_LIBREF} assigned to {bnm_dir}")
     except Exception as e:
         print(f"FATAL: cannot assign SAS library {SAS_LIBREF}: {e}")
         return 1
@@ -542,7 +558,7 @@ def main() -> int:
     print("EIIDMELW Complete")
     print(f"{'='*60}")
     print(f"Input   : {input_path}")
-    print(f"Output  : {SAS_LIBREF}.{table_name} ({BNM_DIR})")
+    print(f"Output  : {SAS_LIBREF}.{table_name} ({bnm_dir})")
     print(f"Records : {len(df_melw):,}")
     print(f"ELDAY   : {elday}, Week: {nowk}")
     return 0
