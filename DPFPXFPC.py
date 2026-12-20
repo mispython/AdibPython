@@ -1,19 +1,25 @@
 """
-EIBDMELW - Conventional BNM EL Daily Deposit Extract (Production Ready)
+EIIDMELW - Islamic BNM EL Daily Deposit Extract (Production Ready)
 SAS reference: daily_deposit_extraction (EL computation)
 
+Input : /host_pq/dp/parquet/year={reptyear}/month={reptmon}/day={reptday}/DPTRBLGS.parquet
+        (Hive-partitioned; path constructed from report date)
+
+Output: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIDMELW/MELW{MM}{W}.sas7bdat
+        (via SASPy df2sd into SAS library XMISOUT)
+
 Includes:
-- PBBLNFMT : Loan formats (ACE products, ODPROD, ODCUSTCD, etc.)
-- PBBDPFMT : Deposit formats (SAPROD, CAPROD, FDPRODD, SACUSTCD, DDCUSTCD, FDCUSTCD)
+- PBBLNFMT     : Loan formats (ACE products, ODPROD, ODCUSTCD, etc.)
+- PBBDPFMT_AII : Deposit formats (SAPROD, CAPROD, FDPRODD, SACUSTCD, DDCUSTCD, FDCUSTCD)
 
 Key behaviour (all align with SAS source):
-  * CONVENTIONAL only (COSTCTR NOT in 3000-3999)
+  * ISLAMIC only (COSTCTR in 3000-3999)
   * Product 318 (deptype C) dropped
   * ACE (>5000) split for {40,42,43,150,151,152,181}
   * Overdraft grouped by ODCUSTCD 02/03/11/12/13/17
-  * BNM codes (conventional):
-      MISC : 4929980000000Y
-      SPTF : 4929980000000I  at branch+3000
+  * BNM codes (Islamic):
+      MISC : 4929980000000D
+      SPTF : 4929980000000Y  at branch+3000
       INTP : 4911080000000Y
       ODFIN: 3410011000000Y
       SA   : 4212000000000Y
@@ -25,9 +31,9 @@ Key behaviour (all align with SAS source):
       ODMB : 3410012000000Y
       ODDH : 3410013000000Y
       ODCAG: 3410017000000Y
-  * Interest routing:
-      INTP : prodcd in {42110,42120,42130}
-      SPTF : prodcd in {42310,42320,42132}
+  * Interest routing (Islamic):
+      INTP : prodcd in {42110,42120,42130,42310,42320,42133}
+      SPTF : prodcd == 42132
       MISC : everything else
 """
 
@@ -45,20 +51,15 @@ import saspy
 # ------------------------------------------------------------------
 # Format libraries
 # ------------------------------------------------------------------
-import PBBDPFMT as DPF
-import PBBLNFMT as LNF
+import PBBDPFMT as DPF       # Islamic deposit formats
+import PBBLNFMT     as LNF        # Loan formats (ODPROD, ODCUSTCD)
 
 
 # ------------------------------------------------------------------
 # CONFIG
 # ------------------------------------------------------------------
-PQ_BASE = '/host_pq/dp/parquet'      # Hive root: .../{year=YYYY}/{month=MM}/{day=DD}/DPTRBLGS.parquet
-
-# Output base template. {yyyy} is substituted per-run inside main()
-# using the report year (derived from TBDATE). Do NOT create this
-# directory at import time — the year is unknown until the report
-# date has been parsed.
-BNM_BASE = '/host_pq/mis/input/year/{yyyy}/pbb'
+PQ_BASE = '/host_pq/dp/parquet'
+BNM_DIR = '/host_pq/mis/input/year/{yyyy}/pibb'
 
 SASPY_CFGNAME = 'default'
 SAS_LIBREF    = 'XMISOUT'
@@ -66,6 +67,8 @@ SAS_LIBREF    = 'XMISOUT'
 EMIT_ZERO_ROWS  = True
 PROGRESS_EVERY  = 500_000
 WEEK_START_DAYS = ('01', '09', '16', '23')
+
+os.makedirs(BNM_DIR, exist_ok=True)
 
 
 # ------------------------------------------------------------------
@@ -82,9 +85,9 @@ _missing_lnf = [n for n in _LNF_REQUIRED if not hasattr(LNF, n)]
 if _missing_dpf or _missing_lnf:
     print("FATAL: format library missing expected symbols.")
     if _missing_dpf:
-        print(f"  PBBDPFMT missing: {_missing_dpf}")
+        print(f"  PBBDPFMT_AII missing: {_missing_dpf}")
     if _missing_lnf:
-        print(f"  PBBLNFMT missing: {_missing_lnf}")
+        print(f"  PBBLNFMT     missing: {_missing_lnf}")
     sys.exit(1)
 
 
@@ -164,11 +167,9 @@ def _parse_tbdate(raw):
 # Hive partition discovery
 # ------------------------------------------------------------------
 def _hive_path(year: str, mon: str, day: str) -> str:
-    """Build the Hive-partitioned parquet path for a given date."""
     return f'{PQ_BASE}/year={year}/month={mon}/day={day}/DPTRBLGS.parquet'
 
 def _find_latest_partition(base: str):
-    """Return the latest (year, month, day) triple present under base."""
     pattern = os.path.join(base, 'year=*', 'month=*', 'day=*')
     parts = glob.glob(pattern)
     if not parts:
@@ -184,19 +185,15 @@ def _find_latest_partition(base: str):
     return f'{y:04d}', f'{mo:02d}', f'{d:02d}'
 
 
-def _resolve_input_path(cli_arg_date=None):
+def _resolve_input_path(cli_arg_date=None) -> str:
     """
-    Determine the input parquet path and its partition date.
-
-    Returns a tuple: (parquet_path, partition_date_tuple)
-    where partition_date_tuple is (year_str, month_str, day_str).
+    Resolve the Hive-partitioned input parquet path.
 
     Resolution order:
-      1. CLI arg YYYY-MM-DD or YYYYMMDD (if provided) → use that partition
-      2. Latest partition under PQ_BASE → peek at its TBDATE, use that date
-      3. Latest partition's own path (fallback)
+      1. CLI arg YYYY-MM-DD / YYYYMMDD → use that partition (must exist)
+      2. Latest partition → peek TBDATE → prefer partition matching TBDATE
+      3. Fallback → latest partition
     """
-    # 1. Explicit CLI argument wins
     if cli_arg_date:
         s = cli_arg_date.strip()
         for fmt in ('%Y-%m-%d', '%Y%m%d'):
@@ -208,13 +205,12 @@ def _resolve_input_path(cli_arg_date=None):
                     print(f"ERROR: requested partition missing: {path}")
                     sys.exit(1)
                 print(f"Using CLI date {dt.isoformat()} → {path}")
-                return path, (y, mo, d)
+                return path
             except ValueError:
                 continue
         print(f"ERROR: CLI date '{cli_arg_date}' not YYYY-MM-DD or YYYYMMDD")
         sys.exit(1)
 
-    # 2. Peek latest partition's TBDATE
     latest = _find_latest_partition(PQ_BASE)
     if latest is None:
         print(f"ERROR: no partitions found under {PQ_BASE}")
@@ -234,16 +230,15 @@ def _resolve_input_path(cli_arg_date=None):
         print(f"WARN: cannot parse TBDATE from probe ({e}); using partition date {y}-{mo}-{d}")
         reptdate = datetime(int(y), int(mo), int(d)).date()
 
-    # 3. Preferred path is partition matching the parsed TBDATE
     y2, mo2, d2 = f'{reptdate.year:04d}', f'{reptdate.month:02d}', f'{reptdate.day:02d}'
     preferred = _hive_path(y2, mo2, d2)
     if os.path.exists(preferred):
         print(f"Using TBDATE-derived partition: {preferred}")
-        return preferred, (y2, mo2, d2)
+        return preferred
 
     print(f"WARN: TBDATE={reptdate.isoformat()} but partition {preferred} missing.")
     print(f"      Falling back to latest available: {probe}")
-    return probe, (y, mo, d)
+    return probe
 
 
 # ------------------------------------------------------------------
@@ -282,12 +277,12 @@ def _write_df_to_sas(sas, df_pd, libref, table):
 # MAIN
 # ------------------------------------------------------------------
 def main() -> int:
-    print("EIBDMELW - Conventional BNM EL Daily Deposit Extract")
+    print("EIIDMELW - Islamic BNM EL Daily Deposit Extract")
     print("=" * 60)
 
     # ---------- resolve input path ----------
     cli_date = sys.argv[1] if len(sys.argv) > 1 else None
-    input_path, (part_y, part_mo, part_d) = _resolve_input_path(cli_date)
+    input_path = _resolve_input_path(cli_date)
     print(f"\nReading {input_path} ...")
     try:
         df_in = pl.read_parquet(input_path)
@@ -328,16 +323,6 @@ def main() -> int:
     print(f"Week: {nowk}, Month: {reptmon}, Day: {reptday}")
     print("=" * 60)
 
-    # ---------- resolve output directory (per-run, year from TBDATE) ----------
-    yyyy = f'{reptdate.year:04d}'
-    bnm_dir = BNM_BASE.format(yyyy=yyyy)
-    try:
-        os.makedirs(bnm_dir, exist_ok=True)
-    except Exception as e:
-        print(f"FATAL: cannot create output directory {bnm_dir}: {e}")
-        return 1
-    print(f"Output directory: {bnm_dir}")
-
     # ---------- ELDAY ----------
     def _elday_for(day_, nowk_, date_):
         m = {
@@ -376,14 +361,14 @@ def main() -> int:
         return 1
 
     try:
-        sas.saslib(SAS_LIBREF, path=bnm_dir)
-        print(f"SAS library {SAS_LIBREF} assigned to {bnm_dir}")
+        sas.saslib(SAS_LIBREF, path=BNM_DIR)
+        print(f"SAS library {SAS_LIBREF} assigned to {BNM_DIR}")
     except Exception as e:
         print(f"FATAL: cannot assign SAS library {SAS_LIBREF}: {e}")
         return 1
 
     # ---------- main scan ----------
-    print("\nProcessing parquet (CONVENTIONAL, COSTCTR NOT 3000-3999)...")
+    print("\nProcessing parquet (ISLAMIC ONLY, COSTCTR 3000-3999)...")
     n_read = 0
     n_kept = 0
     n_after_common = 0
@@ -408,7 +393,7 @@ def main() -> int:
             n_after_common += 1
 
             costctr = _int(row['COSTCTR'])
-            if 3000 <= costctr <= 3999:
+            if not (3000 <= costctr <= 3999):
                 n_dropped_cctr += 1
                 continue
 
@@ -475,10 +460,11 @@ def main() -> int:
                         elif odc == '13': branch_data[branch]['ODDH']  += od_bal
                         elif odc == '17': branch_data[branch]['ODCAG'] += od_bal
 
+            # Interest routing (Islamic — differs from conventional)
             if custcd in INTEREST_CUSTCODES and deptype in ('S','D','N','C'):
-                if prodcd in ('42110','42120','42130'):
+                if prodcd in ('42110','42120','42130','42310','42320','42133'):
                     branch_data[branch]['INTP'] += intpaybl
-                elif prodcd in ('42310','42320','42132'):
+                elif prodcd == '42132':
                     branch_data[branch]['SPTF'] += intpaybl
                 else:
                     branch_data[branch]['MISC'] += intpaybl
@@ -490,7 +476,7 @@ def main() -> int:
     print(f"  Rows read       : {n_read:,}")
     print(f"  After common flt: {n_after_common:,}")
     print(f"  Dropped COSTCTR : {n_dropped_cctr:,}")
-    print(f"  Kept (Convent.) : {n_kept:,}")
+    print(f"  Kept (Islamic)  : {n_kept:,}")
 
     # ---------- emit ----------
     print("\nGenerating BNM code records...")
@@ -505,8 +491,8 @@ def main() -> int:
         d = branch_data[branch]
         _emit(melw_records, branch,        '3410011000000Y', d['ODFIN'])
         _emit(melw_records, branch,        '4911080000000Y', d['INTP'])
-        _emit(melw_records, branch,        '4929980000000Y', d['MISC'])
-        _emit(melw_records, branch + 3000, '4929980000000I', d['SPTF'])
+        _emit(melw_records, branch,        '4929980000000D', d['MISC'])   # Islamic MISC
+        _emit(melw_records, branch + 3000, '4929980000000Y', d['SPTF'])   # Islamic SPTF
         _emit(melw_records, branch, '4212000000000Y', d['SA'])
         _emit(melw_records, branch, '4230000000000Y', d['SACAI'])
         _emit(melw_records, branch, '4211000000000Y', d['CA'])
@@ -553,10 +539,10 @@ def main() -> int:
         return 1
 
     print(f"\n{'='*60}")
-    print("EIBDMELW Complete")
+    print("EIIDMELW Complete")
     print(f"{'='*60}")
     print(f"Input   : {input_path}")
-    print(f"Output  : {SAS_LIBREF}.{table_name} ({bnm_dir})")
+    print(f"Output  : {SAS_LIBREF}.{table_name} ({BNM_DIR})")
     print(f"Records : {len(df_melw):,}")
     print(f"ELDAY   : {elday}, Week: {nowk}")
     return 0
