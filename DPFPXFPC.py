@@ -1,1165 +1,1163 @@
 """
-Program : PBLCRFMT.py
-Purpose : Liquidity Coverage Ratio (LCR) Mapping - Format Definitions
-          Python equivalent of SAS PROC FORMAT library PBLCRFMT.
-          Provides lookup dictionaries and helper functions replicating
-          each SAS user-defined format (character value formats and
-          numeric range formats) for use by downstream conversion
-          programs.
+EIBDLCRM.py - BNM LCR (Liquidity Coverage Ratio) Reporting, Conventional Banking
+
+Python port of EIBDLCRM.sas.
+
+Modules required in the same directory:
+    KALMLIQ.py   (treasury / Kapiti: build_kalmliq)
+    PBLCRFMT.py  (SAS PROC FORMAT equivalents for LCR)
+    PBBELF.py    (format_ctype etc.)
+Also needs: polars, pyreadstat, duckdb (KALMLIQ imports it at the top).
+
+Run:
+    python3 EIBDLCRM.py                      # report date = today - 1
+    python3 EIBDLCRM.py --date 2026-12-19    # explicit report date (reruns)
+    LCR_TEST=1 python3 EIBDLCRM.py           # TEST MODE (see below)
+
+TEST MODE (env LCR_TEST=1) is for testing against old/mismatched data only:
+  * if the dated input file is missing, the newest file with the same prefix is used
+  * DCI deals are not filtered by "live on report date"
+  * missing mandatory inputs only warn instead of aborting
+Never use it for production.
 """
 
-from typing import Optional, Union
+import os
+import re
+import sys
+import math
+import argparse
+import calendar
+import traceback
+from collections import defaultdict
+from pathlib import Path
+from datetime import date, datetime, timedelta
+
+import polars as pl
+import pyreadstat
+
+import KALMLIQ
+from KALMLIQ import build_kalmliq, _parse_date
+from PBLCRFMT import (lcrcdequ_fmt, lcrcdmni_fmt, lcrcdmniopr_fmt, lcrcdgl_fmt,
+                      colid_fmt, remfmt, cmmfmt)
+from PBBELF import format_ctype
 
 
-# =====================================================================
-# $BNMCD  - REF ONLY - "TAG" FIELD
-# =====================================================================
-BNMCD_FMT = {
-    '01': 'TRANSACTIONAL ACCOUNTS (INSURED)',
-    '02': 'NON-TRX WITH RELATIONSHIP (INSURED)',
-    '03': 'NON-TRX WITH NON-RELATIONSHIP (INSURED)',
-    '10': 'UNINSURED DEPOSITS',
-    '20': 'QUALIFYING TERM DEPOSITS',
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+TEST_MODE = os.environ.get('LCR_TEST', '0') == '1'
+ALLOW_TEST_FALLBACK = TEST_MODE          # newest-file fallback when dated file missing
+DCI_TEST_IGNORE_DATES = TEST_MODE        # skip "live on report date" filter for DCI
+
+PATHS = {
+    'lcr':    '/host_pq/mis/input/lcr',
+    'lcrm':   '/host_pq/mis/input/lcr/lcrm',        # not read by this program yet
+    'cisdp':  '/dwh/rsd_cis',
+    'cisca':  '/dwh/rsd_cis',
+    'cis':    '/host_pq/cis/parquet',
+    'dciwh':  '/exdwh/host/kapiti/sasdata_dly',
+    'equa':   '/dwh/eq_d',
+    'bnmk':   '/exdwh/host/kapiti',
+    'list':   '/exdwh/host/lcr/listdata',
+    'walk':   '/host_pq/dwh/input/GL',
+    'output': '/host_pq/mis/output/report/lcr',
+}
+# strip stray spaces and guarantee one trailing '/' (several paths are concatenated)
+PATHS = {k: v.strip().rstrip('/') + '/' for k, v in PATHS.items()}
+
+CIS_PARQUET_ROOT = PATHS['cis']                      # .../year=YYYY/month=MM/day=DD/CIS_CUST_DAILY.parquet
+CIS_DEPOSIT_SOURCES = {                              # PATHS key -> dated file prefixes
+    'cisdp': ['cisr1sa', 'cisr1fd'],                 # CISDP = SA + FD
+    'cisca': ['cisr1ca'],                            # CISCA = CA
+}
+WALK_PATTERN = 'DAILY_NLF_{yyyy}{mm}{dd}'            # flat file, no extension
+
+inst = 'PBB'                                         # &INST
+# SAS never converts K1/K3 AMOUNT to RM (only DCI and XAU use $FORATE.).
+# Set True only if GWBALC / UTAMOC turn out to be foreign-currency amounts.
+CONVERT_TREASURY_TO_MYR = False
+
+# Customer category mappings (LCR)
+cust_map = {
+    '08': [76, 77, 78, 95, 96],
+    '19': [41, 42, 43, 44, 46, 47, 48, 49, 51, 52, 53, 54, 65, 66, 67, 68, 69],
+    '29': [0, 45, 57, 59, 60, 61, 62, 63, 64, 75, 79, 85, 86, 87, 88, 89, 98, 99],
+    '39': [1, 71, 72, 73, 74, 90, 91, 92],
+    '49': [2, 3, 7, 12, 81, 82, 83, 84],
+    '59': [4, 5, 6, 13, 20] + list(range(30, 41)) + [17],
+}
+CUST_OF = {code: cat for cat, codes in cust_map.items() for code in codes}
+
+SPECIAL_39 = {'KWSP', 'KWAP', 'KWAN', 'LEMTAB'}
+SPECIAL_49 = {'AIM', 'PBL', 'PBLEUR', 'PBLNID', 'PBLUSD', 'PIVMYR', 'IPBB'}
+
+SPECIAL_CUSTNO_39 = {4391161, 2115999, 12579649, 13468207, 14300254,
+                     14675929, 15327497, 17104931, 12677444, 3703533,
+                     5978659, 16185090, 2558344, 10819745}
+EXCLUDE_CUSTNO = {14094942, 16557696, 3728510, 11335374, 16265490,
+                  3523050, 11880426, 16771972, 15241330, 16500538}
+
+PRODUCT_SIGN_R = {106, 151, 158, 97, 164, 201, 215}
+INTPLAN_SIGN_R = (set(range(400, 420)) | set(range(600, 659)) | set(range(720, 741)) |
+                  set(range(864, 891)) | set(range(941, 968)))
+
+# !! PLACEHOLDER RATES. The SAS reads real rates from the FORATE library ($FORATE.).
+# They change every DCI amount and the XAU (gold) conversion. Replace before production
+# and set FX_RATES_ARE_PLACEHOLDER = False.
+FX_RATES_ARE_PLACEHOLDER = True
+FX_RATES = {
+    'MYR': 1.0, 'USD': 4.0, 'SGD': 3.0, 'HKD': 0.5, 'AUD': 3.0,
+    'JPY': 0.03, 'XAU': 200.0, 'GBP': 5.0, 'EUR': 4.5, 'CNY': 0.6,
 }
 
 
-def bnmcd_fmt(code: Optional[str]) -> str:
-    """VALUE $BNMCD - REF ONLY - "TAG" FIELD. No OTHER clause in SAS source;
-    unmatched codes return empty string (SAS would print the raw value)."""
-    if code is None:
+# =============================================================================
+# SMALL HELPERS
+# =============================================================================
+SAS_EPOCH = date(1960, 1, 1)
+
+
+def require(cond, msg):
+    """Mandatory-input check. Aborts the run unless in TEST_MODE. Returns cond."""
+    if not cond:
+        print(f"  !! {msg}")
+        if not TEST_MODE:
+            raise SystemExit(f"ABORT: {msg}")
+    return bool(cond)
+
+
+def _txt(v):
+    return '' if v is None else str(v).strip()
+
+
+def _key(v):
+    """Normalise an account/ID value so 123, 123.0 and '123 ' all match."""
+    if v is None:
         return ''
-    return BNMCD_FMT.get(code, code)
+    if isinstance(v, float):
+        if v != v:
+            return ''
+        if v.is_integer():
+            return str(int(v))
+    return str(v).strip()
 
 
-# =====================================================================
-# $LCRCDEQU
-# =====================================================================
-LCRCDEQU_FMT = {
-    '08': 'A1.40',
-    '19': 'B1.40',
-    '29': 'B3.12',
-    '39': 'B3.22',
-    '49': 'B3.30',
-    '59': 'B3.40',
-}
-LCRCDEQU_OTHER = '     '
+def _int_or_none(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
 
 
-def lcrcdequ_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDEQU"""
-    if code is None:
-        return LCRCDEQU_OTHER
-    return LCRCDEQU_FMT.get(code, LCRCDEQU_OTHER)
+def cust_category(code):
+    n = _int_or_none(code)
+    return CUST_OF.get(n, '29') if n is not None else '29'
 
 
-# =====================================================================
-# $LCRCDMNIOPR  (OPERATIONAL)
-# =====================================================================
-LCRCDMNIOPR_FMT = {
-    '2902': 'B2.11',
-    '2910': 'B2.12',
-    '3902': 'B2.21',
-    '3910': 'B2.22',
-    '4902': 'B2.31',
-    '4910': 'B2.32',
-    '5902': 'B2.41',
-    '5910': 'B2.42',
-}
-LCRCDMNIOPR_OTHER = '     '
+def sas_date_to_pydate(val):
+    """date / datetime / raw SAS serial (days since 1960-01-01) -> date."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, (int, float)):
+        try:
+            return SAS_EPOCH + timedelta(days=int(val))
+        except (ValueError, OverflowError):
+            return None
+    return None
 
 
-def lcrcdmniopr_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDMNIOPR /*OPERATIONAL*/"""
-    if code is None:
-        return LCRCDMNIOPR_OTHER
-    return LCRCDMNIOPR_FMT.get(code, LCRCDMNIOPR_OTHER)
+def years_ge_1(d0, d1):
+    """YRDIF(d0, d1, 'ACT/ACT') >= 1  <=>  d1 on/after the first anniversary of d0."""
+    try:
+        anniv = d0.replace(year=d0.year + 1)
+    except ValueError:                       # 29 Feb
+        anniv = d0.replace(year=d0.year + 1, day=28)
+    return d1 >= anniv
 
 
-# =====================================================================
-# $LCRCDMNI  (NON-OPERATIONAL)
-# =====================================================================
-LCRCDMNI_FMT = {
-    '0801': 'A1.13',
-    '0802': 'A1.23',
-    '0803': 'A1.31',
-    '0810': 'A1.40',
-    '0820': 'A1.50',
-    '1901': 'B1.13',
-    '1902': 'B1.23',
-    '1903': 'B1.31',
-    '1910': 'B1.40',
-    '1920': 'B1.50',
-    '2902': 'B3.11',
-    '2903': 'B3.11',
-    '2910': 'B3.12',
-    '2920': 'B6.10',
-    '3902': 'B3.21',
-    '3903': 'B3.21',
-    '3910': 'B3.22',
-    '3920': 'B6.20',
-    '4902': 'B3.30',
-    '4903': 'B3.30',
-    '4910': 'B3.30',
-    '4920': 'B6.30',
-    '5902': 'B3.40',
-    '5910': 'B3.40',
-    '5920': 'B6.40',
-}
-LCRCDMNI_OTHER = '     '
+def sas_round_k(x):
+    """ABS(ROUND(x/1000, .01)) with SAS half-away-from-zero rounding."""
+    return math.floor(abs(x) / 1000 * 100 + 0.5) / 100
 
 
-def lcrcdmni_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDMNI /*NON-OPERATIONAL*/"""
-    if code is None:
-        return LCRCDMNI_OTHER
-    return LCRCDMNI_FMT.get(code, LCRCDMNI_OTHER)
+def _normalize_columns(df):
+    rename_map = {c: c.lower() for c in df.columns if c != c.lower()}
+    return df.rename(rename_map) if rename_map else df
 
 
-# =====================================================================
-# $LCRCDGL  (LCRMTH-MAIN)
-# =====================================================================
-LCRCDGL_FMT = {
-    'F143110VCB': 'B3.30',    # 2015-3390/2017-2497
-    # 'F142699OPE': 'B2.32',  # 2015-3390
-    'F143620OPE': 'B2.32',    # 2017-2497
-    'F142599OELED': 'B3.22',
-    'F142199E': 'B3.30',
-    'F142600FBI': 'B3.30',
-    'F142699C': 'B3.30',
-    'F142699D': 'B3.30',
-    'F143130': 'B3.30',
-    'F143110VFBI': 'B3.30',   # 2015-3390
-    'F143620FNFBI': 'B3.30',  # 2015-3390
-    'F143620USDOP': 'B2.32',  # 2017-2497
-    'F143620SGDOP': 'B2.32',  # 2017-2497
-    'F143620HKDOP': 'B2.32',  # 2017-2497
-}
-LCRCDGL_OTHER = '     '
+def warn_missing_columns(df, expected, context):
+    missing = [c for c in expected if c not in df.columns]
+    if missing:
+        print(f"    !! WARNING [{context}]: columns not found: {missing} "
+              f"(they will default to 0/''/None). Available: {df.columns}")
 
 
-def lcrcdgl_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDGL /* LCRMTH-MAIN */"""
-    if code is None:
-        return LCRCDGL_OTHER
-    return LCRCDGL_FMT.get(code, LCRCDGL_OTHER)
+def read_sas_file(filepath, columns=None):
+    """pyreadstat -> polars, lowercase column names. Raises on failure."""
+    if columns:
+        df, _ = pyreadstat.read_sas7bdat(str(filepath), usecols=[c.upper() for c in columns])
+    else:
+        df, _ = pyreadstat.read_sas7bdat(str(filepath))
+    print(f"    Read {os.path.basename(str(filepath))} ({len(df):,} rows, {len(df.columns)} columns)")
+    return _normalize_columns(pl.from_pandas(df))
 
 
-# =====================================================================
-# $LCRCDGLOTH  (LCRUSD-LCRSGD-LCRMYR-EXLC4LCRMTH-MAIN)
-# =====================================================================
-LCRCDGLOTH_FMT = {
-    '42699USD': 'B3.30',
-    '42699SGD': 'B3.30',
-    '42699HKD': 'B3.30',
-    'F143620USD': 'B3.30',
-    'F143620SGD': 'B3.30',
-    'F143620HKD': 'B3.30',
-    'F143620USDOP': 'B2.32',  # 2017-2497
-    'F143620SGDOP': 'B2.32',  # 2017-2497
-    'F143620HKDOP': 'B2.32',  # 2017-2497
-}
-LCRCDGLOTH_OTHER = '     '
+def list_ci(folder, regex):
+    """Case-insensitive regex listing of a folder (sorted)."""
+    rx = re.compile(regex, re.I)
+    try:
+        return sorted(f for f in os.listdir(folder) if rx.match(f))
+    except OSError as e:
+        print(f"    !! Cannot list {folder}: {e}")
+        return []
 
 
-def lcrcdgloth_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDGLOTH /* LCRUSD-LCRSGD-LCRMYR-EXLC4LCRMTH-MAIN */"""
-    if code is None:
-        return LCRCDGLOTH_OTHER
-    return LCRCDGLOTH_FMT.get(code, LCRCDGLOTH_OTHER)
+def find_dated(folder, exact_name, fallback_regex=None):
+    """Exact (case-insensitive) file name for the report date. In TEST_MODE only,
+    falls back to the newest file matching fallback_regex."""
+    try:
+        files = os.listdir(folder)
+    except OSError as e:
+        print(f"    !! Cannot list {folder}: {e}")
+        return None
+    for f in files:
+        if f.lower() == exact_name.lower():
+            return os.path.join(folder, f)
+    if ALLOW_TEST_FALLBACK and fallback_regex:
+        cands = list_ci(folder, fallback_regex)
+        if cands:
+            print(f"    !! {exact_name} not found; TEST FALLBACK using {cands[-1]}")
+            return os.path.join(folder, cands[-1])
+    return None
 
 
-# =====================================================================
-# $LCRCDGLCCY
-# =====================================================================
-LCRCDGLCCY_FMT = {
-    'F142599OELED': 'MYR',
-    'F142199E': 'MYR',
-    'F143130': 'MYR',
-    'F143110VFBI': 'MYR',
-    'F143110VCB': 'MYR',
-    '42699USD': 'USD',
-    'F143620USDOP': 'USD',  # 2017-2497
-    '42699SGD': 'SGD',
-    'F143620SGDOP': 'SGD',  # 2017-2497
-    '42699HKD': 'HKD',
-    'F143620HKDOP': 'HKD',  # 2017-2497
-    'F143620USD': 'USD',
-    'F143620SGD': 'SGD',
-    'F143620HKD': 'HKD',
-}
-LCRCDGLCCY_OTHER = '   '
+def col_list(df, name):
+    return df[name].to_list() if name in df.columns else [None] * len(df)
 
 
-def lcrcdglccy_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDGLCCY"""
-    if code is None:
-        return LCRCDGLCCY_OTHER
-    return LCRCDGLCCY_FMT.get(code, LCRCDGLCCY_OTHER)
+# =============================================================================
+# KALMLIQ INPUT OVERRIDE: read Kapiti files as sas7bdat (KALMLIQ.py unchanged)
+# =============================================================================
+def _read_sas_kapiti_sas7bdat(path):
+    """Replacement for KALMLIQ._read_sas_kapiti: sas7bdat via pyreadstat,
+    UPPERCASE column names, raw SAS date serials converted to dates."""
+    df, _ = pyreadstat.read_sas7bdat(str(path))
+    pdf = pl.from_pandas(df)
+    pdf = pdf.rename({c: c.upper() for c in pdf.columns if c != c.upper()})
+    for c in ("GWMDT", "GWSDT", "MATDT", "ISSDT"):
+        if c in pdf.columns and pdf[c].dtype in (pl.Float64, pl.Float32, pl.Int64, pl.Int32):
+            pdf = pdf.with_columns(
+                (pl.date(1960, 1, 1) +
+                 pl.duration(days=pl.col(c).cast(pl.Int64, strict=False))).alias(c))
+    print(f"    [sas7bdat reader] {Path(path).name}: {len(pdf):,} rows")
+    return pdf
 
 
-# =====================================================================
-# $LCRCDIGL
-# =====================================================================
-LCRCDIGL_FMT = {
-    'F143120ODNCB': 'B3.30',  # 2017-2497
-    'F143120ODNIB': 'B3.30',  # 2017-2497
-    'F143130': 'B3.30',
-    'F143620FNFBI': 'B3.30',
-}
-LCRCDIGL_OTHER = '     '
+KALMLIQ._read_sas_kapiti = _read_sas_kapiti_sas7bdat
 
 
-def lcrcdigl_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDIGL"""
-    if code is None:
-        return LCRCDIGL_OTHER
-    return LCRCDIGL_FMT.get(code, LCRCDIGL_OTHER)
+# =============================================================================
+# REPORT DATE
+# =============================================================================
+def get_report_date(override=None):
+    """REPTDATE data step + NOWK/REPTMON/REPTDAY/RPTDT macro variables.
+    SAS takes REPTDATE from DEPOSIT.REPTDATE; here: --date / LCR_REPTDATE / today-1."""
+    override = override or os.environ.get('LCR_REPTDATE')
+    if override:
+        reptdate = datetime.strptime(override, '%Y-%m-%d').date()
+    else:
+        reptdate = date.today() - timedelta(days=1)
+
+    day = reptdate.day
+    nowk = '1' if day <= 8 else '2' if day <= 15 else '3' if day <= 22 else '4'
+    dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if calendar.isleap(reptdate.year):
+        dim[1] = 29
+    return {
+        'date': reptdate, 'nowk': nowk,
+        'mon': f"{reptdate.month:02d}", 'day': f"{reptdate.day:02d}",
+        'rdate': reptdate.strftime('%d%m%y'), 'rptdt': reptdate.strftime('%y%m%d'),
+        'year': reptdate.year, 'month': reptdate.month, 'day_of_month': day,
+        'days_in_month': dim,
+    }
 
 
-# =====================================================================
-# $LCRCDIGLCCY
-# =====================================================================
-LCRCDIGLCCY_FMT = {
-    'F143130': 'MYR',
-    'F143120ODNCB': 'MYR',
-    'F143120ODNIB': 'MYR',
-    'F143620USD': 'USD',
-}
-LCRCDIGLCCY_OTHER = '   '
+def calculate_remaining_months(matdt, reptdate, days_in_month):
+    """%REMMTH macro. Day-of-month is capped to the days of the REPORT month (as in SAS)."""
+    if matdt <= reptdate:
+        return 0.1, 0
+    rp_days = days_in_month[reptdate.month - 1]
+    md_day = min(matdt.day, rp_days)
+    remmth = ((matdt.year - reptdate.year) * 12 + (matdt.month - reptdate.month)
+              + (md_day - reptdate.day) / rp_days)
+    rem30d = (matdt - reptdate).days / 30
+    return remmth, rem30d
 
 
-def lcrcdiglccy_fmt(code: Optional[str]) -> str:
-    """VALUE $LCRCDIGLCCY"""
-    if code is None:
-        return LCRCDIGLCCY_OTHER
-    return LCRCDIGLCCY_FMT.get(code, LCRCDIGLCCY_OTHER)
+# =============================================================================
+# WALK (GL feed) / TEMPL (report template)
+# =============================================================================
+def read_walk_file(filepath):
+    """WALK: @002 SET_ID $19.  @042 AMOUNT COMMA20.2  @062 SIGN $1.
+    IF SIGN='' THEN AMOUNT=-AMOUNT. ITEM = PUT(SET_ID,$LCRCDGL.)."""
+    records = []
+    with open(filepath, 'r', errors='replace') as f:
+        for line in f:
+            line = line.rstrip('\r\n')
+            if len(line) < 62:
+                continue
+            set_id = line[1:20].strip()
+            amount_raw = line[41:61].strip()
+            sign = line[61:62].strip()
+            if not set_id:
+                continue
+            try:
+                amount = float(amount_raw.replace(',', '')) if amount_raw else 0.0
+            except ValueError:
+                amount = 0.0
+            if sign == '':
+                amount = -1 * amount
+            records.append({'set_id': set_id, 'amount': amount, 'sign': sign,
+                            'item': lcrcdgl_fmt(set_id).strip()})
+    print(f"    Read {len(records)} records from {os.path.basename(filepath)}")
+    return records
 
 
-# =====================================================================
-# $COLID
-# =====================================================================
-COLID_FMT = {
-    '95311': 'FD95311RM ',
-    '96311': 'FD96311FX ',
-    '95312': 'SA95312RM ',
-    '95313': 'CA95313RM ',
-    '96313': 'CA96313FX ',
-    '9531X': 'GLD9531X  ',
-    '95315': 'FD95315RM ',
-    '95317': 'FD95317RM ',
-    '95830': 'STD95830V ',
-    '9583X': 'STD95830Q ',
-    '95840': 'NID95840  ',
-    '95810': 'IBB9X810  ',
-    '96810': 'IBB9X810  ',
-    '95329': 'DCI9X329  ',
-    '96329': 'DCI9X329  ',
-    '95820': 'IBR95820  ',
-    '95850': 'BAP95850  ',
-}
-COLID_OTHER = '          '
+def read_templ_file(filepath):
+    """TEMPL: @1 ITEM $5.  @8 IDESC $CHAR120."""
+    records = []
+    with open(filepath, 'r', errors='replace') as f:
+        for line in f:
+            line = line.rstrip('\r\n')
+            if not line.strip():
+                continue
+            records.append({'item': line[0:5].strip(), 'idesc': line[7:127]})
+    print(f"    Read {len(records)} records from {os.path.basename(filepath)}")
+    return records
 
 
-def colid_fmt(code: Optional[str]) -> str:
-    """VALUE $COLID"""
-    if code is None:
-        return COLID_OTHER
-    return COLID_FMT.get(code, COLID_OTHER)
+def read_walk_and_templ(rep_date):
+    walk_records, templ_records = [], []
+
+    walk_name = WALK_PATTERN.format(yyyy=rep_date['year'], mm=rep_date['mon'], dd=rep_date['day'])
+    walk_fp = find_dated(PATHS['walk'], walk_name, r'^DAILY_NLF_?\d{8}$')
+    if require(walk_fp is not None, f"WALK file {walk_name} not found in {PATHS['walk']}"):
+        print(f"    Using WALK file: {walk_fp}")
+        walk_records = read_walk_file(walk_fp)
+
+    templs = list_ci(PATHS['list'], r'^templ.*\.txt$')
+    if require(bool(templs), f"TEMPL.TXT not found in {PATHS['list']}"):
+        templ_records = read_templ_file(os.path.join(PATHS['list'], templs[0]))
+
+    return walk_records, templ_records
 
 
-# =====================================================================
-# REMFMT  - numeric range format
-#   LOW-1   = '01'   UP TO 1 MTH
-#   1-3     = '02'   >1 MTH - 3 MTHS
-#   3-6     = '03'   >3 - 6 MTHS
-#   6-9     = '04'   >6 MTHS - 1 YR
-#   9-12    = '05'   >6 MTHS - 1 YR
-#   OTHER   = '06'   > 1 YEAR
-# =====================================================================
-def remfmt(value: Optional[Union[int, float]]) -> str:
-    """VALUE REMFMT - numeric range format.
-    SAS range bounds are inclusive on both ends unless '<' is used;
-    ranges are evaluated in the order defined (first match wins)."""
-    if value is None:
-        return '06'
-    if value <= 1:
-        return '01'
-    if value <= 3:
-        return '02'
-    if value <= 6:
-        return '03'
-    if value <= 9:
-        return '04'
-    if value <= 12:
-        return '05'
-    return '06'
+# =============================================================================
+# DCI
+# =============================================================================
+def process_dci(rep_date):
+    """DCI data step: DCIWH.DCID<MON><DAY>."""
+    records = []
+    name = f"dcid{rep_date['mon']}{rep_date['day']}.sas7bdat"
+    fp = find_dated(PATHS['dciwh'], name, r'^dcid\d{4}\.sas7bdat$')
+    if not require(fp is not None, f"DCI file {name} not found in {PATHS['dciwh']}"):
+        return records
+
+    df = read_sas_file(fp)
+    need = ['matdt', 'startdt', 'invamt', 'invcurr']
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        require(False, f"DCI columns missing: {missing}. Available: {df.columns}")
+        return records
+
+    rep = rep_date['date']
+    n_live = 0
+    for matdt_v, startdt_v, invamt_v, invcurr_v, cust_v, prod_v, tkt_v in zip(
+            col_list(df, 'matdt'), col_list(df, 'startdt'), col_list(df, 'invamt'),
+            col_list(df, 'invcurr'), col_list(df, 'custcode'), col_list(df, 'product'),
+            col_list(df, 'ticketno')):
+        matdt = sas_date_to_pydate(matdt_v)
+        startdt = sas_date_to_pydate(startdt_v)
+        if not (matdt and startdt):
+            continue
+        live = matdt > rep and startdt <= rep
+        n_live += live
+        if not (live or DCI_TEST_IGNORE_DATES):
+            continue
+
+        if (matdt - rep).days < 8:
+            remmth, rem30d = 0.1, None
+        else:
+            remmth, rem30d = calculate_remaining_months(matdt, rep, rep_date['days_in_month'])
+
+        invccy = _txt(invcurr_v).upper() or 'MYR'
+        invamt = invamt_v or 0
+        invamt = round(invamt) if invccy == 'JPY' else round(invamt, 2)
+        amount = invamt * FX_RATES.get(invccy, 1.0)
+        part = '95' if invccy == 'MYR' else '96'
+        cust_n = _int_or_none(cust_v)
+
+        records.append({
+            'src': 'dci',
+            'bnmcode': f"{part}32900{remfmt(remmth)}0000Y",
+            'cur': invccy, 'amt': amount,
+            'custfiss': f"{cust_n:02d}" if cust_n is not None else None,
+            'dealtype': _txt(prod_v), 'dealref': _txt(tkt_v),
+            'custno': '', 'utctp': '',
+            'remmth': remmth, 'rem30d': rem30d, 'ori30d': 0,
+        })
+    print(f"    DCI rows live on {rep}: {n_live} of {len(df)}")
+    return records
 
 
-# =====================================================================
-# CMMFMT  - numeric range format
-#   LOW-0.1 = '01'   UP TO 1 WK
-#   0.1-1   = '02'   >1 WK - 1 MTH
-#   1-3     = '03'   >1 MTH - 3 MTHS
-#   3-6     = '04'   >3 - 6 MTHS
-#   6-12    = '05'   >6 MTHS - 1 YR
-#   OTHER   = '06'   > 1 YEAR
-# =====================================================================
-def cmmfmt(value: Optional[Union[int, float]]) -> str:
-    """VALUE CMMFMT - numeric range format."""
-    if value is None:
-        return '06'
-    if value <= 0.1:
-        return '01'
-    if value <= 1:
-        return '02'
-    if value <= 3:
-        return '03'
-    if value <= 6:
-        return '04'
-    if value <= 12:
-        return '05'
-    return '06'
+# =============================================================================
+# UTSAS (EQUA.UTMS / UTFX / UTRP)
+# =============================================================================
+def process_utsas(rep_date):
+    records = []
+    utvar = ['dealref', 'dealtype', 'custfiss', 'custno', 'custname', 'custeqno', 'custid']
+    for prefix in ('utms', 'utfx', 'utrp'):
+        name = f"{prefix}{rep_date['rptdt']}.sas7bdat"
+        fp = find_dated(PATHS['equa'], name, rf'^{prefix}\d{{6}}\.sas7bdat$')
+        if not require(fp is not None, f"UTSAS file {name} not found in {PATHS['equa']}"):
+            continue
+        df = read_sas_file(fp)
+        keep = [c for c in utvar if c in df.columns]
+        miss = [c for c in utvar if c not in df.columns]
+        if miss:
+            print(f"    NOTE: {prefix} lacks {miss}")
+        if not keep:
+            continue
+        df = df.select(keep)
+        if 'custeqno' in df.columns:
+            df = df.rename({'custeqno': 'acctno'})
+        records.extend(df.rows(named=True))
+    print(f"    Total UTSAS records: {len(records):,}")
+    return records
 
 
-# =====================================================================
-# REMFMX  - numeric range format
-#   LOW-<6  = '01'   < 6 MONTHS
-#   6-<12   = '02'   >= 6 MONTHS TO < 1 YEAR
-#   OTHER   = '03'   >= 1 YEAR
-# =====================================================================
-def remfmx(value: Optional[Union[int, float]]) -> str:
-    """VALUE REMFMX - numeric range format (exclusive upper bounds)."""
-    if value is None:
-        return '03'
-    if value < 6:
-        return '01'
-    if value < 12:
-        return '02'
-    return '03'
+# =============================================================================
+# CIS EQUITY (hive-partitioned parquet) -> CISEQ
+# =============================================================================
+def process_cis_equity(rep_date):
+    y, m, d = rep_date['year'], rep_date['month'], rep_date['day_of_month']
+    candidates = [
+        f"{CIS_PARQUET_ROOT}year={y}/month={m:02d}/day={d:02d}/CIS_CUST_DAILY.parquet",
+        f"{CIS_PARQUET_ROOT}year={y}/month={m}/day={d}/CIS_CUST_DAILY.parquet",
+    ]
+    cis_file = next((c for c in candidates if os.path.exists(c)), None)
+    if not require(cis_file is not None,
+                   f"CIS parquet not found. Tried: {candidates}"):
+        return []
+    print(f"  Using CIS file: {cis_file}")
+
+    lf = pl.scan_parquet(cis_file, hive_partitioning=False)
+    try:
+        names = lf.collect_schema().names()
+    except AttributeError:
+        names = lf.columns
+    ren = {c: c.lower() for c in names if c != c.lower()}
+    if ren:
+        lf = lf.rename(ren)
+    low = [c.lower() for c in names]
+    need = ['acctcode', 'prisec', 'acctno', 'custno', 'aliaskey', 'alias', 'custname', 'newic']
+    cols = [c for c in need if c in low]
+    if not require('acctcode' in cols and 'prisec' in cols,
+                   f"CIS parquet lacks acctcode/prisec. Columns: {low}"):
+        return []
+    has_newic = 'newic' in cols
+
+    # only the filtered rows / needed columns are materialised (file has ~33M rows)
+    df = (lf.select(cols)
+            .filter((pl.col('acctcode').cast(pl.Utf8).str.strip_chars() == 'EQC') &
+                    (pl.col('prisec').cast(pl.Float64, strict=False) == 901))
+            .collect())
+    print(f"    CIS equity rows after filter: {len(df):,}")
+
+    records = []
+    for row in df.iter_rows(named=True):
+        newic = row.get('newic') if has_newic else ''
+        if not newic or str(newic)[:5] == '99999':
+            icno = f"{_txt(row.get('aliaskey'))}{_key(row.get('custno'))}".replace(' ', '')
+        else:
+            icno = f"{_txt(row.get('aliaskey'))}{_txt(row.get('alias'))}".replace(' ', '')
+        records.append({'acctno': _key(row.get('acctno')), 'cisno': row.get('custno'),
+                        'cisname': row.get('custname'), 'icno': icno})
+    return records
 
 
+# =============================================================================
+# CORE BANKING (LCR.FD / SA / CA / FCYCA)
+# =============================================================================
+def process_core_banking(rep_date):
+    records = []
+    default_bic = {'fd': '95311', 'sa': '95312', 'ca': '95313', 'fcyca': '96313'}
+
+    for tbl in ('fd', 'sa', 'ca', 'fcyca'):
+        name = f"{tbl}{rep_date['day']}.sas7bdat"
+        fp = find_dated(PATHS['lcr'], name, rf'^{tbl}\d+\.sas7bdat$')   # never matches fdhold
+        if not require(fp is not None, f"Banking file {name} not found in {PATHS['lcr']}"):
+            continue
+        df = read_sas_file(fp)
+        warn_missing_columns(df, ['bnmcode', 'amount', 'curcode', 'custcd', 'acctno',
+                                  'rem30d', 'remmth'], f'banking:{tbl}')
+
+        for row in df.iter_rows(named=True):
+            custcd = row.get('custcd')
+            if custcd is None:
+                custcd = row.get('custcdx')
+            cust = cust_category(custcd)
+
+            remmth = row.get('remmth')
+            rem30d = row.get('rem30d')
+            if rem30d is None:
+                rem30d = remmth
+            if rem30d is not None and remmth is not None and rem30d > 1 and remmth > 1:
+                rem30d = remmth                                   # 15-2370
+
+            bnm = row.get('bnmcode')
+            bic = bnm[:5] if bnm else default_bic[tbl]
+
+            records.append({
+                'src': f'banking_{tbl}',
+                'bic': bic,
+                'bnmcode': f"{bic}{cust}020000Y",
+                'cmmcode': f"{bic}{cust}{cmmfmt(remmth)}0000Y",
+                'cur': row.get('curcode') or 'MYR',
+                'amt': row.get('amount') or 0,
+                'acctno': _key(row.get('acctno')),
+                'custno': row.get('custno'),
+                'custcd': custcd,
+                'cust': cust,
+                'rem30d': rem30d,
+                'remmth': remmth,
+                'ecp': '00',
+                'product': row.get('product'),
+                'billerind': row.get('billerind'),
+                'pbmerch': row.get('pbmerch'),
+                'intrate': row.get('intrate'),
+                'oprrate': row.get('oprrate'),
+                'source': row.get('source'),
+                'dtsigned': sas_date_to_pydate(row.get('dtsigned')),
+                'intplan': row.get('intplan'),
+                'sme_tag': row.get('sme_tag'),
+                'fdhold': row.get('fdhold'),
+                'trx': row.get('trx'),
+                'sign': '',
+            })
+    return records
 
 
+# =============================================================================
+# CIS INFO (CISDP = cisr1sa + cisr1fd, CISCA = cisr1ca)  and  LCR_ECP
+# =============================================================================
+def process_cis_info(rep_date):
+    """Returns {acctno_key: (custno, newic, oldic, custname)} for SECCUST='901'."""
+    records = {}
+    keep = ['acctno', 'custno', 'seccust', 'newic', 'oldic', 'custname']
+    for deptype, prefixes in CIS_DEPOSIT_SOURCES.items():
+        for prefix in prefixes:
+            name = f"{prefix}{rep_date['rptdt']}.sas7bdat"
+            fp = find_dated(PATHS[deptype], name, rf'^{prefix}\d{{6}}\.sas7bdat$')
+            if not require(fp is not None, f"CIS file {name} not found in {PATHS[deptype]}"):
+                continue
+            try:
+                df = read_sas_file(fp, keep)
+            except Exception:                     # usecols fails if a column is absent
+                df = read_sas_file(fp)
+            if 'seccust' not in df.columns:
+                require(False, f"[{prefix}] 'seccust' not found. Columns: {df.columns}")
+                continue
+
+            if df['seccust'].dtype in (pl.Utf8, pl.String):
+                df = df.filter(pl.col('seccust').str.strip_chars() == '901')
+            else:
+                df = df.filter(pl.col('seccust').cast(pl.Float64, strict=False) == 901)
+
+            n0 = len(records)
+            for a, c, n, o, nm in zip(col_list(df, 'acctno'), col_list(df, 'custno'),
+                                      col_list(df, 'newic'), col_list(df, 'oldic'),
+                                      col_list(df, 'custname')):
+                k = _key(a)
+                if k and k != '0':
+                    records[k] = (c, n, o, nm)
+            print(f"    [{prefix}] {len(df):,} rows SECCUST=901 (+{len(records) - n0:,} accounts)")
+    return records
 
 
-	PBBELF:
+def process_ecp():
+    """LIST.LCR_ECP, NODUPKEY BY ACCTNO (first row kept) -> {acctno_key: (ecp, oprrate)}."""
+    records = {}
+    files = list_ci(PATHS['list'], r'^lcr_ecp.*\.sas7bdat$')
+    if not require(bool(files), f"lcr_ecp*.sas7bdat not found in {PATHS['list']}"):
+        return records
+    for f in files:
+        df = read_sas_file(os.path.join(PATHS['list'], f))
+        warn_missing_columns(df, ['acctno', 'ecp', 'oprrate'], 'LCR_ECP')
+        for a, e, o in zip(col_list(df, 'acctno'), col_list(df, 'ecp'), col_list(df, 'oprrate')):
+            k = _key(a)
+            if k and k != '0' and k not in records:
+                records[k] = (_key(e), o)
+    return records
 
-#!/usr/bin/env python3
-"""
-Program : PBBELF.py
-Purpose : Format definitions and lookup tables.
-          Used across BNM regulatory reporting programs.
-"""
 
-from typing import Dict, List, Any, Optional
+# =============================================================================
+# TREASURY: KTBLALL -> records, ALLEQU
+# =============================================================================
+def find_kapiti_file(prefix, rep_date):
+    name = f"{prefix}{rep_date['mon']}{rep_date['nowk']}.sas7bdat"
+    return find_dated(PATHS['bnmk'], name, rf'^{prefix}\d{{3}}\.sas7bdat$')
 
-# ============================================================================
-# EL AND ELI BNMCODE DEFINITIONS
-# ============================================================================
 
-EL_DEFINITIONS = [
-    {'bnmcode': '4211000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM DEMAND DEPOSITS ACCEPTED'},
-    {'bnmcode': '4212000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SAVINGS DEPOSITS ACCEPTED'},
-    {'bnmcode': '4213000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM FIXED DEPOSITS ACCEPTED'},
-    {'bnmcode': '4213100000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SPECIAL INVESTMENT DEPOSIT ACCEPTED'},
-    {'bnmcode': '4213200000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM GENERAL INVESTMENT DEPOSIT ACCEPTED'},
-    {'bnmcode': '4213300000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM COMMODITY MURABAHAH'},
-    {'bnmcode': '4215000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM NID ISSUED'},
-    {'bnmcode': '4216000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM REPURCHASE AGREEMENTS'},
-    {'bnmcode': '4217071000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SPECIAL DEPOSITS'},
-    {'bnmcode': '4218000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM HOUSING DEVELOPMENT ACCOUNTS'},
-    {'bnmcode': '4219000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SHORT TERM DEPOSIT ACCEPTED'},
-    {'bnmcode': '4219100000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INVESTMENT LINKED TO DERIVATIVES'},
-    {'bnmcode': '4219900000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM OTHER DEPOSITS ACCEPTED'},
-    {'bnmcode': '4310000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM AMOUNT DUE TO DESIGNATED FI'},
-    {'bnmcode': '4311002000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM VOSTRO ACCOUNTS OF CB'},
-    {'bnmcode': '4311003000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM VOSTRO ACCOUNTS OF IB'},
-    {'bnmcode': '4311081000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM VOSTRO ACCOUNTS OF FBI'},
-    {'bnmcode': '4312002000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM OVERDRAWN NOSTRO ACCOUNTS WITH CB'},
-    {'bnmcode': '4312003000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM OVERDRAWN NOSTRO ACCOUNTS WITH IB'},
-    {'bnmcode': '4313000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM DEFICIT IN SPICK'},
-    {'bnmcode': '4313002000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM AMOUNT BORROWING FROM SPICK POOL CB'},
-    {'bnmcode': '4313003000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM AMOUNT BORROWING FROM SPICK POOL IB'},
-    {'bnmcode': '4314001000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM BNM'},
-    {'bnmcode': '4314002000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM CB'},
-    {'bnmcode': '4314011000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM FC'},
-    {'bnmcode': '4314012000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM MB'},
-    {'bnmcode': '4314013000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM DH'},
-    {'bnmcode': '4314017000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM CAGAMAS'},
-    {'bnmcode': '4314020000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM DNBFI'},
-    {'bnmcode': '4314081100000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM FBI <= 1 YR'},
-    {'bnmcode': '4314003000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTERBANK BORROWINGS FROM IB'},
-    {'bnmcode': '4410000000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM MISC BORROWINGS'},
-    {'bnmcode': '4911080000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTEREST PAYABLE TO NON-RESIDENTS'},
-    {'bnmcode': '4911095000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM INTEREST PAYABLE TO NON-RES - DCI/CRA'},
-    {'bnmcode': '4929996000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'OTHR RM MISC LIAB NIE DUE TO NON-RES-DCI'},
-    {'bnmcode': '4912080000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM BILLS PAYABLE TO NON-RESIDENTS'},
-    {'bnmcode': '4929980000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'OTHER RM MISC LIAB NIE DUE TO NON-RES'},
-    {'bnmcode': '4929995000000Y', 'sign': '+', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM GOLD INVESTMENT FROM NON-RESIDENTS'},
-    {'bnmcode': '4411100000000Y', 'sign': '-', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SUBORDINATED DEBT CAPITAL'},
-    {'bnmcode': '4411200000000Y', 'sign': '-', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM EXEMPT SUBORDINATED DEBT CAPITAL'},
-    {'bnmcode': '4411300000000Y', 'sign': '-', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM SUBORDIN DEBT CAPITAL W APPR FR BNM'},
-    {'bnmcode': '4414000000000Y', 'sign': '-', 'fmtname': 'RMEL', 'type': 'C', 'idx': 'A', 'desc': 'RM RESOURCE OBLIQ ON LN SOLD TO CAGAMAS'},
-    {'bnmcode': '4260000000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX DEPOSITS ACCEPTED'},
-    {'bnmcode': '4269981000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX DEPOSITS ACCEPTED TO BNM'},
-    {'bnmcode': '4360000000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX AMOUNT DUE TO DESIGNATED FI'},
-    {'bnmcode': '4362081000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX OVERDRAWN NOSTRO ACCOUNTS WITH FBI'},
-    {'bnmcode': '4364002000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK BORROWINGS FROM CB'},
-    {'bnmcode': '4364003000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK BORROWINGS FROM IB'},
-    {'bnmcode': '4364012000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK BORROWINGS FROM MB'},
-    {'bnmcode': '4364081100000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK BORROWINGS FROM FBI <= 1 YR'},
-    {'bnmcode': '4370000000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'SPTF FX AMOUNT DUE TO FI'},
-    {'bnmcode': '4460000000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX MISC BORROWINGS'},
-    {'bnmcode': '4760000000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX DEBT SECURITIES ISSUED'},
-    {'bnmcode': '4961050000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTEREST PAYABLE TO RESIDENTS'},
-    {'bnmcode': '4961080000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX INTEREST PAYABLE TO NON-RESIDENTS'},
-    {'bnmcode': '4969950000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'OTHER FX MISC LIAB NIE DUE TO RESIDENTS'},
-    {'bnmcode': '4969980000000Y', 'sign': '+', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'OTHER FX MISC LIAB NIE DUE TO NON-RES'},
-    {'bnmcode': '4461100000000Y', 'sign': '-', 'fmtname': 'FXEL', 'type': 'C', 'idx': '', 'desc': 'FX SUBORDINATED DEBT CAPITAL'},
-    {'bnmcode': '3311003000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM OVERDRAWN VOSTRO ACCOUNTS OF IB'},
-    {'bnmcode': '3212002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM BALANCES IN CURRENT ACCOUNTS WITH CB'},
-    {'bnmcode': '3212003000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM BALANCES IN CURRENT ACCOUNTS WITH IB'},
-    {'bnmcode': '3213002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM FIXED DEPOSITS PLACED WITH CB'},
-    {'bnmcode': '3213011000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM FIXED DEPOSITS PLACED WITH FC'},
-    {'bnmcode': '3213012000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM FIXED DEPOSITS PLACED WITH MB'},
-    {'bnmcode': '3213013000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM FIXED DEPOSITS PLACED WITH DH'},
-    {'bnmcode': '3213102000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SPECIAL INV DEP PLACED WITH CB'},
-    {'bnmcode': '3213103000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SPECIAL INV DEP PLACED WITH IB'},
-    {'bnmcode': '3213111000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SPECIAL INV DEP PLACED WITH FC'},
-    {'bnmcode': '3213112000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SPECIAL INV DEP PLACED WITH MB'},
-    {'bnmcode': '3213113000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SPECIAL INV DEP PLACED WITH DH'},
-    {'bnmcode': '3213202000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM GEN INVESTMENT DEP PLACED WITH CB'},
-    {'bnmcode': '3213203000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM GEN INVESTMENT DEP PLACED WITH IB'},
-    {'bnmcode': '3213211000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM GEN INVESTMENT DEP PLACED WITH FC'},
-    {'bnmcode': '3213212000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM GEN INVESTMENT DEP PLACED WITH MB'},
-    {'bnmcode': '3213213000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM GEN INVESTMENT DEP PLACED WITH DH'},
-    {'bnmcode': '3219910000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM OTHER DEPOSITS PLACED WITH DBI'},
-    {'bnmcode': '3250002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM REVERSE REPOS WITH CB'},
-    {'bnmcode': '3250001000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM REVERSE REPOS WITH BNM'},
-    {'bnmcode': '3250011000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM REVERSE REPOS WITH FC'},
-    {'bnmcode': '3250012000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM REVERSE REPOS WITH MB'},
-    {'bnmcode': '3250013000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM REVERSE REPOS WITH DH'},
-    {'bnmcode': '3311002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM OVERDRAWN VOSTRO ACCOUNTS OF CB'},
-    {'bnmcode': '3312002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM NOSTRO ACCOUNT BALANCES WITH CB'},
-    {'bnmcode': '3312003000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM NOSTRO ACCOUNT BALANCES WITH IB'},
-    {'bnmcode': '3313000000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM SURPLUS IN SPICK'},
-    {'bnmcode': '3314001000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH BNM'},
-    {'bnmcode': '3314002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH CB'},
-    {'bnmcode': '3314003000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH IB'},
-    {'bnmcode': '3314011000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH FC'},
-    {'bnmcode': '3314012000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH MB'},
-    {'bnmcode': '3314013000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH DH'},
-    {'bnmcode': '3314017000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBANK PLACEMENTS WITH CAGAMAS'},
-    {'bnmcode': '3410002000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO CB'},
-    {'bnmcode': '3410003000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO IB'},
-    {'bnmcode': '3410011000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO FC'},
-    {'bnmcode': '3410012000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO MB'},
-    {'bnmcode': '3410013000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO DH'},
-    {'bnmcode': '3410017000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM LOANS TO CAGAMAS'},
-    {'bnmcode': '3703000000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM NIDS HELD'},
-    {'bnmcode': '3803000000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'NIDS SOLD UNDER REPO'},
-    {'bnmcode': '4015000000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'ELIGIBLE CAGAMAS TIER-2 BONDS (DAY I)'},
-    {'bnmcode': '4019000000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'SRGF LOANS'},
-    {'bnmcode': '4019100000000Y', 'sign': '+', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'SRGF-2 LOANS'},
-    {'bnmcode': '3314013110000Y', 'sign': '-', 'fmtname': 'RMEA', 'type': 'C', 'idx': 'B', 'desc': 'RM INTERBKS PLACEMENTS WITH DH OVRNIGHT'},
-    {'bnmcode': '4014000000000Y', 'sign': '+', 'fmtname': 'RMET', 'type': 'C', 'idx': 'C', 'desc': 'ELIGIBLE TIER 2 LOANS SOLD TO CAGAMAS'},
-    {'bnmcode': '4017100000000Y', 'sign': '-', 'fmtname': 'RMMS', 'type': 'C', 'idx': 'D', 'desc': 'TOTAL RM MARKETABLE SECURITIES'},
-    {'bnmcode': '3260000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX DEPOSITS PLACED'},
-    {'bnmcode': '3280000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX REVERSE REPOS'},
-    {'bnmcode': '3362081000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX NOSTRO ACCOUNT BALANCES WITH FBI'},
-    {'bnmcode': '3364002000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK PLACEMENTS WITH CB'},
-    {'bnmcode': '3364003000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK PLACEMENTS WITH IB'},
-    {'bnmcode': '3364012000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK PLACEMENTS WITH MB'},
-    {'bnmcode': '3364081100000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INTERBANK PLACEMENTS WITH FBI <= 1 YR'},
-    {'bnmcode': '3370000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'SPTF - FX AMOUNT DUE FROM DESIGNATED FI'},
-    {'bnmcode': '3460000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX LOANS'},
-    {'bnmcode': '3460064000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX LOANS GOV DBE'},
-    {'bnmcode': '3460081000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX LOANS FBI'},
-    {'bnmcode': '3761000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX SHARES HELD'},
-    {'bnmcode': '3765000200000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX SECURITIES HELD (OLD=37600)'},
-    {'bnmcode': '3769900000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX SECURITIES HELD (OLD=37600)'},
-    {'bnmcode': '3961000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX NOTES AND COINS'},
-    {'bnmcode': '3961100000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INVESTMENTS'},
-    {'bnmcode': '3962000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FOREIGN SUBSIDIARIES'},
-    {'bnmcode': '3963000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FOREIGN ASSOCIATE COMPANIES'},
-    {'bnmcode': '3966900000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INVESTMENT IN LABUAN OFFSHORE ENTITY'},
-    {'bnmcode': '3967000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX MARGIN PLACED WITH EXCHANGES'},
-    {'bnmcode': '3968000000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX INTEREST RECEIVABLES NIE'},
-    {'bnmcode': '3969900000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'FX OTHER ASSETS NIE'},
-    {'bnmcode': '3979900000000Y', 'sign': '+', 'fmtname': 'FXEA', 'type': 'C', 'idx': '', 'desc': 'SPTF OTHER FX MISC LIAB NIE'},
-    {'bnmcode': 'NSSTS', 'sign': '', 'fmtname': '', 'type': 'C', 'idx': '', 'desc': '1. NSSTS'},
-    {'bnmcode': 'SSTS', 'sign': '', 'fmtname': '', 'type': 'C', 'idx': '', 'desc': 'SSTS'},
-    {'bnmcode': 'NSSTS TRADING', 'sign': '', 'fmtname': '', 'type': 'C', 'idx': '', 'desc': '1.2 NSSTS TRADING'},
-    {'bnmcode': 'NSSTS INVEST', 'sign': '', 'fmtname': '', 'type': 'C', 'idx': '', 'desc': '1.1 NSSTS INVESTMENT'},
+def ktbl_to_records(ktbl, rep_date):
+    """KTBLALL -> record dicts. Field mapping follows the SAS RENAMEs:
+       K1: GWCCY=CURCODE GWDLP=DEALTYPE GWDLR=DEALREF GWC2R=CUSTFISS
+       K3: UTCCY=CURCODE UTSTY=DEALTYPE UTDLR=DEALREF UTCUS=CUSTNO"""
+    records = []
+    if ktbl is None or len(ktbl) == 0:
+        return records
+    reptdate, dim = rep_date['date'], rep_date['days_in_month']
+
+    for r in ktbl.iter_rows(named=True):
+        is_k1 = r.get('TBL') == '1'
+        cur = (r.get('GWCCY') if is_k1 else r.get('UTCCY')) or 'MYR'
+        amt = r.get('AMOUNT') or 0.0
+        if CONVERT_TREASURY_TO_MYR:
+            amt *= FX_RATES.get(str(cur).upper(), 1.0)
+
+        matdt = _parse_date(r.get('MATDT'))
+        issdt = _parse_date(r.get('ISSDT'))
+        if matdt is None or (matdt - reptdate).days < 8:
+            remmth, rem30d = 0.1, None
+        else:
+            remmth, rem30d = calculate_remaining_months(matdt, reptdate, dim)
+        # ASSUMPTION: ORI30D = original tenor in months-ish ((MATDT-ISSDT)/30);
+        # the SAS KALMLIQ definition was not available - confirm.
+        ori30d = (matdt - issdt).days / 30 if (matdt and issdt) else 0
+
+        records.append({
+            'src': 'k1tbl' if is_k1 else 'k3tbl',
+            'bnmcode': r['BNMCODE'],
+            'cur': cur, 'amt': amt,
+            'dealref': r.get('GWDLR') if is_k1 else r.get('UTDLR'),
+            'dealtype': r.get('GWDLP') if is_k1 else r.get('UTSTY'),
+            'custfiss': r.get('GWC2R') if is_k1 else None,
+            'custno': '' if is_k1 else (r.get('UTCUS') or ''),
+            'utctp': '' if is_k1 else (r.get('UTCTP') or ''),
+            'remmth': remmth, 'rem30d': rem30d, 'ori30d': ori30d,
+        })
+    return records
+
+
+def build_utsas_dict(utsas_records, cis_dict):
+    """UTSAS: merge CISEQ by ACCTNO, then NODUPKEY BY DEALREF (first kept)."""
+    d, matched = {}, 0
+    for r in utsas_records:
+        k = _txt(r.get('dealref'))
+        if not k or k in d:
+            continue
+        r = dict(r)
+        ci = cis_dict.get(_key(r.get('acctno')))
+        if ci:
+            matched += 1
+            r.update(cisno=ci['cisno'], cisname=ci['cisname'], icno=ci['icno'])
+        d[k] = r
+    print(f"    UTSAS deals matched to CIS equity: {matched:,} of {len(d):,}")
+    return d
+
+
+def build_enhanced_treasury(all_treasury, utsas_dict):
+    """DATA ALLEQU: NODUPKEY BY DEALREF, merge UTSAS, CUST, BNMCODE/CMMCODE."""
+    out, seen, dropped, merged = [], set(), 0, 0
+    for r in all_treasury:
+        key = _txt(r.get('dealref'))
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        r = dict(r)
+
+        ut = utsas_dict.get(key)
+        if ut:
+            merged += 1
+            for k in ('dealtype', 'custfiss', 'custno', 'custname', 'custid',
+                      'cisno', 'cisname', 'icno'):
+                if k in ut:
+                    r[k] = ut[k]
+
+        fiss = r.get('custfiss')
+        if _int_or_none(fiss) is None and _txt(r.get('utctp')):
+            fiss = format_ctype(_txt(r['utctp']))
+        cno = _txt(r.get('custno')).upper()
+        cust = '39' if cno in SPECIAL_39 else cust_category(fiss)
+
+        remmth = r.get('remmth')
+        remmth = 0.1 if remmth is None else remmth
+        rem30d = r.get('rem30d')
+        if rem30d is None:
+            rem30d = remmth
+        if rem30d > 1 and remmth > 1:
+            rem30d = remmth
+
+        bic = r['bnmcode'][:5]
+        if bic == '95830' and _txt(r.get('dealtype')) in ('BCQ', 'BCT', 'BCW'):
+            bic = '9583X'
+        bnmcode = f"{bic}{cust}{remfmt(rem30d)}0000Y"
+        cmmcode = f"{bic}{cust}{cmmfmt(remmth)}0000Y"
+
+        if cno in SPECIAL_49 and cust == '49' and bic in ('95840', '96840'):   # 15-1789
+            if int(remfmt(r.get('ori30d') or 0)) > 5 and int(remfmt(rem30d)) > 1:
+                bnmcode = bnmcode[:9] + '0200Y'
+
+        icgrp = (_txt(r.get('custid')) or _txt(r.get('icno'))).replace(' ', '')
+
+        out.append({'src': r['src'], 'bic': bic, 'bnmcode': bnmcode, 'cmmcode': cmmcode,
+                    'cur': r.get('cur') or 'MYR', 'amt': r.get('amt') or 0.0,
+                    'dealref': key, 'custno': cno, 'icgrp': icgrp,
+                    'rem30d': rem30d, 'remmth': remmth, 'ori30d': r.get('ori30d') or 0})
+    print(f"    Treasury NODUPKEY BY DEALREF dropped {dropped:,}; "
+          f"{merged:,} of {len(out):,} matched to UTSAS")
+    return out
+
+
+# =============================================================================
+# BANKING: enrichment, thresholds, insurance split, FD step
+# =============================================================================
+def enhance_banking(banking_records, cis_info, ecp_dict, rep_date, toticeq_fn):
+    rep = rep_date['date']
+    m_cis = m_ecp = 0
+
+    for r in banking_records:
+        key = r['acctno']
+        ci = cis_info.get(key)
+        if ci:
+            m_cis += 1
+            custno, newic, oldic, cname = ci
+            r['newic'], r['oldic'], r['custname'] = newic, oldic, cname
+            if custno:
+                r['custno'] = custno
+        e = ecp_dict.get(key)
+        if e:
+            m_ecp += 1
+            r['ecp'] = e[0] or '00'
+            if e[1] is not None:
+                r['oprrate'] = e[1]
+
+        ecp = r['ecp'] or '00'
+        if ecp == '01':
+            ecp = '01' if (r['intrate'] or 0) < (r['oprrate'] or 0) else '00'
+        if r['billerind'] == 'Y' or r['pbmerch'] == 'Y':
+            ecp = '01'                                            # 16-2778 etc.
+        r['ecp'] = ecp
+
+        if (r['product'] in PRODUCT_SIGN_R or r['intplan'] in INTPLAN_SIGN_R or
+                (r['source'] != 'PGD' and r['dtsigned'] and years_ge_1(r['dtsigned'], rep))):
+            r['sign'] = 'R '                                      # 17-2949/4521
+
+        cn = _int_or_none(r['custno'])
+        if cn in SPECIAL_CUSTNO_39:
+            r['cust'] = '39'
+
+        if r['cur'] == 'XAU':
+            r['bic'] = '9531X'
+            r['bnmcode'] = f"9531X{r['cust']}100000Y"
+            r['cmmcode'] = f"9531X{r['cust']}{cmmfmt(r['remmth'])}0000Y"
+            r['amt'] = r['amt'] * FX_RATES.get('XAU', 200.0)
+            r['cur'] = 'MYR'
+
+    print(f"    Banking rows matched to CIS info: {m_cis:,} of {len(banking_records):,}")
+    print(f"    Banking rows matched to LCR_ECP:  {m_ecp:,} of {len(banking_records):,}")
+
+    # ICGRP / TOTICBAL (SAS takes ICGRP from LCRM.TRNSCISIC - not available, so NEWIC/OLDIC).
+    # Accounts with no ID get their own group so they are not lumped into one blank group.
+    totals = defaultdict(float)
+    for r in banking_records:
+        raw = r.get('newic') or r.get('oldic') or ''
+        icgrp = str(raw).replace(' ', '') if raw else ''
+        if not icgrp:
+            icgrp = 'ACCT' + r['acctno']
+        r['icgrp'] = icgrp
+        totals[icgrp] += r['amt']
+
+    toticeq = toticeq_fn()
+    for r in banking_records:
+        icgrp = r['icgrp']
+        r['toticbal'] = totals[icgrp]
+        totdpbal = r['toticbal'] + toticeq.get(icgrp, 0)
+        code = r['bnmcode']
+        cn = _int_or_none(r['custno'])
+
+        if (cn not in EXCLUDE_CUSTNO and code[5:7] == '29') or _int_or_none(r['custcd']) in (72, 73, 74):
+            if totdpbal < 5000000:                                # 15-1076
+                r['bnmcode'] = f"{r['bic']}19{code[7:]}"
+                r['cmmcode'] = f"{r['bic']}19{r['cmmcode'][7:]}"
+        elif code[5:7] == '19' and r.get('sme_tag') == 'N':       # 16-4512
+            if totdpbal >= 5000000:
+                r['bnmcode'] = f"{r['bic']}29{code[7:]}"
+                r['cmmcode'] = f"{r['bic']}29{r['cmmcode'][7:]}"
+
+        if r['bnmcode'][5:7] in ('08', '19') and r['bic'] != '9531X':
+            if r.get('trx') == 1:
+                tag = '01'
+            elif r.get('sign') in ('R', 'R '):
+                tag = '02'
+            else:
+                tag = '03'
+            r['bnmcode'] = r['bnmcode'][:7] + tag + '0000Y'
+
+        if r['bic'] in ('95313', '96313'):                        # operational deposit
+            r['bnmcode'] = r['bnmcode'][:9] + r['ecp'] + '00Y'
+            r['cmmcode'] = r['cmmcode'][:9] + r['ecp'] + '00Y'
+    return banking_records
+
+
+def apply_insurance_split(records):
+    """Proportion insured/uninsured at RM250K per ICGRP (SAS: TOTICBAL > 250000)."""
+    out = []
+    for r in records:
+        tot = r.get('toticbal') or 0
+        if tot > 250000:
+            if r['bnmcode'][5:7] in ('29', '39') and r.get('ecp') != '01':
+                r1 = dict(r)
+                r1['bnmcode'] = r['bnmcode'][:7] + '10' + r['bnmcode'][9:14]
+                out.append(r1)                                    # not fully covered
+            else:
+                cur = r['amt']
+                ins = (cur / tot) * 250000
+                r1 = dict(r)
+                r1['amt'] = ins
+                out.append(r1)                                    # insured
+                r2 = dict(r)
+                r2['amt'] = cur - ins
+                r2['bnmcode'] = r['bnmcode'][:7] + '10' + r['bnmcode'][9:14]
+                out.append(r2)                                    # uninsured
+        else:
+            out.append(r)
+    return out
+
+
+def apply_fd_step(records):
+    """SAS 'DATA ALLMNI FDHOLD': FD split on REM30D; pledged FD -> item '20'."""
+    out, fdhold = [], []
+    for r in records:
+        if r['bic'] in ('95311', '96311'):
+            r = dict(r)
+            r['bnmcode'] = r['bnmcode'][:9] + ('0100Y' if (r.get('rem30d') or 0) <= 1 else '0200Y')
+            if r.get('fdhold') == 'Y':
+                fdhold.append({'bnmcode': r['bnmcode'], 'cur': r['cur'], 'amt': r['amt']})
+                r['bnmcode'] = r['bnmcode'][:7] + '20' + r['bnmcode'][9:14]
+        out.append(r)
+    return out, fdhold
+
+
+# =============================================================================
+# REPORT
+# =============================================================================
+def _v(prefix):
+    return [f'{prefix}V{i}' for i in range(1, 7)] + [prefix]
+
+
+COLS = (['FD95311RM1', 'FD95311RM2', 'FD95311RM', 'FD96311FX1', 'FD96311FX2', 'FD96311FX',
+         'SA95312RM', 'CA95313RM', 'CA96313FX',
+         'STD95830V1', 'STD95830V2', 'STD95830', 'STD95830Q1', 'STD95830Q2', 'STD95830Q',
+         'GLD9531X']
+        + _v('NID95840') + _v('IBB9X810') + _v('DCI9X329') + _v('IBR95820') + _v('BAP95850')
+        + ['OTHSOURCE', 'TOTALV1', 'TOTALDP', 'FDPLEDGE1', 'FDPLEDGE2', 'FXPLEDGE1', 'FXPLEDGE2'])
+
+DERIVED_SUMS = [
+    ('STD95830',  ['STD95830V1', 'STD95830V2']),
+    ('STD95830Q', ['STD95830Q1', 'STD95830Q2']),
+    ('NID95840',  [f'NID95840V{i}' for i in range(1, 7)]),
+    ('IBB9X810',  [f'IBB9X810V{i}' for i in range(1, 7)]),
+    ('DCI9X329',  [f'DCI9X329V{i}' for i in range(1, 7)]),
+    ('IBR95820',  [f'IBR95820V{i}' for i in range(1, 7)]),
+    ('BAP95850',  [f'BAP95850V{i}' for i in range(1, 7)]),
 ]
 
-# ELI has same structure as EL
-ELI_DEFINITIONS = EL_DEFINITIONS.copy()
 
-# ============================================================================
-# BRANCH CODE FORMATS
-# ============================================================================
+def build_deposit_cells(banking_rows, treasury_rows):
+    """LCR.ALLSRC -> DEPOSIT: cells[item][colname] in RM'000."""
+    mni, equ = defaultdict(float), defaultdict(float)
+    for r in banking_rows:
+        mni[(r['bnmcode'], r['cur'])] += r['amt'] or 0
+    for r in treasury_rows:
+        equ[(r['bnmcode'], r['cur'])] += r['amt'] or 0
 
-# Branch code to branch name mapping
-BRCHCD_MAP = {
-    1: 'HOE', 7000: 'HOE', 7001: 'HOE', 7002: 'HOE', 7003: 'HOE', 7004: 'HOE',
-    7005: 'HOE', 7006: 'HOE', 7007: 'HOE', 7008: 'HOE', 7009: 'HOE',
-    8000: 'HOE', 8001: 'HOE', 8002: 'HOE', 8003: 'HOE', 8004: 'HOE',
-    8005: 'HOE', 8006: 'HOE', 8007: 'HOE', 8008: 'HOE', 8009: 'HOE',
-    9000: 'HOE', 9001: 'HOE', 9002: 'HOE', 9003: 'HOE', 9004: 'HOE',
-    9994: 'HOE', 9995: 'HOE', 9996: 'HOE', 9998: 'HOE', 9999: 'HOE',
-    3000: 'IBU', 3001: 'IBU', 3999: 'IBU',
-    4000: 'IBU', 4001: 'IBU', 4002: 'IBU', 4003: 'IBU', 4004: 'IBU',
-    4005: 'IBU', 4006: 'IBU', 4007: 'IBU', 4008: 'IBU', 4009: 'IBU',
-    800: 'H01', 3800: 'H01',
-    801: 'H02', 3801: 'H02',
-    802: 'H03', 3802: 'H03',
-    803: 'H04', 3803: 'H04',
-    804: 'H05', 3804: 'H05',
-    805: 'H06', 3805: 'H06',
-    806: 'H07', 3806: 'H07',
-    807: 'H08', 3807: 'H08',
-    808: 'H09', 3808: 'H09',
-    809: 'H10', 3809: 'H10',
-    811: 'H11', 3811: 'H11',
-    812: 'H12', 3812: 'H12',
-    813: 'H13', 3813: 'H13',
-    814: 'H14', 3814: 'H14',
-    815: 'H15', 3815: 'H15',
-    816: 'H16', 3816: 'H16',
-    817: 'H17', 3817: 'H17',
-    818: 'H18', 3818: 'H18',
-    819: 'H19', 3819: 'H19',
-    820: 'H20', 3820: 'H20',
-    821: 'H21', 3821: 'H21',
-    822: 'H22', 3822: 'H22',
-    823: 'H23', 3823: 'H23',
-    824: 'H24', 3824: 'H24',
-    825: 'H25', 3825: 'H25',
-    826: 'H26', 3826: 'H26',
-    827: 'H27', 3827: 'H27',
-    828: 'H28', 3828: 'H28',
-    844: 'H44', 3844: 'H44',
-    845: 'H45', 3845: 'H45',
-    846: 'H46', 3846: 'H46',
-    847: 'H47', 3847: 'H47',
-    848: 'H48', 3848: 'H48',
-    849: 'H49', 3849: 'H49',
-    850: 'H50', 3850: 'H50',
-    851: 'H51', 3851: 'H51',
-    852: 'H52', 3852: 'H52',
-    853: 'H53', 3853: 'H53',
-    854: 'H54', 3854: 'H54',
-    855: 'H55', 3855: 'H55',
-    856: 'H56', 3856: 'H56',
-    857: 'H57', 3857: 'H57',
-    858: 'H58', 3858: 'H58',
-    859: 'H59', 3859: 'H59',
-    860: 'H60', 3860: 'H60',
-    861: 'H61', 3861: 'H61',
-    862: 'H62', 3862: 'H62',
-    863: 'H63', 3863: 'H63',
-    2: 'JSS', 3002: 'JSS',
-    3: 'JRC', 3003: 'JRC',
-    4: 'MLK', 3004: 'MLK',
-    5: 'IMO', 3005: 'IMO',
-    6: 'PPG', 3006: 'PPG',
-    7: 'JBU', 3007: 'JBU',
-    8: 'KTN', 3008: 'KTN',
-    9: 'JYK', 3009: 'JYK',
-    10: 'ASR', 3010: 'ASR',
-    11: 'GRN', 3011: 'GRN',
-    12: 'PPH', 3012: 'PPH',
-    13: 'KBU', 3013: 'KBU',
-    14: 'TMH', 3014: 'TMH',
-    15: 'KPG', 3015: 'KPG',
-    16: 'NLI', 3016: 'NLI',
-    17: 'TPN', 3017: 'TPN',
-    18: 'PJN', 3018: 'PJN',
-    19: 'DUA', 3019: 'DUA',
-    20: 'TCL', 3020: 'TCL',
-    21: 'BPT', 3021: 'BPT',
-    22: 'SMY', 3022: 'SMY',
-    23: 'KMT', 3023: 'KMT',
-    24: 'RSH', 3024: 'RSH',
-    25: 'SAM', 3025: 'SAM',
-    26: 'SPG', 3026: 'SPG',
-    27: 'NTL', 3027: 'NTL',
-    28: 'MUA', 3028: 'MUA',
-    29: 'JRL', 3029: 'JRL',
-    30: 'KTU', 3030: 'KTU',
-    31: 'SKC', 3031: 'SKC',
-    32: 'WSS', 3032: 'WSS',
-    33: 'KKU', 3033: 'KKU',
-    34: 'KGR', 3034: 'KGR',
-    35: 'SSA', 3035: 'SSA',
-    36: 'SS2', 3036: 'SS2',
-    37: 'TSA', 3037: 'TSA',
-    38: 'JKL', 3038: 'JKL',
-    39: 'KKG', 3039: 'KKG',
-    40: 'JSB', 3040: 'JSB',
-    41: 'JIH', 3041: 'JIH',
-    42: 'BMM', 3042: 'BMM',
-    43: 'BTG', 3043: 'BTG',
-    44: 'TWU', 3044: 'TWU',
-    45: 'SRB', 3045: 'SRB',
-    46: 'APG', 3046: 'APG',
-    47: 'SGM', 3047: 'SGM',
-    48: 'MTK', 3048: 'MTK',
-    49: 'JLP', 3049: 'JLP',
-    50: 'MRI', 3050: 'MRI',
-    51: 'SMG', 3051: 'SMG',
-    52: 'UTM', 3052: 'UTM',
-    53: 'TMI', 3053: 'TMI',
-    54: 'BBB', 3054: 'BBB',
-    55: 'LBN', 3055: 'LBN',
-    56: 'KJG', 3056: 'KJG',
-    57: 'SPI', 3057: 'SPI',
-    58: 'SBU', 3058: 'SBU',
-    59: 'PKL', 3059: 'PKL',
-    60: 'BAM', 3060: 'BAM',
-    61: 'KLI', 3061: 'KLI',
-    62: 'SDK', 3062: 'SDK',
-    63: 'GMS', 3063: 'GMS',
-    64: 'PDN', 3064: 'PDN',
-    65: 'BHU', 3065: 'BHU',
-    66: 'BDA', 3066: 'BDA',
-    67: 'CMR', 3067: 'CMR',
-    68: 'SAT', 3068: 'SAT',
-    69: 'BKI', 3069: 'BKI',
-    70: 'PSA', 3070: 'PSA',
-    71: 'BCG', 3071: 'BCG',
-    72: 'PPR', 3072: 'PPR',
-    73: 'SPK', 3073: 'SPK',
-    74: 'SIK', 3074: 'SIK',
-    75: 'CAH', 3075: 'CAH',
-    76: 'PRS', 3076: 'PRS',
-    77: 'PLI', 3077: 'PLI',
-    78: 'SJA', 3078: 'SJA',
-    79: 'MSI', 3079: 'MSI',
-    80: 'MLB', 3080: 'MLB',
-    81: 'SBH', 3081: 'SBH',
-    82: 'MCG', 3082: 'MCG',
-    83: 'JBB', 3083: 'JBB',
-    84: 'PMS', 3084: 'PMS',
-    85: 'SST', 3085: 'SST',
-    86: 'CLN', 3086: 'CLN',
-    87: 'MSG', 3087: 'MSG',
-    88: 'KUM', 3088: 'KUM',
-    89: 'TPI', 3089: 'TPI',
-    90: 'BTL', 3090: 'BTL',
-    91: 'KUG', 3091: 'KUG',
-    92: 'KLG', 3092: 'KLG',
-    93: 'EDU', 3093: 'EDU',
-    94: 'STP', 3094: 'STP',
-    95: 'TIN', 3095: 'TIN',
-    96: 'SGK', 3096: 'SGK',
-    97: 'HSL', 3097: 'HSL',
-    98: 'TCY', 3098: 'TCY',
-    102: 'PRJ', 3102: 'PRJ',
-    103: 'JJG', 3103: 'JJG',
-    104: 'KKL', 3104: 'KKL',
-    105: 'KTI', 3105: 'KTI',
-    106: 'CKI', 3106: 'CKI',
-    107: 'JLT', 3107: 'JLT',
-    108: 'BSI', 3108: 'BSI',
-    109: 'KSR', 3109: 'KSR',
-    110: 'TJJ', 3110: 'TJJ',
-    111: 'AKH', 3111: 'AKH',
-    112: 'LDO', 3112: 'LDO',
-    113: 'TML', 3113: 'TML',
-    114: 'BBA', 3114: 'BBA',
-    115: 'KNG', 3115: 'KNG',
-    116: 'TRI', 3116: 'TRI',
-    117: 'KKI', 3117: 'KKI',
-    118: 'TMW', 3118: 'TMW',
-    120: 'PIH', 3120: 'PIH',
-    121: 'PRA', 3121: 'PRA',
-    122: 'SKN', 3122: 'SKN',
-    123: 'IGN', 3123: 'IGN',
-    124: 'S14', 3124: 'S14',
-    125: 'KJA', 3125: 'KJA',
-    126: 'PTS', 3126: 'PTS',
-    127: 'TSM', 3127: 'TSM',
-    128: 'SGB', 3128: 'SGB',
-    129: 'BSR', 3129: 'BSR',
-    130: 'PDG', 3130: 'PDG',
-    131: 'TMG', 3131: 'TMG',
-    132: 'CKT', 3132: 'CKT',
-    133: 'PKG', 3133: 'PKG',
-    134: 'RPG', 3134: 'RPG',
-    135: 'BSY', 3135: 'BSY',
-    136: 'TCS', 3136: 'TCS',
-    137: 'JPP', 3137: 'JPP',
-    138: 'WMU', 3138: 'WMU',
-    139: 'JRT', 3139: 'JRT',
-    140: 'CPE', 3140: 'CPE',
-    141: 'STL', 3141: 'STL',
-    142: 'KBD', 3142: 'KBD',
-    143: 'LDU', 3143: 'LDU',
-    144: 'KHG', 3144: 'KHG',
-    145: 'BSD', 3145: 'BSD',
-    146: 'PSG', 3146: 'PSG',
-    147: 'PNS', 3147: 'PNS',
-    148: 'PJO', 3148: 'PJO',
-    149: 'BFT', 3149: 'BFT',
-    150: 'LMM', 3150: 'LMM',
-    151: 'SLY', 3151: 'SLY',
-    152: 'ATR', 3152: 'ATR',
-    153: 'USJ', 3153: 'USJ',
-    154: 'BSJ', 3154: 'BSJ',
-    155: 'TTJ', 3155: 'TTJ',
-    156: 'TMR', 3156: 'TMR',
-    157: 'BPJ', 3157: 'BPJ',
-    158: 'SPL', 3158: 'SPL',
-    159: 'RLU', 3159: 'RLU',
-    160: 'MTH', 3160: 'MTH',
-    161: 'DGG', 3161: 'DGG',
-    162: 'SEA', 3162: 'SEA',
-    163: 'JKA', 3163: 'JKA',
-    164: 'KBS', 3164: 'KBS',
-    165: 'TKA', 3165: 'TKA',
-    166: 'PGG', 3166: 'PGG',
-    167: 'BBG', 3167: 'BBG',
-    168: 'KLC', 3168: 'KLC',
-    169: 'CTD', 3169: 'CTD',
-    170: 'PJA', 3170: 'PJA',
-    171: 'JMR', 3171: 'JMR',
-    172: 'TMJ', 3172: 'TMJ',
-    173: 'SCA', 3173: 'SCA',
-    174: 'BBP', 3174: 'BBP',
-    175: 'LBG', 3175: 'LBG',
-    176: 'TPG', 3176: 'TPG',
-    177: 'JRU', 3177: 'JRU',
-    178: 'MIN', 3178: 'MIN',
-    179: 'OUG', 3179: 'OUG',
-    180: 'KBG', 3180: 'KBG',
-    181: 'SRO', 3181: 'SRO',
-    182: 'JPU', 3182: 'JPU',
-    183: 'JCL', 3183: 'JCL',
-    184: 'JPN', 3184: 'JPN',
-    185: 'KCY', 3185: 'KCY',
-    186: 'JTZ', 3186: 'JTZ',
-    188: 'PLT', 3188: 'PLT',
-    189: 'BNH', 3189: 'BNH',
-    190: 'BTR', 3190: 'BTR',
-    191: 'KPT', 3191: 'KPT',
-    192: 'MRD', 3192: 'MRD',
-    193: 'MKH', 3193: 'MKH',
-    194: 'SRK', 3194: 'SRK',
-    195: 'BWK', 3195: 'BWK',
-    196: 'JHL', 3196: 'JHL',
-    197: 'TNM', 3197: 'TNM',
-    198: 'TDA', 3198: 'TDA',
-    199: 'JTH', 3199: 'JTH',
-    201: 'PDA', 3201: 'PDA',
-    202: 'RWG', 3202: 'RWG',
-    203: 'SJM', 3203: 'SJM',
-    204: 'BTW', 3204: 'BTW',
-    205: 'SNG', 3205: 'SNG',
-    206: 'TBM', 3206: 'TBM',
-    207: 'BCM', 3207: 'BCM',
-    208: 'JSI', 3208: 'JSI',
-    209: 'STW', 3209: 'STW',
-    210: 'TMM', 3210: 'TMM',
-    211: 'TPD', 3211: 'TPD',
-    212: 'JMA', 3212: 'JMA',
-    213: 'JKB', 3213: 'JKB',
-    214: 'JGA', 3214: 'JGA',
-    215: 'JKP', 3215: 'JKP',
-    216: 'SKI', 3216: 'SKI',
-    217: 'TMB', 3217: 'TMB',
-    220: 'GHS', 3220: 'GHS',
-    221: 'TSK', 3221: 'TSK',
-    222: 'TDC', 3222: 'TDC',
-    223: 'TRJ', 3223: 'TRJ',
-    224: 'JAH', 3224: 'JAH',
-    225: 'TIH', 3225: 'TIH',
-    226: 'JPR', 3226: 'JPR',
-    227: 'KSB', 3227: 'KSB',
-    228: 'INN', 3228: 'INN',
-    229: 'TSJ', 3229: 'TSJ',
-    230: 'SSH', 3230: 'SSH',
-    231: 'BBM', 3231: 'BBM',
-    232: 'TMD', 3232: 'TMD',
-    233: 'BEN', 3233: 'BEN',
-    234: 'SRM', 3234: 'SRM',
-    235: 'SBM', 3235: 'SBM',
-    236: 'UYB', 3236: 'UYB',
-    237: 'KLS', 3237: 'KLS',
-    238: 'JKT', 3238: 'JKT',
-    239: 'KMY', 3239: 'KMY',
-    240: 'KAP', 3240: 'KAP',
-    241: 'DJA', 3241: 'DJA',
-    242: 'TKK', 3242: 'TKK',
-    243: 'KKR', 3243: 'KKR',
-    244: 'GRT', 3244: 'GRT',
-    245: 'BDR', 3245: 'BDR',
-    246: 'BGH', 3246: 'BGH',
-    247: 'BPR', 3247: 'BPR',
-    249: 'TAI', 3249: 'TAI',
-    248: 'JTS', 3248: 'JTS',
-    250: 'TEA', 3250: 'TEA',
-    251: 'KPR', 3251: 'KPR',
-    252: 'TMA', 3252: 'TMA',
-    253: 'JTT', 3253: 'JTT',
-    254: 'KPH', 3254: 'KPH',
-    255: 'SBP', 3255: 'SBP',
-    256: 'PBR', 3256: 'PBR',
-    257: 'RAU', 3257: 'RAU',
-    258: 'JTA', 3258: 'JTA',
-    259: 'SAN', 3259: 'SAN',
-    260: 'KDN', 3260: 'KDN',
-    261: 'GMG', 3261: 'GMG',
-    262: 'TCT', 3262: 'TCT',
-    263: 'BTA', 3263: 'BTA',
-    264: 'JBH', 3264: 'JBH',
-    265: 'JAI', 3265: 'JAI',
-    266: 'JDK', 3266: 'JDK',
-    267: 'TDI', 3267: 'TDI',
-    268: 'BBT', 3268: 'BBT',
-    269: 'MKA', 3269: 'MKA',
-    270: 'BPI', 3270: 'BPI',
-    273: 'LHA', 3273: 'LHA',
-    277: 'WSU', 3277: 'WSU',
-    278: 'JPI', 3278: 'JPI',
-    274: 'STG', 3274: 'STG',
-    275: 'MSL', 3275: 'MSL',
-    276: 'JAS', 3276: 'JAS',
-    279: 'PTJ', 3279: 'PTJ',
-    280: 'KDA', 3280: 'KDA',
-    281: 'PLT', 3281: 'PLT',
-    282: 'PTT', 3282: 'PTT',
-    283: 'PSE', 3283: 'PSE',
-    284: 'BSP', 3284: 'BSP',
-    285: 'BMC', 3285: 'BMC',
-    286: 'BIH', 3286: 'BIH',
-    287: 'SUA', 3287: 'SUA',
-    288: 'SPT', 3288: 'SPT',
-    289: 'TEE', 3289: 'TEE',
-    290: 'TDY', 3290: 'TDY',
-    291: 'BSL', 3291: 'BSL',
-    292: 'BMJ', 3292: 'BMJ',
-    293: 'BSA', 3293: 'BSA',
-    294: 'KKM', 3294: 'KKM',
-    295: 'BKR', 3295: 'BKR',
-    296: 'BJL', 3296: 'BJL',
-    701: 'IKB', 3701: 'IKB',
-    702: 'IPJ', 3702: 'IPJ',
-    703: 'IWS', 3703: 'IWS',
-    704: 'IJK', 3704: 'IJK',
-}
+    cells = defaultdict(lambda: defaultdict(float))
+    for is_mni, tot in ((True, mni), (False, equ)):
+        for (code, _cur), amt in tot.items():
+            bic = code[:5]
+            col = colid_fmt(bic).strip()
+            if is_mni:
+                item = ''
+                if bic in ('95313', '96313') and code[9:11] == '01':
+                    item = lcrcdmniopr_fmt(code[5:9]).strip()
+                if not item:
+                    item = lcrcdmni_fmt(code[5:9]).strip()
+                rm = code[9:11]
+            else:
+                item = lcrcdequ_fmt(code[5:7]).strip()
+                if bic == '95820':
+                    item = 'C1.11'                               # 16-250
+                rm = code[7:9]
+                if item == 'B3.30' and code[9:11] == '02':
+                    item = 'B6.30'                               # 15-1789
+            if not col or not item:                              # *CONTROLLER
+                continue
+            rmn = int(rm) if rm.isdigit() else 0
+            if col[:2] == 'FD' or col[:3] == 'STD':
+                col += '1' if rmn == 1 else '2'
+            elif col[:3] in ('NID', 'DCI', 'IBB', 'IBR', 'BAP') and 1 <= rmn <= 6:
+                col += f'V{rmn}'
+            cells[item][col] += sas_round_k(amt)
+    return cells
 
-def format_brchcd(branch_code: int) -> str:
-    """Format branch code to branch name"""
-    if branch_code in range(7000, 9001) or branch_code in range(9994, 10000) or branch_code == 1:
-        return 'HOE'
-    if branch_code in [3000, 3001, 3999] or branch_code in range(4000, 5000):
-        return 'IBU'
-    return BRCHCD_MAP.get(branch_code, '')
 
-# ============================================================================
-# CAC BRANCH MAPPING
-# ============================================================================
+def build_fdhold(rows):
+    agg = defaultdict(float)
+    for r in rows:
+        item = lcrcdmni_fmt(r['bnmcode'][5:9]).strip()
+        if not item:
+            continue
+        name = ('FDPLEDGE' if r['cur'] == 'MYR' else 'FXPLEDGE') + \
+               ('1' if r['bnmcode'][9:11] == '01' else '2')
+        agg[(item, name)] += r['amt'] or 0
+    return agg
 
-CACBRCH_MAP = {
-    'KL': [2, 18, 35, 38, 40, 41, 53, 66, 120, 124, 128, 129, 141, 148,
-           169, 170, 225, 226, 230, 232, 236, 248, 262, 267, 802, 812, 816, 818],
-    'CC': [3, 15, 19, 22, 26, 29, 36, 46, 56, 69, 83, 94, 96, 97, 701, 118, 122, 125,
-           131, 132, 136, 138, 145, 151, 155, 157, 162, 163, 270, 167, 168, 173, 178,
-           179, 195, 198, 180, 196, 197, 202, 220, 229, 241, 252, 280, 811, 815, 822,
-           103, 821, 825, 269, 284, 285, 288, 289, 702],
-    'SJ': [27, 42, 60, 68, 88, 121, 154, 177, 204, 206, 255, 801, 826],
-    'PG': [6, 54, 107, 114, 126, 150, 159, 171, 205, 253, 265, 266, 808, 817],
-    'JB': [7, 37, 52, 59, 61, 79, 89, 105, 110, 147, 174, 176, 216, 217, 222, 286,
-           804, 805, 287, 290],
-    'KL2': [20, 25, 43, 78, 81, 92, 109, 127, 133, 135, 153, 199, 201, 203,
-            221, 240, 250, 268, 814, 820],
-}
 
-def format_cacbrch(branch_code: int) -> str:
-    """Format CAC branch code"""
-    for key, branches in CACBRCH_MAP.items():
-        if branch_code in branches:
-            if key == 'KL':
-                return '911'
-            elif key == 'CC':
-                return '912'
-            elif key == 'KL2':
-                return '913'
-            elif key == 'JB':
-                return '914'
-            elif key == 'PG':
-                return '915'
-            elif key == 'SJ':
-                return '916'
-    return '000'
+def build_gl(walk_records):
+    seen, agg = set(), defaultdict(float)
+    for w in walk_records:
+        if w['set_id'] in seen:                                  # NODUPKEY BY SET_ID
+            continue
+        seen.add(w['set_id'])
+        item = lcrcdgl_fmt(w['set_id']).strip()
+        if item:
+            agg[item] += w['amount']
+        if w['set_id'] == 'F142699OPE':                          # maps to B3.30 as well
+            agg['B3.30'] += -w['amount'] if w['sign'] == '-' else w['amount']
+    return agg
 
-def format_cacname(branch_code: int) -> str:
-    """Format CAC name"""
-    for key, branches in CACBRCH_MAP.items():
-        if branch_code in branches:
-            if key == 'KL':
-                return 'CAC-K. LUMPUR '
-            elif key == 'CC':
-                return 'CAC-CITY CENTRE'
-            elif key == 'SJ':
-                return 'CAC-BUTTERWOTH'
-            elif key == 'PG':
-                return 'CAC-PENANG'
-            elif key == 'JB':
-                return 'CAC-JOHOR BAHRU'
-            elif key == 'KL2':
-                return 'CAC-KELANG'
-    return 'NON CAC'
 
-# ============================================================================
-# REGIONAL OFFICE MAPPING
-# ============================================================================
+def _sum(*vals):
+    vals = [v for v in vals if v is not None]
+    return sum(vals) if vals else None
 
-REGIOFF_MAP = {
-    'SELWP1': [3, 22, 40, 46, 53, 56, 120, 122, 129, 136, 155, 168, 169, 170, 173,
-               220, 225, 226, 232, 252, 262, 802, 818, 284, 285],
-    'SELWP2': [2, 15, 29, 41, 66, 83, 94, 96, 97, 701, 103, 118, 128, 138, 141, 151,
-               178, 195, 196, 197, 248, 821, 822],
-    'SELWP3': [18, 19, 26, 35, 36, 38, 81, 124, 125, 131, 145, 148, 157, 162, 163,
-               167, 179, 198, 230, 241, 267, 269, 270, 280, 825],
-    'SELWP4': [20, 25, 31, 43, 69, 73, 78, 92, 109, 127, 133, 135, 153, 180, 199,
-               201, 202, 203, 221, 235, 240, 250, 268, 814, 820, 279, 288, 289, 702],
-    'JOHOR': [7, 21, 28, 37, 47, 52, 59, 61, 75, 79, 87, 89, 91, 93, 102, 105, 110,
-              144, 147, 174, 176, 216, 217, 222, 224, 234, 242, 247, 286, 804, 805, 287, 290],
-    'PNGKDHPLS': [6, 10, 11, 27, 34, 42, 54, 57, 60, 68, 70, 74, 77, 86, 88, 104, 107,
-                  114, 121, 126, 150, 154, 159, 164, 171, 177, 204, 205, 206, 213, 238,
-                  253, 255, 258, 265, 266, 801, 806, 808, 817, 826, 704],
-    'PERAK': [5, 9, 23, 49, 51, 67, 71, 76, 80, 85, 95, 108, 123, 137, 146, 152, 158,
-              207, 208, 209, 210, 211, 243, 244, 245, 246, 249, 251, 256, 809],
-    'MLKNSEM': [4, 16, 17, 24, 39, 45, 63, 64, 65, 111, 156, 160, 165, 172, 212, 223,
-                231, 254, 800, 807],
-    'PAHKELTER': [8, 13, 14, 30, 48, 106, 113, 116, 117, 139, 233, 237, 239, 257, 260,
-                  261, 263, 264, 277, 827, 819, 703],
-    'SARAWAK': [32, 50, 58, 90, 130, 175, 182, 183, 184, 185, 273, 274, 275, 186, 189,
-                190, 191, 192, 193, 194, 259, 813, 281],
-    'SABAHLBN': [33, 44, 55, 62, 72, 112, 115, 140, 142, 143, 149, 161, 228, 803, 278,
-                 276, 282, 283],
-}
 
-def format_regioff(branch_code: int) -> str:
-    """Format regional office code"""
-    for region, branches in REGIOFF_MAP.items():
-        if branch_code in branches:
-            return region
-    return 'NON REGION'
+def assemble_rows(cells, fdp, gl):
+    rows = defaultdict(dict)
+    for item, d in cells.items():
+        rows[item].update(d)
+    for (item, name), v in fdp.items():
+        rows[item][name] = sas_round_k(v)
+    for item, v in gl.items():
+        rows[item]['OTHSOURCE'] = sas_round_k(v)
 
-# ============================================================================
-# NEW REGION MAPPING
-# ============================================================================
+    sub = {}                                                     # SREPORT: part subtotals
+    for item, d in rows.items():
+        s = sub.setdefault(item[:1], {})
+        for c, a in d.items():
+            s[c] = s.get(c, 0) + a
+    for part, name in (('A', 'A9.01'), ('B', 'B9.01'), ('C', 'C9.01')):
+        if part in sub:
+            rows[name] = dict(sub[part])
 
-REGNEW_MAP = {
-    'WS I': [2, 3, 22, 46, 53, 56, 120, 129, 136, 169, 170, 173, 196, 226, 232, 252,
-             262, 284, 285, 802, 812],
-    'WS II': [15, 29, 40, 41, 66, 83, 96, 97, 103, 118, 128, 141, 151, 195, 197, 248,
-              269, 701, 818, 822],
-    'WS III': [18, 19, 35, 36, 81, 124, 125, 131, 135, 145, 148, 162, 167, 180, 220,
-               241, 267, 280, 815, 816, 820],
-    'WS IV': [26, 38, 94, 122, 138, 153, 155, 157, 163, 168, 178, 179, 198, 225, 230,
-              250, 270, 279, 288, 289, 702, 811, 821, 825],
-    'WS V': [20, 25, 31, 43, 69, 73, 78, 92, 109, 127, 133, 199, 201, 202, 203, 221,
-             235, 240, 268, 814],
-    'S I': [7, 37, 52, 59, 61, 79, 87, 89, 91, 93, 102, 105, 110, 144, 147, 174, 176,
-            216, 217, 222, 234, 286, 287, 290, 804, 805],
-    'S II': [4, 16, 17, 21, 24, 28, 39, 45, 47, 63, 64, 65, 75, 111, 156, 160, 165,
-             172, 224, 231, 242, 247, 254, 800, 807],
-    'N I': [6, 10, 34, 54, 70, 74, 77, 86, 104, 107, 114, 126, 150, 159, 171, 205,
-            238, 258, 265, 266, 806, 808, 817, 704],
-    'N II': [11, 23, 27, 42, 57, 60, 68, 88, 108, 121, 154, 164, 177, 204, 206, 211,
-             243, 249, 256, 801, 824, 826],
-    'CTR': [5, 9, 49, 51, 67, 71, 76, 80, 85, 95, 123, 137, 146, 152, 158, 207, 208,
-            209, 210, 244, 245, 251, 809, 823],
-    'EST': [8, 13, 14, 30, 48, 106, 113, 116, 117, 139, 233, 237, 239, 257, 260, 261,
-            263, 264, 277, 819, 827, 703],
-    'SRW': [32, 50, 58, 90, 130, 175, 182, 183, 184, 185, 273, 274, 275, 186, 189,
-            190, 191, 192, 193, 194, 259, 281, 813],
-    'SAB': [33, 44, 55, 62, 72, 112, 115, 140, 142, 143, 149, 161, 228, 278, 276,
-            282, 283, 803],
-}
+    for d in rows.values():
+        g = d.get
+        d['FD95311RM'] = _sum(g('FD95311RM1'), g('FD95311RM2'))
+        d['FD96311FX'] = _sum(g('FD96311FX1'), g('FD96311FX2'))
+        for target, parts in DERIVED_SUMS:
+            d[target] = _sum(*[g(p) for p in parts])
+        d['TOTALV1'] = _sum(g('FD95311RM1'), g('FD96311FX1'), g('SA95312RM'), g('CA95313RM'),
+                            g('CA96313FX'), g('STD95830'), g('STD95830Q1'), g('GLD9531X'),
+                            g('NID95840'), g('IBB9X810V1'), g('DCI9X329V1'),
+                            g('IBR95820V1'), g('BAP95850'), g('OTHSOURCE'))
+        d['TOTALDP'] = _sum(g('FD95311RM'), g('FD96311FX'), g('SA95312RM'), g('CA95313RM'),
+                            g('CA96313FX'), g('STD95830'), g('STD95830Q'), g('GLD9531X'),
+                            g('NID95840'), g('IBB9X810'), g('DCI9X329'), g('IBR95820'),
+                            g('BAP95850'), g('OTHSOURCE'))
+    return rows
 
-def format_regnew(branch_code: int) -> str:
-    """Format new region code"""
-    for region, branches in REGNEW_MAP.items():
-        if branch_code in branches:
-            return region
-    return 'OFF'
 
-# ============================================================================
-# CUSTOMER TYPE MAPPING
-# ============================================================================
+def write_lcr_report(rows, templ, rep_date):
+    DLM = '\x05'                                                 # DLM='05'X
+    path = f"{PATHS['output']}lcr{rep_date['day']}.txt"
+    template = sorted(templ, key=lambda t: t['item'])            # PROC SORT BY ITEM (stable)
+    if not template:
+        print("  !! TEMPL empty - writing every item found, without descriptions")
+        template = [{'item': i, 'idesc': i} for i in sorted(rows)]
 
-CTYPE_MAP = {
-    'BP': '01', 'BC': '01',
-    'BB': '02',
-    'BI': '03',
-    'BJ': '07',
-    'BQ': '11',
-    'BM': '12',
-    'BN': '13',
-    'BG': '17',
-    'BR': '20', 'BF': '20', 'BH': '20', 'BZ': '20', 'BU': '20', 'AD': '20',
-    'BT': '20', 'BV': '20', 'BS': '20',
-    'AC': '60', 'DD': '60', 'CG': '60', 'CA': '60', 'CC': '60', 'CB': '60',
-    'CD': '60', 'CF': '60',
-    'DA': '71',
-    'DB': '72',
-    'DC': '74',
-    'EC': '76', 'EA': '76', 'EJ': '76',
-    'FA': '79',
-    'BW': '81', 'BA': '81', 'BE': '81',
-    'EB': '85', 'CE': '85', 'GA': '85',
-}
+    H1 = [''] * 56
+    for i, t in {3: 'FD (P)', 7: 'SA (Q)', 8: 'CA (R)', 12: 'SHORT TERM DEPOSIT',
+                 16: 'GOLD (U)', 20: 'RM&FX NID ISSUED **',
+                 26: 'RM&FX INTERBANK BORROWINGS (IBB) **',
+                 33: 'DUAL CURRENCY INVESTMENTS (DCI) **',
+                 41: 'RM&FX INTERBANK REPOS **', 48: 'RM&FX BAS PAYABLE **',
+                 52: 'OTHER SOURCE', 53: 'TOTAL', 54: 'TOTAL', 55: 'FD PLEDGED'}.items():
+        H1[i] = t
+    H2 = ['', '<= 30 DAYS (O1)', ' > 30 DAYS (O2)', 'TOTAL (RM) (O)=(O1+O2)',
+          '<= 30 DAYS (P1)', ' > 30 DAYS (P2)', 'TOTAL (FX) (P)=(P1+P2)', '', 'RM', 'FX',
+          '<= 30 DAYS (S1)', ' > 30 DAYS (S2)', 'TOTAL (RM) (S)=(S1+S2)',
+          '<= 30 DAYS (T1)', ' > 30 DAYS (T2)', 'TOTAL (FX) (T)=(T1+T2)', '']
+    for L in 'VWXYZ':
+        H2 += [f'<= 30 DAYS ({L}1)', f'> 30 DAYS-3 MTHS ({L}2)', f'> 3-6 MTHS ({L}3)',
+               f'> 6-9 MTHS ({L}4)', f'> 9-12 MTHS ({L}5)', f'> 1 YEAR ({L}6)', f'TOTAL ({L})']
+    H2 += ['(GL)', '(O1+P1+Q+R+S+T1+U+V+W1+X1+Y1+Z+GL)', '(O+P+Q+R+S+T+U+V+W+X+Y+Z+GL)',
+           '<= 30 DAYS (RM)', ' > 30 DAYS (RM)', '<= 30 DAYS (FX)', ' > 30 DAYS (FX)']
 
-def format_ctype(ctype_code: str) -> str:
-    """Format customer type code"""
-    return CTYPE_MAP.get(ctype_code, '  ')
+    def num(v):
+        return ('.' if v is None else f"{v:,.2f}").rjust(20)
 
-# ============================================================================
-# BRANCH REVERSE MAPPING (NAME TO CODE)
-# ============================================================================
+    with open(path, 'w') as f:
+        f.write("PUBLIC BANK BERHAD\n")
+        f.write(f"LIQUIDITY COVERAGE RATIO (LCR) AS AT {rep_date['date'].strftime('%d/%m/%y')}\n\n")
+        for H in (H1, H2):
+            f.write(' ' * 124 + ''.join(x + DLM for x in H) + '\n')
+        for t in template:
+            d = rows.get(t['item'], {})
+            if t['idesc'].upper().startswith('B)'):
+                f.write('\n')
+            f.write(t['idesc'].ljust(120)[:120] + DLM + '   ' +
+                    ''.join(num(d.get(c)) + DLM for c in COLS) + '\n')
+    print(f"  ✓ {os.path.basename(path)}: {len(template)} template rows -> {path}")
 
-BRCHRVR_MAP = {
-    'PCS': 1, 'JSS': 2, 'JRC': 3, 'MLK': 4, 'IMO': 5, 'PPG': 6, 'JBU': 7,
-    'KTN': 8, 'JYK': 9, 'ASR': 10, 'GRN': 11, 'PPH': 12, 'KBU': 13, 'TMH': 14,
-    'KPG': 15, 'NLI': 16, 'TPN': 17, 'PJN': 18, 'DUA': 19, 'TCL': 20, 'BPT': 21,
-    'SMY': 22, 'KMT': 23, 'RSH': 24, 'SAM': 25, 'SPG': 26, 'NTL': 27, 'MUA': 28,
-    'JRL': 29, 'KTU': 30, 'SKC': 31, 'WSS': 32, 'KKU': 33, 'KGR': 34, 'SSA': 35,
-    'SS2': 36, 'TSA': 37, 'JKL': 38, 'KKG': 39, 'JSB': 40, 'JIH': 41, 'BMM': 42,
-    'BTG': 43, 'TWU': 44, 'SRB': 45, 'APG': 46, 'SGM': 47, 'MTK': 48, 'JLP': 49,
-    'MRI': 50, 'SMG': 51, 'UTM': 52, 'TMI': 53, 'BBB': 54, 'LBN': 55, 'KJG': 56,
-    'SPI': 57, 'SBU': 58, 'PKL': 59, 'BAM': 60, 'KLI': 61, 'SDK': 62, 'GMS': 63,
-    'PDN': 64, 'BHU': 65, 'BDA': 66, 'CMR': 67, 'SAT': 68, 'BKI': 69, 'PSA': 70,
-    'BCG': 71, 'PPR': 72, 'SPK': 73, 'SIK': 74, 'CAH': 75, 'PRS': 76, 'PLI': 77,
-    'SJA': 78, 'MSI': 79, 'MLB': 80, 'SBH': 81, 'MCG': 82, 'JBB': 83, 'PMS': 84,
-    'SST': 85, 'CLN': 86, 'MSG': 87, 'KUM': 88, 'TPI': 89, 'BTL': 90, 'KUG': 91,
-    'KLG': 92, 'EDU': 93, 'STP': 94, 'TIN': 95, 'SGK': 96, 'HSL': 97, 'TCY': 98,
-    'XXX': 99, 'YYY': 100, 'KBR': 101, 'PRJ': 102, 'JJG': 103, 'KKL': 104, 'KTI': 105,
-    'CKI': 106, 'JLT': 107, 'BSI': 108, 'KSR': 109, 'TJJ': 110, 'AKH': 111, 'LDO': 112,
-    'TML': 113, 'BBA': 114, 'KNG': 115, 'TRI': 116, 'KKI': 117, 'TMW': 118, 'BNV': 119,
-    'PIH': 120, 'PRA': 121, 'SKN': 122, 'IGN': 123, 'S14': 124, 'KJA': 125, 'PTS': 126,
-    'TSM': 127, 'SGB': 128, 'BSR': 129, 'PDG': 130, 'TMG': 131, 'CKT': 132, 'PKG': 133,
-    'RPG': 134, 'BSY': 135, 'TCS': 136, 'JPP': 137, 'WMU': 138, 'JRT': 139, 'CPE': 140,
-    'STL': 141, 'KBD': 142, 'LDU': 143, 'KHG': 144, 'BSD': 145, 'PSG': 146, 'PNS': 147,
-    'PJO': 148, 'BFT': 149, 'LMM': 150, 'SLY': 151, 'ATR': 152, 'USJ': 153, 'BSJ': 154,
-    'TTJ': 155, 'TMR': 156, 'BPJ': 157, 'SPL': 158, 'RLU': 159, 'MTH': 160, 'DGG': 161,
-    'SEA': 162, 'JKA': 163, 'KBS': 164, 'TKA': 165, 'PGG': 166, 'BBG': 167, 'KLC': 168,
-    'CTD': 169, 'PJA': 170, 'JMR': 171, 'TMJ': 172, 'SCA': 173, 'BBP': 174, 'LBG': 175,
-    'TPG': 176, 'JRU': 177, 'MIN': 178, 'OUG': 179, 'KBG': 180, 'SRO': 181, 'JPU': 182,
-    'JCL': 183, 'JPN': 184, 'KCY': 185, 'JTZ': 186, 'BNH': 189, 'BTR': 190, 'KPT': 191,
-    'MRD': 192, 'MKH': 193, 'SRK': 194, 'BWK': 195, 'JHL': 196, 'TNM': 197, 'TDA': 198,
-    'JTH': 199, 'JSK': 200, 'PDA': 201, 'RWG': 202, 'SJM': 203, 'BTW': 204, 'SNG': 205,
-    'TBM': 206, 'BCM': 207, 'JSI': 208, 'STW': 209, 'TMM': 210, 'TPD': 211, 'JMA': 212,
-    'JKB': 213, 'JGA': 214, 'JKP': 215, 'SKI': 216, 'TMB': 217, 'ZZZ': 218, 'BC1': 219,
-    'GHS': 220, 'TSK': 221, 'TDC': 222, 'TRJ': 223, 'JAH': 224, 'TIH': 225, 'JPR': 226,
-    'KSB': 227, 'INN': 228, 'TSJ': 229, 'SSH': 230, 'BBM': 231, 'TMD': 232, 'BEN': 233,
-    'SRM': 234, 'SBM': 235, 'UYB': 236, 'KLS': 237, 'JKT': 238, 'KMY': 239, 'KAP': 240,
-    'DJA': 241, 'TKK': 242, 'KKR': 243, 'GRT': 244, 'BDR': 245, 'BGH': 246, 'BPR': 247,
-    'JTS': 248, 'TAI': 249, 'TEA': 250, 'KPR': 251, 'TMA': 252, 'JTT': 253, 'KPH': 254,
-    'SBP': 255, 'PBR': 256, 'RAU': 257, 'JTA': 258, 'SAN': 259, 'KDN': 260, 'GMG': 261,
-    'TCT': 262, 'BTA': 263, 'JBH': 264, 'JAI': 265, 'JDK': 266, 'TDI': 267, 'BBT': 268,
-    'MKA': 269, 'BPI': 270, 'LHA': 273, 'STG': 274, 'MSL': 275, 'JAS': 276, 'WSU': 277,
-    'JPI': 278, 'PTJ': 279, 'KDA': 280, 'PLT': 281, 'PTT': 282, 'PSE': 283, 'BSP': 284,
-    'BMC': 285, 'BIH': 286, 'SUA': 287, 'SPT': 288, 'TEE': 289, 'TDY': 290, 'BSL': 291,
-    'BMJ': 292, 'BSA': 293, 'KKM': 294, 'BKR': 295, 'BJL': 296,
-    'IKB': 701, 'IPJ': 702, 'IWS': 703, 'IJK': 704,
-    'H01': 800, 'H02': 801, 'H03': 802, 'H04': 803, 'H05': 804, 'H06': 805, 'H07': 806,
-    'H08': 807, 'H09': 808, 'H10': 809, 'H11': 811, 'H12': 812, 'H13': 813, 'H14': 814,
-    'H15': 815, 'H16': 816, 'H17': 817, 'H18': 818, 'H19': 819, 'H20': 820, 'H21': 821,
-    'H22': 822, 'H23': 823, 'H24': 824, 'H25': 825, 'H26': 826, 'H27': 827, 'H28': 828,
-    'H44': 844, 'H45': 845, 'H46': 846, 'H47': 847, 'H48': 848, 'H49': 849, 'H50': 850,
-    'H51': 851, 'H52': 852, 'H53': 853, 'H54': 854, 'H55': 855, 'H56': 856, 'H57': 857,
-    'H58': 858, 'H59': 859, 'H60': 860, 'H61': 861, 'H62': 862, 'H63': 863,
-    'HOE': 884,
-    'CBR': 902, 'CCC': 903, 'SCD': 904, 'SCC': 905, 'CAD': 906, 'SDC': 907, 'ICC': 908,
-    'PCC': 909, 'JCC': 910, 'KCA': 911, 'CCA': 912, 'LCA': 913, 'JCA': 914, 'PCA': 915,
-    'BCA': 916, 'KCC': 917, 'MCC': 918, 'HCC': 919, 'LCC': 920,
-    'TFC': 992, 'XPP': 993, 'XJB': 994, 'SMC': 996, 'CCP': 997, 'CPC': 998,
-}
 
-def format_brchrvr(branch_name: str) -> Optional[int]:
-    """Reverse format: branch name to code"""
-    return BRCHRVR_MAP.get(branch_name)
+# =============================================================================
+# MAIN
+# =============================================================================
+def check_paths():
+    Path(PATHS['output']).mkdir(parents=True, exist_ok=True)
+    missing = [f"{k}: {p}" for k, p in PATHS.items()
+               if k not in ('output', 'lcrm') and not os.path.isdir(p)]
+    if missing:
+        raise SystemExit("ABORT: input folder(s) missing:\n  " + "\n  ".join(missing))
 
-# ============================================================================
-# BRANCH LISTS
-# ============================================================================
 
-PRKBRH = [119, 67, 123, 5, 207, 49, 137, 208, 9, 80, 146, 158, 85, 244, 246, 809, 243, 251]
-IPRKBRH = [3119, 3067, 3123, 3005, 3207, 3049, 3137, 3208, 3009, 3080, 3146, 3158, 3085, 3244, 3246, 3809, 3243, 3251]
+def main(date_override=None):
+    print("=" * 60)
+    print("EIBDLCRM - BNM LCR Reporting (Conventional Banking)")
+    print("=" * 60)
+    if TEST_MODE:
+        print("*** TEST MODE (LCR_TEST=1): fallbacks and relaxed checks are ON ***")
+    if FX_RATES_ARE_PLACEHOLDER:
+        print("*** WARNING: FX_RATES are placeholders - DCI and gold amounts are NOT real ***")
 
-PNGBRH = [114, 60, 54, 42, 154, 204, 107, 171, 177, 164, 150, 27, 6, 121, 126, 159, 68, 205, 206, 265, 266, 253, 255, 801, 808, 817, 826, 256]
-IPNGBRH = [3114, 3060, 3054, 3042, 3154, 3204, 3107, 3171, 3177, 3164, 3150, 3027, 3006, 3121, 3126, 3159, 3068, 3205, 3206, 3265, 3266, 3253, 3255, 3801, 3808, 3817, 3826, 3256]
+    check_paths()
+    rep_date = get_report_date(date_override)
+    print(f"\nReport Date: {rep_date['date'].strftime('%d/%m/%Y')}   "
+          f"Week: {rep_date['nowk']}   Month: {rep_date['mon']}")
+    print(f"K1/K3: k1tbl{rep_date['mon']}{rep_date['nowk']} / k3tbl{rep_date['mon']}{rep_date['nowk']} (.sas7bdat)")
+    print(f"UTSAS: utms/utfx/utrp{rep_date['rptdt']}   DCI: dcid{rep_date['mon']}{rep_date['day']}")
 
-JBBRH = [174, 7, 61, 105, 79, 59, 147, 216, 110, 217, 176, 89, 37, 52, 222, 804, 805, 286, 287, 290]
-IJBBRH = [3174, 3007, 3061, 3105, 3079, 3059, 3147, 3216, 3110, 3217, 3176, 3089, 3037, 3052, 3222, 3804, 3805, 3286, 3287, 3290]
+    print("\n" + "=" * 60 + "\nLOADING INPUTS\n" + "=" * 60)
 
-KLGBRH = [20, 25, 43, 78, 81, 92, 109, 127, 133, 199, 201, 203, 221, 240, 250, 268, 135, 153, 814, 820, 293, 294]
-IKLGBRH = [3020, 3025, 3043, 3078, 3081, 3092, 3109, 3127, 3133, 3199, 3201, 3203, 3221, 3240, 3250, 3268, 3135, 3153, 3814, 3820, 3293, 3294]
+    print("\n1. WALK and TEMPL...")
+    walk_records, templ_records = read_walk_and_templ(rep_date)
 
-MLKBRH = [4, 17, 28, 111, 156, 160, 165, 172, 224, 231, 242, 247, 807]
-IMLKBRH = [3004, 3017, 3028, 3111, 3156, 3160, 3165, 3172, 3224, 3231, 3242, 3247, 3807]
+    print("\n2. KALMLIQ (K1TBL + K3TBL)...")
+    treasury_records = []
+    k1_path = find_kapiti_file('k1tbl', rep_date)
+    k3_path = find_kapiti_file('k3tbl', rep_date)
+    if require(k1_path is not None and k3_path is not None,
+               f"K1TBL/K3TBL not found in {PATHS['bnmk']}"):
+        ktbl, dist_summary = build_kalmliq(
+            Path(k1_path), Path(k3_path), rep_date['date'],
+            rep_date['year'], rep_date['month'], rep_date['day_of_month'],
+            rep_date['days_in_month'], inst=inst)
+        print(f"  KTBLALL rows: {len(ktbl):,}")
+        treasury_records = ktbl_to_records(ktbl, rep_date)
+        if len(dist_summary):
+            dist_file = f"{PATHS['output']}kalmliq_dist{rep_date['day']}.csv"
+            dist_summary.write_csv(dist_file)
+            print(f"  Distribution profile ({len(dist_summary)} rows) -> {dist_file}")
+    print(f"  Treasury records: {len(treasury_records):,}")
 
-KCGBRH = [32, 130, 184, 185, 186, 274]
-IKCGBRH = [3032, 3130, 3184, 3185, 3186, 3274]
+    print("\n3. DCI...")
+    dci_records = process_dci(rep_date)
+    print(f"  DCI records: {len(dci_records):,}")
 
-KKUBRH = [33, 140, 278, 112, 228, 161, 142, 72, 149, 282]
-IKKUBRH = [3033, 3140, 3278, 3112, 3228, 3161, 3142, 3072, 3149, 3282]
+    print("\n4. CIS equity (parquet)...")
+    cis_records = process_cis_equity(rep_date)
+    cis_dict = {}
+    for r in cis_records:
+        if r['acctno'] and r['acctno'] not in cis_dict:
+            cis_dict[r['acctno']] = r
+    print(f"  CIS equity accounts: {len(cis_dict):,}")
 
-SROBRH = [44, 50, 55, 58, 62, 90, 115, 143, 175, 183, 189, 190, 191, 192, 193, 194, 259, 273, 275, 276, 281, 283]
-ISROBRH = [3044, 3050, 3055, 3058, 3062, 3090, 3115, 3143, 3175, 3183, 3189, 3190, 3191, 3192, 3193, 3194, 3259, 3273, 3275, 3276, 3281, 3283]
+    print("\n5. UTSAS...")
+    utsas_records = process_utsas(rep_date)
+    utsas_dict = build_utsas_dict(utsas_records, cis_dict)
+    print(f"  UTSAS deals: {len(utsas_dict):,}")
 
-SPIBRH = [10, 238, 11, 57, 88, 104, 74, 704]
-ISPIBRH = [3010, 3238, 3011, 3057, 3088, 3104, 3074, 3704]
+    print("\n6. Core banking (FD/SA/CA/FCYCA)...")
+    banking_records = process_core_banking(rep_date)
+    print(f"  Banking records: {len(banking_records):,}")
 
-SRBBRH = [16, 24, 39, 45, 64, 65, 254]
-ISRBBRH = [3016, 3024, 3039, 3045, 3064, 3065, 3254]
+    print("\n7. CIS deposit info...")
+    cis_info = process_cis_info(rep_date)
+    print(f"  CIS info accounts: {len(cis_info):,}")
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
+    print("\n8. LCR_ECP...")
+    ecp_dict = process_ecp()
+    print(f"  ECP accounts: {len(ecp_dict):,}")
 
-def is_perak_branch(branch_code: int) -> bool:
-    """Check if branch is in Perak"""
-    return branch_code in PRKBRH or branch_code in IPRKBRH
+    require(bool(treasury_records), "No treasury (K1/K3) records - refusing to write a partial report")
+    require(bool(banking_records), "No banking records - refusing to write a partial report")
+    require(bool(templ_records), "TEMPL empty - cannot lay out the report")
 
-def is_penang_branch(branch_code: int) -> bool:
-    """Check if branch is in Penang"""
-    return branch_code in PNGBRH or branch_code in IPNGBRH
+    print("\n" + "=" * 60 + "\nPROCESSING\n" + "=" * 60)
 
-def is_johor_branch(branch_code: int) -> bool:
-    """Check if branch is in Johor Bahru"""
-    return branch_code in JBBRH or branch_code in IJBBRH
+    print("\nTreasury (ALLEQU)...")
+    enhanced_treasury = build_enhanced_treasury(treasury_records + dci_records, utsas_dict)
 
-def is_klang_branch(branch_code: int) -> bool:
-    """Check if branch is in Klang"""
-    return branch_code in KLGBRH or branch_code in IKLGBRH
+    def toticeq_fn():
+        """TOTEQU: equity-type treasury balance per ICGRP (BIC items 810/820/830/83X/840/850)."""
+        tot = defaultdict(float)
+        for t in enhanced_treasury:
+            if t['bic'][2:5] in ('810', '820', '830', '83X', '840', '850') and t['icgrp']:
+                tot[t['icgrp']] += t['amt']
+        return tot
 
-def is_melaka_branch(branch_code: int) -> bool:
-    """Check if branch is in Melaka"""
-    return branch_code in MLKBRH or branch_code in IMLKBRH
+    print("\nBanking enrichment...")
+    enhanced_banking = enhance_banking(banking_records, cis_info, ecp_dict, rep_date, toticeq_fn)
 
-def is_kuching_branch(branch_code: int) -> bool:
-    """Check if branch is in Kuching"""
-    return branch_code in KCGBRH or branch_code in IKCGBRH
+    print("\nInsurance split / FD step...")
+    banking_split = apply_insurance_split(enhanced_banking)
+    banking_final, fdhold_rows = apply_fd_step(banking_split)
+    print(f"  Banking after split/FD step: {len(banking_final):,} records "
+          f"({len(fdhold_rows):,} pledged FD rows)")
 
-def is_kk_branch(branch_code: int) -> bool:
-    """Check if branch is in Kota Kinabalu"""
-    return branch_code in KKUBRH or branch_code in IKKUBRH
+    print("\nGenerating LCR report...")
+    cells = build_deposit_cells(banking_final, enhanced_treasury)
+    rows = assemble_rows(cells, build_fdhold(fdhold_rows), build_gl(walk_records))
+    write_lcr_report(rows, templ_records, rep_date)
 
-def is_sro_branch(branch_code: int) -> bool:
-    """Check if branch is SRO"""
-    return branch_code in SROBRH or branch_code in ISROBRH
+    print("\n" + "=" * 60 + "\nSUMMARY (RM'000)\n" + "=" * 60)
+    by_src = defaultdict(float)
+    for r in enhanced_treasury:
+        by_src[r['src']] += r['amt']
+    for r in banking_final:
+        by_src[r['src']] += r['amt']
+    print(f"\nTotal: RM {sum(by_src.values()) / 1000:,.0f}K\n\nBy source:")
+    for s, a in sorted(by_src.items(), key=lambda x: -x[1]):
+        print(f"  {s}: RM {a / 1000:,.0f}K")
 
-def is_sp_branch(branch_code: int) -> bool:
-    """Check if branch is in Sungai Petani"""
-    return branch_code in SPIBRH or branch_code in ISPIBRH
+    print("\n" + "=" * 60 + "\n✓ EIBDLCRM Complete\n" + "=" * 60)
+    return 0
 
-def is_srb_branch(branch_code: int) -> bool:
-    """Check if branch is in Seremban"""
-    return branch_code in SRBBRH or branch_code in ISRBBRH
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="BNM LCR report (Conventional)")
+    ap.add_argument('--date', help="report date YYYY-MM-DD (default: today - 1)")
+    args = ap.parse_args()
+    try:
+        sys.exit(main(args.date))
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
