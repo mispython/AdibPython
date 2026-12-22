@@ -16,7 +16,7 @@ SAS_LENGTHS = {
     "PRODUCT": 10, "INVCURR": 3, "ALTCURR": 3, "NEWDEAL": 1, "STATUSIND": 2,
 }
 
-ACCINT_DIVISOR = 1_000_000       # DPFL ACCINT has 6 implied decimals
+ACCINT_DIVISOR = 1_000_000
 SAS_DATE_COLS  = ["TRADEDT", "STARTDT", "FIXINGDT", "MATDT"]
 
 FINAL_COLUMNS = [
@@ -122,13 +122,19 @@ with open(dpfl_file) as f:
                 row["CUSTCODE"] = int(str(c)[3:5])
         rows.append(row)
 
+# Strip leading zeros from account numbers (keep at least one digit)
+def strip_lead_zeros(col):
+    cleaned = pl.col(col).str.replace_all(" ", "").str.strip_chars("0")
+    return pl.when(cleaned == "").then(pl.lit("0")).otherwise(cleaned).alias(col)
+
 dpst = pl.DataFrame(rows).select([
     "TICKETNO", "NEWIC", "SALESID", "CUSTCODE", "INVCURRAC", "ALTCURRAC",
     "ROLLOVER", "CONVERTIND", "DEALERID", "MANAGERID", "CUSTNAME", "ACCINT"
 ])
 dpst = dpst.filter(pl.col("TICKETNO") != "").with_columns([
     pl.col("TICKETNO").str.replace_all(" ", ""),
-    pl.col("INVCURRAC").str.replace_all(" ", "").cast(pl.Utf8),
+    strip_lead_zeros("INVCURRAC"),
+    strip_lead_zeros("ALTCURRAC"),
 ])
 print(f"DPST records: {len(dpst)}")
 
@@ -210,17 +216,18 @@ if len(dcid) > 0:
     sa_df, _ = pyreadstat.read_sas7bdat(sa_file)
     fcy_df, _ = pyreadstat.read_sas7bdat(fcy_file)
 
+    # Strip leading zeros on reference ACCTNO too, so join matches
     ca = pl.from_pandas(ca_df).select(["ACCTNO", "CUSTFISS"]).with_columns([
         pl.col("CUSTFISS").cast(pl.Utf8).str.slice(0, 2).cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
+        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").str.strip_chars("0").alias("INVCURRAC2"),
     ]).select(["INVCURRAC2", "CUSTCODE2"])
     sa = pl.from_pandas(sa_df).select(["ACCTNO", "CUSTCODE"]).with_columns([
         pl.col("CUSTCODE").cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
+        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").str.strip_chars("0").alias("INVCURRAC2"),
     ]).select(["INVCURRAC2", "CUSTCODE2"])
     fcy = pl.from_pandas(fcy_df).select(["ACCTNO", "CUSTCD"]).with_columns([
         pl.col("CUSTCD").cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
+        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").str.strip_chars("0").alias("INVCURRAC2"),
     ]).select(["INVCURRAC2", "CUSTCODE2"])
     dpdata = pl.concat([sa, ca, fcy])
     print(f"Reference data records: {len(dpdata)}")
@@ -248,9 +255,6 @@ if len(dcid) > 0:
     con.close()
     print(f"Final records: {len(dcid2)}")
 
-    # -------------------------
-    # STEP 7: ACCINT -> divide by 1e6, keep 6 decimal places (float)
-    # -------------------------
     dcid2 = dcid2.with_columns(
         (pl.col("ACCINT") / ACCINT_DIVISOR).round(6).cast(pl.Float64).alias("ACCINT")
     )
@@ -259,16 +263,10 @@ if len(dcid) > 0:
         if c in dcid2.columns and dcid2.schema[c] != pl.Int32:
             dcid2 = dcid2.with_columns(pl.col(c).cast(pl.Int32).alias(c))
 
-    # -------------------------
-    # STEP 8: Reorder
-    # -------------------------
     keep = [c for c in FINAL_COLUMNS if c in dcid2.columns]
     dcid2 = dcid2.select(keep)
     print(f"Column order ({len(keep)}): {dcid2.columns}")
 
-    # -------------------------
-    # STEP 9: Save (SAS only — no Parquet)
-    # -------------------------
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(temp_dir, exist_ok=True)
 
