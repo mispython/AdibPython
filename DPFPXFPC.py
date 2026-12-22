@@ -1,413 +1,895 @@
-import polars as pl
-import pyreadstat
-import duckdb
-import datetime as dt
-import os
-import glob
-
-# -------------------------
-# CONFIG
-# -------------------------
-out_dir   = "/dwh/dci"
-temp_dir  = "/host_pq/mis/input/dci/temp"
-
-SAS_EPOCH = dt.date(1960, 1, 1)
-
-# Fixed character lengths for the SAS output dataset
-SAS_LENGTHS = {
-    "TICKETNO": 7,
-    "CUSTNAME": 26,
-    "NEWIC": 20,
-    "SALESID": 8,
-    "INVCURRAC": 11,
-    "ALTCURRAC": 11,
-    "ROLLOVER": 1,
-    "CONVERTIND": 1,
-    "DEALERID": 8,
-    "MANAGERID": 8,
-    "CUSTICKETNO": 15,
-    "BRANCH": 5,
-    "PRODUCT": 10,
-    "INVCURR": 3,
-    "ALTCURR": 3,
-    "NEWDEAL": 1,
-    "STATUSIND": 2,
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: none;
+    margin-left: 6pt;
 }
-
-# ACCINT stored as integer with 6 implied decimals (value * 1e6)
-ACCINT_SCALE = 1_000_000
-
-# Date columns -> SAS DATE (days since 1960-01-01)
-SAS_DATE_COLS = ["TRADEDT", "STARTDT", "FIXINGDT", "MATDT"]
-
-# Final column order (exact arrangement requested)
-FINAL_COLUMNS = [
-    "TICKETNO", "CUSTNAME", "NEWIC", "SALESID", "CUSTCODE",
-    "INVCURRAC", "ALTCURRAC", "ACCINT", "ROLLOVER", "CONVERTIND",
-    "DEALERID", "MANAGERID", "CUSTICKETNO", "BRANCH", "PRODUCT",
-    "INVCURR", "ALTCURR", "INVAMT", "ALTAMT", "TENOR",
-    "STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC",
-    "PREMPAID", "UNWINDCOST", "NEWDEAL",
-    "TRADEDT", "STARTDT", "FIXINGDT", "MATDT", "STATUSIND",
-]
-
-# -------------------------
-# STEP 1: Report Date (yesterday)
-# -------------------------
-reptdate  = dt.date.today() - dt.timedelta(days=1)
-RDATE     = reptdate.strftime("%d%m%y")
-REPTYEAR  = reptdate.strftime("%y")
-REPTMON   = reptdate.strftime("%m")
-REPTDAY   = reptdate.strftime("%d")
-REPTYMD   = reptdate.strftime("%y%m%d")
-REPTYMD4  = reptdate.strftime("%Y%m%d")
-
-dpfl_file = f"/host_pq/mis/input/textfile/dci/DPFL_{REPTYMD4}.txt"
-eqfl_file = f"/host_pq/mis/input/textfile/dci/EQFL_{REPTYMD4}.txt"
-ca_file   = f"/dwh/dpd_ca/ca{REPTYMD}.sas7bdat"
-sa_file   = f"/dwh/dpd_sa/sa{REPTYMD}.sas7bdat"
-fcy_file  = f"/dwh/dp_fcy/fcy{REPTYMD}.sas7bdat"
-
-print(f"Report Date: {RDATE} ({REPTDAY}-{REPTMON}-{REPTYEAR})")
-print(f"DPFL file  : {dpfl_file}")
-print(f"EQFL file  : {eqfl_file}")
-
-out_file = f"{out_dir}/dcid{REPTYEAR}{REPTMON}{REPTDAY}"
-
-# -------------------------
-# STEP 2: Verify input files exist + read header dates
-# -------------------------
-def _require(path, label):
-    if not os.path.exists(path):
-        d = os.path.dirname(path)
-        avail = sorted(glob.glob(os.path.join(d, label + "_*")))
-        msg = [f"❌ {label} file not found: {path}"]
-        if avail:
-            msg.append(f"   Found {len(avail)} matching files:")
-            msg.extend(f"     - {os.path.basename(a)}" for a in avail[-10:])
-        else:
-            msg.append(f"   No '{label}_*' files in {d}.")
-        raise SystemExit("\n".join(msg))
-
-_require(dpfl_file, "DPFL")
-_require(eqfl_file, "EQFL")
-
-with open(dpfl_file) as f:
-    hdr = f.readline()
-    DPDATE = dt.date(int(hdr[0:4]), int(hdr[5:7]), int(hdr[8:10]))
-
-with open(eqfl_file) as f:
-    hdr = f.readline()
-    EQDATE = dt.date(int(hdr[23:27]), int(hdr[21:23]), int(hdr[19:21]))
-
-print("DPDATE:", DPDATE.strftime("%d%m%y"), "EQDATE:", EQDATE.strftime("%d%m%y"))
-if DPDATE.strftime("%d%m%y") != RDATE:
-    raise SystemExit(f"❌ DPDATE {DPDATE.strftime('%d%m%y')} does not match RDATE {RDATE}")
-
-# -------------------------
-# STEP 3: Parse DPFL fixed-width -> DPST
-# -------------------------
-dp_schema = [
-    ("TICKETNO", 0, 7, "str"), ("BRANCH", 7, 12, "str"), ("CUSTNAME", 12, 38, "str"),
-    ("NEWIC", 38, 58, "str"), ("SALESID", 58, 66, "str"), ("CUSTCODE", 66, 71, "int"),
-    ("INVCURRAC", 71, 82, "str"), ("ALTCURRAC", 82, 93, "str"), ("INVCURR", 93, 96, "str"),
-    ("ALTCURR", 96, 99, "str"), ("INVAMT", 99, 112, "float"),
-    ("TRYY", 112, 116, "str"), ("TRMM", 117, 119, "str"), ("TRDD", 120, 122, "str"),
-    ("STYY", 122, 126, "str"), ("STMM", 127, 129, "str"), ("STDD", 130, 132, "str"),
-    ("FIYY", 132, 136, "str"), ("FIMM", 137, 139, "str"), ("FIDD", 140, 142, "str"),
-    ("MTYY", 142, 146, "str"), ("MTMM", 147, 149, "str"), ("MTDD", 150, 152, "str"),
-    ("TENOR", 152, 155, "int"), ("STRIKERT", 155, 168, "float"),
-    ("DCIRT", 168, 177, "float"), ("ACCINT", 177, 192, "float"),
-    ("ROLLOVER", 192, 193, "str"), ("CONVERTIND", 193, 194, "str"),
-    ("DEALERID", 194, 202, "str"), ("MANAGERID", 202, 210, "str"),
-]
-
-rows = []
-with open(dpfl_file) as f:
-    next(f)
-    for line in f:
-        if not line.strip():
-            continue
-        row = {}
-        for col, start, end, typ in dp_schema:
-            raw = line[start:end].strip()
-            if typ == "int":
-                row[col] = int(raw) if raw else None
-            elif typ == "float":
-                row[col] = float(raw) if raw else None
-            else:
-                row[col] = raw
-
-        try:
-            row["TRADEDT"]  = dt.date(int(row["TRYY"]), int(row["TRMM"]), int(row["TRDD"]))
-            row["STARTDT"]  = dt.date(int(row["STYY"]), int(row["STMM"]), int(row["STDD"]))
-            row["FIXINGDT"] = dt.date(int(row["FIYY"]), int(row["FIMM"]), int(row["FIDD"]))
-            row["MATDT"]    = dt.date(int(row["MTYY"]), int(row["MTMM"]), int(row["MTDD"]))
-        except (ValueError, TypeError):
-            row["TRADEDT"] = row["STARTDT"] = row["FIXINGDT"] = row["MATDT"] = None
-
-        if row["CUSTCODE"] is not None:
-            c = row["CUSTCODE"]
-            if 100 <= c <= 999:
-                row["CUSTCODE"] = int(str(c)[1:3])
-            elif 1000 <= c <= 9999:
-                row["CUSTCODE"] = int(str(c)[2:4])
-            elif 10000 <= c <= 99999:
-                row["CUSTCODE"] = int(str(c)[3:5])
-
-        rows.append(row)
-
-dpst = pl.DataFrame(rows).select([
-    "TICKETNO", "NEWIC", "SALESID", "CUSTCODE", "INVCURRAC", "ALTCURRAC",
-    "ROLLOVER", "CONVERTIND", "DEALERID", "MANAGERID", "CUSTNAME", "ACCINT"
-])
-dpst = dpst.filter(pl.col("TICKETNO") != "").with_columns([
-    pl.col("TICKETNO").str.replace_all(" ", ""),
-    pl.col("INVCURRAC").str.replace_all(" ", "").cast(pl.Utf8),
-])
-print(f"DPST records: {len(dpst)}")
-
-# -------------------------
-# STEP 4: Parse EQFL (pipe-delimited)
-# -------------------------
-eq_columns = [
-    "CUSTICKETNO", "TICKETNO", "BRANCH", "CUSTNAME", "DEALID", "CUSTYPE",
-    "RESIDENCE_COUNTRY", "CUSTOMER_MNEMONIC", "CUSTOMER_LOC", "CUSTOMER_TYPE",
-    "PRODUCT", "INVCURR", "ALTCURR", "INVAMT", "INVAMTRM", "ALTAMT",
-    "TRADEDTX", "STARTDTX", "FIXDTX", "MATDTX", "STOPDTX", "TENOR",
-    "STRIKERT", "SPOTRT", "DCIRT", "DCI_DAILY_INT", "DCI_INT_ACCRUED",
-    "ACCINTEQ", "MMRT", "RPTSPOTRT", "PREMREC", "PREMPAID", "PROFIT",
-    "PROFITMYR", "UNWINDCOST", "STATIND", "NEWDEAL", "TRAN_TYPE",
-]
-
-eqtn_raw = pl.read_csv(
-    eqfl_file, separator="|", has_header=False, skip_rows=1,
-    new_columns=eq_columns,
-    schema_overrides={
-        "INVAMT": pl.Float64, "INVAMTRM": pl.Float64, "ALTAMT": pl.Float64,
-        "TENOR": pl.Float64, "STRIKERT": pl.Float64, "SPOTRT": pl.Float64,
-        "DCIRT": pl.Float64, "DCI_DAILY_INT": pl.Float64,
-        "DCI_INT_ACCRUED": pl.Float64, "ACCINTEQ": pl.Float64,
-        "MMRT": pl.Float64, "RPTSPOTRT": pl.Float64, "PREMREC": pl.Float64,
-        "PREMPAID": pl.Float64, "PROFIT": pl.Float64,
-        "PROFITMYR": pl.Float64, "UNWINDCOST": pl.Float64,
-    },
-)
-
-def parse_sas_date(s):
-    if not s or str(s).strip() == "":
-        return None
-    s = str(s).strip()
-    for fmt in ("%Y-%m-%d", "%y-%m-%d"):
-        try:
-            return dt.datetime.strptime(s, fmt).date()
-        except ValueError:
-            pass
-    return None
-
-eqtn = eqtn_raw.with_columns([
-    pl.col("TRADEDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("TRADEDT"),
-    pl.col("STARTDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STARTDT"),
-    pl.col("FIXDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("FIXINGDT"),
-    pl.col("MATDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("MATDT"),
-    pl.col("STOPDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STOPDT"),
-])
-
-eqtn = eqtn.with_columns([
-    pl.col("ACCINTEQ").abs().alias("ACCINTEQ"),
-    pl.col("DCI_INT_ACCRUED").abs().alias("DCI_INT_ACCRUED"),
-    pl.col("PREMPAID").abs().alias("PREMPAID"),
-])
-
-status_map = {"New": "N ", "Outstanding": "OS", "Mature": "M",
-              "Premature": "P", "Cancelled": "C"}
-eqtn = eqtn.with_columns(
-    pl.col("STATIND").map_elements(lambda x: status_map.get((x or "").strip(), "")).alias("STATUSIND")
-)
-
-eqtn = eqtn.select([
-    "TICKETNO", "BRANCH", "PRODUCT", "INVCURR", "ALTCURR", "CUSTICKETNO",
-    "INVAMT", "ALTAMT", "TRADEDT", "STARTDT", "FIXINGDT", "MATDT", "TENOR",
-    "STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC", "PREMPAID",
-    "UNWINDCOST", "NEWDEAL", "STATUSIND", "STOPDT",
-]).with_columns(pl.col("TICKETNO").str.replace_all(" ", ""))
-
-print(f"EQTN records: {len(eqtn)}")
-
-# -------------------------
-# STEP 5: Merge
-# -------------------------
-dcid = dpst.join(eqtn, on="TICKETNO", how="inner")
-dcid = dcid.filter(pl.col("NEWDEAL").is_in(["O", "N"])).drop("STOPDT")
-print(f"DCID records after merge and filter: {len(dcid)}")
-
-# -------------------------
-# STEP 6: Join reference tables via DuckDB
-# -------------------------
-if len(dcid) > 0:
-    print("Reading reference files...")
-
-    ca_df, _ = pyreadstat.read_sas7bdat(ca_file)
-    sa_df, _ = pyreadstat.read_sas7bdat(sa_file)
-    fcy_df, _ = pyreadstat.read_sas7bdat(fcy_file)
-
-    ca = pl.from_pandas(ca_df).select(["ACCTNO", "CUSTFISS"]).with_columns([
-        pl.col("CUSTFISS").cast(pl.Utf8).str.slice(0, 2).cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
-    ]).select(["INVCURRAC2", "CUSTCODE2"])
-
-    sa = pl.from_pandas(sa_df).select(["ACCTNO", "CUSTCODE"]).with_columns([
-        pl.col("CUSTCODE").cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
-    ]).select(["INVCURRAC2", "CUSTCODE2"])
-
-    fcy = pl.from_pandas(fcy_df).select(["ACCTNO", "CUSTCD"]).with_columns([
-        pl.col("CUSTCD").cast(pl.Int64).alias("CUSTCODE2"),
-        pl.col("ACCTNO").cast(pl.Utf8).str.replace_all(" ", "").alias("INVCURRAC2"),
-    ]).select(["INVCURRAC2", "CUSTCODE2"])
-
-    dpdata = pl.concat([sa, ca, fcy])
-    print(f"Reference data records: {len(dpdata)}")
-
-    # Convert dates to SAS Int32 BEFORE DuckDB round-trip (pandas/duckdb safe)
-    def to_sas_date_int(col):
-        return pl.col(col).map_elements(
-            lambda d: (
-                (d.date() if hasattr(d, "date") else d) - SAS_EPOCH
-            ).days if d is not None and str(d) != "NaT" else None,
-            return_dtype=pl.Int32,
-        )
-
-    dcid_for_join = dcid.with_columns(
-        [to_sas_date_int(c).alias(c) for c in SAS_DATE_COLS if c in dcid.columns]
-    )
-
-    con = duckdb.connect()
-    con.register("dcid_tbl",   dcid_for_join.to_pandas())
-    con.register("dpdata_tbl", dpdata.to_pandas())
-
-    dcid2 = con.execute("""
-        SELECT
-            d.* EXCLUDE (CUSTCODE),
-            COALESCE(p.CUSTCODE2, d.CUSTCODE) AS CUSTCODE
-        FROM dcid_tbl d
-        LEFT JOIN dpdata_tbl p
-          ON d.INVCURRAC = p.INVCURRAC2
-    """).pl()
-    con.close()
-
-    print(f"Final records: {len(dcid2)}")
-
-    # -------------------------
-    # STEP 7: ACCINT -> integer with 6 implied decimals (x 1e6)
-    # -------------------------
-    dcid2 = dcid2.with_columns(
-        (pl.col("ACCINT") * ACCINT_SCALE).round(0).cast(pl.Int64).alias("ACCINT")
-    )
-
-    # Ensure SAS date cols are Int32
-    for c in SAS_DATE_COLS:
-        if c in dcid2.columns and dcid2.schema[c] != pl.Int32:
-            dcid2 = dcid2.with_columns(pl.col(c).cast(pl.Int32).alias(c))
-
-    # -------------------------
-    # STEP 8: Reorder columns (exact arrangement requested)
-    # -------------------------
-    missing = [c for c in FINAL_COLUMNS if c not in dcid2.columns]
-    extra   = [c for c in dcid2.columns if c not in FINAL_COLUMNS]
-    if missing:
-        print(f"⚠ Missing expected columns: {missing}")
-    if extra:
-        print(f"ℹ Extra columns dropped: {extra}")
-
-    keep = [c for c in FINAL_COLUMNS if c in dcid2.columns]
-    dcid2 = dcid2.select(keep)
-    print(f"Polars column order ({len(keep)} cols): {dcid2.columns}")
-
-    # Sanity check dates
-    print("Date dtypes:", {c: str(dcid2.schema[c]) for c in SAS_DATE_COLS if c in dcid2.columns})
-    print("Date sample:", dcid2.select([c for c in SAS_DATE_COLS if c in dcid2.columns]).head(3))
-
-    # -------------------------
-    # STEP 9: Save
-    # -------------------------
-    os.makedirs(out_dir, exist_ok=True)
-    os.makedirs(temp_dir, exist_ok=True)
-
-    parquet_file = f"{out_file}.parquet"
-    dcid2.write_parquet(parquet_file)
-    print(f"✓ Saved Parquet: {parquet_file}")
-
-    sas_ds = f"DCID{REPTYEAR}{REPTMON}{REPTDAY}"
-    work_ds = f"work_dcid{REPTYEAR}{REPTMON}{REPTDAY}"
-
-    # Build ATTRIB statement in FINAL_COLUMNS order -> forces SAS PDV order
-    attrib_parts = []
-    for c in dcid2.columns:
-        if c in SAS_LENGTHS:
-            attrib_parts.append(f"{c} LENGTH=${SAS_LENGTHS[c]}")
-        elif c == "ACCINT":
-            attrib_parts.append(f"{c} FORMAT=12.0")
-        elif c in SAS_DATE_COLS:
-            # Keep raw SAS date number visible (no DATE9.)
-            attrib_parts.append(f"{c} FORMAT=BEST12.")
-        else:
-            attrib_parts.append(f"{c} FORMAT=BEST12.")
-    attrib_stmt = "    ATTRIB\n        " + "\n        ".join(attrib_parts) + ";"
-
-    try:
-        import saspy
-
-        print("Connecting to SAS...")
-        sas = saspy.SASsession()
-
-        print("Uploading data to SAS...")
-        sas.df2sd(dcid2.to_pandas(), work_ds)
-
-        # ATTRIB first -> forces PDV order; SET afterwards fills values
-        result = sas.submit(f"""
-            LIBNAME DCI '{out_dir}';
-            DATA DCI.{sas_ds};
-                {attrib_stmt}
-                SET {work_ds};
-            RUN;
-        """)
-        log = str(result.get('LOG', ''))
-        if "ERROR" in log.upper():
-            print("⚠ DCI LOG:", log)
-        else:
-            print(f"✓ Saved: DCI.{sas_ds}")
-
-        result = sas.submit(f"""
-            LIBNAME TEMP '{temp_dir}';
-            DATA TEMP.{sas_ds};
-                {attrib_stmt}
-                SET {work_ds};
-            RUN;
-        """)
-        log = str(result.get('LOG', ''))
-        if "ERROR" in log.upper():
-            print("⚠ TEMP LOG:", log)
-        else:
-            print(f"✓ Saved: TEMP.{sas_ds}")
-
-        # Verify column order + types from SAS
-        verify = sas.submit(f"""
-            PROC CONTENTS DATA=DCI.{sas_ds} ORDER=VARNUM;
-            RUN;
-        """)
-        print("\n--- SAS PROC CONTENTS (ORDER=VARNUM) ---")
-        print(verify.get('LST', ''))
-
-        sas.endsas()
-        print("SAS session closed.")
-
-    except ImportError:
-        print("⚠ saspy not available. Only Parquet file created.")
-    except Exception as e:
-        print(f"⚠ Error saving SAS file: {e}")
-
-    print("\n✅ Processing completed successfully!")
-    print(f"Output: {parquet_file}")
-else:
-    print("\n⚠ No data to process!")
+.indexprocname {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.indextitle {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: bold;
+}
+.layoutcontainer > col, .layoutcontainer > colgroup > col, .layoutcontainer > colgroup, .layoutcontainer > tr, .layoutcontainer > * > tr, .layoutcontainer > thead, .layoutcontainer > tbody, .layoutcontainer > tfoot, .layoutregion > col, .layoutregion > colgroup > col, .layoutregion > colgroup, .layoutregion > tr, .layoutregion > * > tr, .layoutregion > thead, .layoutregion > tbody, .layoutregion > tfoot { border: none; }
+.layoutcontainer, .layoutregion {
+    border: none;
+    border-spacing: 30px;
+    }
+.linecontent {
+    background-color: #ffffff;
+    border-color: #c1c1c1;
+    border-width: 0 1px 1px 0;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.list {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: disc;
+    text-align: left;
+}
+.list10 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: square;
+    text-align: left;
+}
+.list2 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: circle;
+    text-align: left;
+}
+.list3, .list4, .list5, .list6, .list7, .list8, .list9 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: square;
+    text-align: left;
+}
+.listitem {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: disc;
+    text-align: left;
+}
+.listitem10 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: square;
+    text-align: left;
+}
+.listitem2 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: circle;
+    text-align: left;
+}
+.listitem3, .listitem4, .listitem5, .listitem6, .listitem7, .listitem8, .listitem9 {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: square;
+    text-align: left;
+}
+.note {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.notebanner {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.notecontent {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.notecontentfixed {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: 'Courier New', Courier;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.output > colgroup {
+    border-left: 1px #c1c1c1;
+    border-right: 1px #c1c1c1;
+}
+.output > tbody, .output > thead, .output > tfoot {
+    border-top: 1px #c1c1c1;
+    border-bottom: 1px #c1c1c1;
+}
+.output { border: hidden; }
+.output {
+    background-color: #fafbfe;
+    border-color: #c1c1c1;
+    border-width: 1px;
+    border-collapse: separate;
+    border-spacing: 1px;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    }
+.pageno {
+    background-color: #fafbfe;
+    border-spacing: 0;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+    text-align: right;
+    vertical-align: top;
+}
+.pages {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: decimal;
+    margin-left: 8px;
+    margin-right: 8px;
+}
+.pagesdate {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    width: 100%;
+}
+.pagesitem {
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    list-style-type: none;
+    margin-left: 6pt;
+}
+.pagesproclabel, .pagesprocname {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.pagestitle {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: bold;
+}
+.paragraph {
+    background-color: #fafbfe;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    text-align: left;
+}
+.parskip > col, .parskip > colgroup > col, .parskip > colgroup, .parskip > tr, .parskip > * > tr, .parskip > thead, .parskip > tbody, .parskip > tfoot { border: none; }
+.parskip {
+    border: none;
+    border-spacing: 0;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+    }
+.prepage {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    text-align: left;
+}
+.proctitle {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.proctitlefixed {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: 'Courier New', Courier, monospace;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowfooter {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowfooteremphasis {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: normal;
+}
+.rowfooteremphasisfixed {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: 'Courier New', Courier, monospace;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: normal;
+}
+.rowfooterempty {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowfooterfixed {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: 'Courier New', Courier;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.rowfooterstrong {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowfooterstrongfixed {
+    background-color: #edf2f9;
+    color: #000000;
+    font-family: 'Courier New', Courier, monospace;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowheader {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowheaderemphasis {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: normal;
+}
+.rowheaderemphasisfixed {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: 'Courier New', Courier, monospace;
+    font-size:  normal;
+    font-style: italic;
+    font-weight: normal;
+}
+.rowheaderempty {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowheaderfixed {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: 'Courier New', Courier;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.rowheaderstrong {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.rowheaderstrongfixed {
+    background-color: #edf2f9;
+    border-color: #b0b7bb;
+    border-width: 0 1px 1px 0;
+    color: #112277;
+    font-family: 'Courier New', Courier, monospace;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.systemfooter, .systemfooter10, .systemfooter2, .systemfooter3, .systemfooter4, .systemfooter5, .systemfooter6, .systemfooter7, .systemfooter8, .systemfooter9 {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.systemtitle, .systemtitle10, .systemtitle2, .systemtitle3, .systemtitle4, .systemtitle5, .systemtitle6, .systemtitle7, .systemtitle8, .systemtitle9 {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size: small;
+    font-style: normal;
+    font-weight: bold;
+}
+.systitleandfootercontainer > col, .systitleandfootercontainer > colgroup > col, .systitleandfootercontainer > colgroup, .systitleandfootercontainer > tr, .systitleandfootercontainer > * > tr, .systitleandfootercontainer > thead, .systitleandfootercontainer > tbody, .systitleandfootercontainer > tfoot { border: none; }
+.systitleandfootercontainer {
+    background-color: #fafbfe;
+    border: none;
+    border-spacing: 1px;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    width: 100%;
+}
+.table > col, .table > colgroup > col {
+    border-left: 1px #c1c1c1;
+    border-right: 0 #c1c1c1;
+}
+.table > tr, .table > * > tr {
+    border-top: 1px #c1c1c1;
+    border-bottom: 0 #c1c1c1;
+}
+.table { border: hidden; }
+.table {
+    border-color: #c1c1c1;
+    border-width: 1px 0 0 1px;
+    border-collapse: separate;
+    border-spacing: 0;
+    }
+.titleandnotecontainer > col, .titleandnotecontainer > colgroup > col, .titleandnotecontainer > colgroup, .titleandnotecontainer > tr, .titleandnotecontainer > * > tr, .titleandnotecontainer > thead, .titleandnotecontainer > tbody, .titleandnotecontainer > tfoot { border: none; }
+.titleandnotecontainer {
+    background-color: #fafbfe;
+    border: none;
+    border-spacing: 1px;
+    color: #000000;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    width: 100%;
+}
+.titlesandfooters {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.usertext {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+    text-align: left;
+}
+.warnbanner {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: bold;
+}
+.warncontent {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: Arial, 'Albany AMT', Helvetica, Helv;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+.warncontentfixed {
+    background-color: #fafbfe;
+    color: #112277;
+    font-family: 'Courier New', Courier;
+    font-size:  normal;
+    font-style: normal;
+    font-weight: normal;
+}
+/*]]>*/
+</style>
+</head>
+<body class="l body">
+<div style="padding-bottom: 8px; padding-top: 1px">
+<div id="IDX" class="systitleandfootercontainer" style="border-spacing: 1px">
+<p><span class="c systemtitle">The SAS System</span> </p>
+</div>
+<div class="proc_title_group">
+<p class="c proctitle">The CONTENTS Procedure</p>
+</div>
+<div style="padding-bottom: 8px; padding-top: 1px">
+<div style="padding-bottom: 8px; padding-top: 1px">
+<table class="table" style="border-spacing: 0" aria-label="Attributes">
+<caption aria-label="Attributes"></caption>
+<colgroup><col/><col/><col/><col/></colgroup>
+<tbody>
+<tr>
+<th class="rowheader" scope="row">Data Set Name</th>
+<td class="data">DCI.DCID261221</td>
+<th class="rowheader" scope="row">Observations</th>
+<td class="data">141</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Member Type</th>
+<td class="data">DATA</td>
+<th class="rowheader" scope="row">Variables</th>
+<td class="data">33</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Engine</th>
+<td class="data">V9</td>
+<th class="rowheader" scope="row">Indexes</th>
+<td class="data">0</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Created</th>
+<td class="data">12/22/2026 11:12:58</td>
+<th class="rowheader" scope="row">Observation Length</th>
+<td class="data">272</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Last Modified</th>
+<td class="data">12/22/2026 11:12:58</td>
+<th class="rowheader" scope="row">Deleted Observations</th>
+<td class="data">0</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Protection</th>
+<td class="data">&#160;</td>
+<th class="rowheader" scope="row">Compressed</th>
+<td class="data">NO</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Data Set Type</th>
+<td class="data">&#160;</td>
+<th class="rowheader" scope="row">Sorted</th>
+<td class="data">NO</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Label</th>
+<td class="data">&#160;</td>
+<th class="rowheader" scope="row">&#160;</th>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Data Representation</th>
+<td class="data">SOLARIS_X86_64, LINUX_X86_64, ALPHA_TRU64, LINUX_IA64</td>
+<th class="rowheader" scope="row">&#160;</th>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Encoding</th>
+<td class="data">latin1  Western (ISO)</td>
+<th class="rowheader" scope="row">&#160;</th>
+<td class="data">&#160;</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="IDX1" style="padding-bottom: 8px; padding-top: 1px">
+<table class="table" style="border-spacing: 0" aria-label="Engine/Host Information">
+<caption aria-label="Engine/Host Information"></caption>
+<colgroup><col/><col/></colgroup>
+<thead>
+<tr>
+<th class="c b header" colspan="2" scope="colgroup">Engine/Host Dependent Information</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th class="rowheader" scope="row">Data Set Page Size</th>
+<td class="data">65536</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Number of Data Set Pages</th>
+<td class="data">1</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">First Data Page</th>
+<td class="data">1</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Max Obs per Page</th>
+<td class="data">240</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Obs in First Data Page</th>
+<td class="data">141</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Number of Data Set Repairs</th>
+<td class="data">0</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Filename</th>
+<td class="data">/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIBDDCIA/dcid261221.sas7bdat</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Release Created</th>
+<td class="data">9.0401M9</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Host Created</th>
+<td class="data">Linux</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Inode Number</th>
+<td class="data">5368837798</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Access Permission</th>
+<td class="data">rw-rw-r--</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">Owner Name</th>
+<td class="data">sas_edw_dev</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">File Size</th>
+<td class="data">128KB</td>
+</tr>
+<tr>
+<th class="rowheader" scope="row">File Size (bytes)</th>
+<td class="data">131072</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="IDX2" style="padding-bottom: 8px; padding-top: 1px">
+<table class="table" style="border-spacing: 0" aria-label="Varnum">
+<caption aria-label="Varnum"></caption>
+<colgroup><col/></colgroup><colgroup><col/><col/><col/><col/></colgroup>
+<thead>
+<tr>
+<th class="c b header" colspan="5" scope="colgroup">Variables in Creation Order</th>
+</tr>
+<tr>
+<th class="r b header" scope="col">#</th>
+<th class="b header" scope="col">Variable</th>
+<th class="b header" scope="col">Type</th>
+<th class="r b header" scope="col">Len</th>
+<th class="b header" scope="col">Format</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th class="r rowheader" scope="row">1</th>
+<td class="data">TICKETNO</td>
+<td class="data">Char</td>
+<td class="r data">7</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">2</th>
+<td class="data">CUSTNAME</td>
+<td class="data">Char</td>
+<td class="r data">26</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">3</th>
+<td class="data">NEWIC</td>
+<td class="data">Char</td>
+<td class="r data">20</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">4</th>
+<td class="data">SALESID</td>
+<td class="data">Char</td>
+<td class="r data">8</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">5</th>
+<td class="data">CUSTCODE</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">6</th>
+<td class="data">INVCURRAC</td>
+<td class="data">Char</td>
+<td class="r data">11</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">7</th>
+<td class="data">ALTCURRAC</td>
+<td class="data">Char</td>
+<td class="r data">11</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">8</th>
+<td class="data">ACCINT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">9</th>
+<td class="data">ROLLOVER</td>
+<td class="data">Char</td>
+<td class="r data">1</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">10</th>
+<td class="data">CONVERTIND</td>
+<td class="data">Char</td>
+<td class="r data">1</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">11</th>
+<td class="data">DEALERID</td>
+<td class="data">Char</td>
+<td class="r data">8</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">12</th>
+<td class="data">MANAGERID</td>
+<td class="data">Char</td>
+<td class="r data">8</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">13</th>
+<td class="data">CUSTICKETNO</td>
+<td class="data">Char</td>
+<td class="r data">15</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">14</th>
+<td class="data">BRANCH</td>
+<td class="data">Char</td>
+<td class="r data">5</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">15</th>
+<td class="data">PRODUCT</td>
+<td class="data">Char</td>
+<td class="r data">10</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">16</th>
+<td class="data">INVCURR</td>
+<td class="data">Char</td>
+<td class="r data">3</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">17</th>
+<td class="data">ALTCURR</td>
+<td class="data">Char</td>
+<td class="r data">3</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">18</th>
+<td class="data">INVAMT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">19</th>
+<td class="data">ALTAMT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">20</th>
+<td class="data">TENOR</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">21</th>
+<td class="data">STRIKERT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">22</th>
+<td class="data">SPOTRT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">23</th>
+<td class="data">DCIRT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">24</th>
+<td class="data">MMRT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">25</th>
+<td class="data">PREMREC</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">26</th>
+<td class="data">PREMPAID</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">27</th>
+<td class="data">UNWINDCOST</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">28</th>
+<td class="data">NEWDEAL</td>
+<td class="data">Char</td>
+<td class="r data">1</td>
+<td class="data">&#160;</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">29</th>
+<td class="data">TRADEDT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">30</th>
+<td class="data">STARTDT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">31</th>
+<td class="data">FIXINGDT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">32</th>
+<td class="data">MATDT</td>
+<td class="data">Num</td>
+<td class="r data">8</td>
+<td class="data">BEST12.</td>
+</tr>
+<tr>
+<th class="r rowheader" scope="row">33</th>
+<td class="data">STATUSIND</td>
+<td class="data">Char</td>
+<td class="r data">2</td>
+<td class="data">&#160;</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+</body>
+</html>
