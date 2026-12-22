@@ -1,157 +1,366 @@
-==============================================================================
-  EIBDDCIA — parse_sas_date / SchemaError diagnostic
-==============================================================================
-  EQFL_FILE   = /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDDCIA/EQFL_20261222.txt
-  PROD_SCRIPT = /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBDDCIA_new.py
-  EQFL exists = True
-  SCRIPT exists = True
+import polars as pl
+import pyreadstat
+import duckdb
+import datetime as dt
+import os
+import glob
 
-==============================================================================
-  1. parse_sas_date — SOURCE FROM .py FILE
-==============================================================================
-  Reading /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBDDCIA_new.py (366 lines)
-  Found at line 186:
-  --------------------------------------------------------------------------
-   186| def parse_sas_date(s):
-   187|     if not s or str(s).strip() == "":
-   188|         return None
-   189|     s = str(s).strip()
-   190|     for fmt in ("%Y-%m-%d", "%y-%m-%d"):
-   191|         try:
-   192|             return dt.datetime.strptime(s, fmt).date()
-   193|         except ValueError:
-   194|             pass
-   195|     return None
-   196| 
-   197| eqtn = eqtn_raw.with_columns([
-   198|     pl.col("TRADEDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("TRADEDT"),
-   199|     pl.col("STARTDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STARTDT"),
-   200|     pl.col("FIXDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("FIXINGDT"),
-   201|     pl.col("MATDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("MATDT"),
-   202|     pl.col("STOPDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STOPDT"),
-   203| ])
-   204| eqtn = eqtn.with_columns([
-   205|     pl.col("ACCINTEQ").abs().alias("ACCINTEQ"),
-   206|     pl.col("DCI_INT_ACCRUED").abs().alias("DCI_INT_ACCRUED"),
-   207|     pl.col("PREMPAID").abs().alias("PREMPAID"),
-   208| ])
-   209| status_map = {"New": "N ", "Outstanding": "OS", "Mature": "M",
-   210|               "Premature": "P", "Cancelled": "C"}
-   211| eqtn = eqtn.with_columns(
-   212|     pl.col("STATIND").map_elements(lambda x: status_map.get((x or "").strip(), "")).alias("STATUSIND")
-   213| )
-   214| eqtn = eqtn.select([
-   215|     "TICKETNO", "BRANCH", "PRODUCT", "INVCURR", "ALTCURR", "CUSTICKETNO",
-   216|     "INVAMT", "ALTAMT", "TRADEDT", "STARTDT", "FIXINGDT", "MATDT", "TENOR",
-   217|     "STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC", "PREMPAID",
-   218|     "UNWINDCOST", "NEWDEAL", "STATUSIND", "STOPDT",
-   219| ]).with_columns(pl.col("TICKETNO").str.replace_all(" ", ""))
-   220| print(f"EQTN records: {len(eqtn)}")
-   221| 
-  --------------------------------------------------------------------------
+# -------------------------
+# CONFIG
+# -------------------------
+out_dir   = "/dwh/dci"
+temp_dir  = "/host_pq/mis/input/dci/temp"
+SAS_EPOCH = dt.date(1960, 1, 1)
 
-==============================================================================
-  2. LINES 185–215 OF THE SCRIPT (eqtn_raw.with_columns block)
-==============================================================================
-   185| 
-   186| def parse_sas_date(s):
-   187|     if not s or str(s).strip() == "":
-   188|         return None
-   189|     s = str(s).strip()
-   190|     for fmt in ("%Y-%m-%d", "%y-%m-%d"):
-   191|         try:
-   192|             return dt.datetime.strptime(s, fmt).date()
-   193|         except ValueError:
-   194|             pass
-   195|     return None
-   196| 
-   197| eqtn = eqtn_raw.with_columns([
-   198|     pl.col("TRADEDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("TRADEDT"),
-   199|     pl.col("STARTDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STARTDT"),
-   200|     pl.col("FIXDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("FIXINGDT"),
-   201|     pl.col("MATDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("MATDT"),
-   202|     pl.col("STOPDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STOPDT"),
-   203| ])
-   204| eqtn = eqtn.with_columns([
-   205|     pl.col("ACCINTEQ").abs().alias("ACCINTEQ"),
-   206|     pl.col("DCI_INT_ACCRUED").abs().alias("DCI_INT_ACCRUED"),
-   207|     pl.col("PREMPAID").abs().alias("PREMPAID"),
-   208| ])
-   209| status_map = {"New": "N ", "Outstanding": "OS", "Mature": "M",
-   210|               "Premature": "P", "Cancelled": "C"}
-   211| eqtn = eqtn.with_columns(
-   212|     pl.col("STATIND").map_elements(lambda x: status_map.get((x or "").strip(), "")).alias("STATUSIND")
-   213| )
-   214| eqtn = eqtn.select([
-   215|     "TICKETNO", "BRANCH", "PRODUCT", "INVCURR", "ALTCURR", "CUSTICKETNO",
+# Character lengths â€” matched to PROD.
+# INVCURRAC/ALTCURRAC are NUMERIC in PROD (NUM 8 8) â†’ NOT in this dict.
+SAS_LENGTHS = {
+    "TICKETNO": 7, "CUSTNAME": 26, "NEWIC": 20, "SALESID": 8,
+    "ROLLOVER": 1, "CONVERTIND": 1,
+    "DEALERID": 8, "MANAGERID": 8, "CUSTICKETNO": 13, "BRANCH": 3,
+    "PRODUCT": 3, "INVCURR": 3, "ALTCURR": 3, "NEWDEAL": 1, "STATUSIND": 2,
+}
 
-==============================================================================
-  3. EQFL DATE COLUMNS — FORMAT CHECK
-==============================================================================
-  Reading EQFL: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDDCIA/EQFL_20261222.txt
-  rows=264   cols=38
+ACCINT_DIVISOR = 1_000_000
+SAS_DATE_COLS  = ["TRADEDT", "STARTDT", "FIXINGDT", "MATDT"]
 
-  TRADEDTX:
-    total=264  blank=0  full(%Y-%m-%d)=264  short(%y-%m-%d ONLY)=0  other=0
+FINAL_COLUMNS = [
+    "TICKETNO", "CUSTNAME", "NEWIC", "SALESID", "CUSTCODE",
+    "INVCURRAC", "ALTCURRAC", "ACCINT", "ROLLOVER", "CONVERTIND",
+    "DEALERID", "MANAGERID", "CUSTICKETNO", "BRANCH", "PRODUCT",
+    "INVCURR", "ALTCURR", "INVAMT", "ALTAMT", "TENOR",
+    "STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC",
+    "PREMPAID", "UNWINDCOST", "NEWDEAL",
+    "TRADEDT", "STARTDT", "FIXINGDT", "MATDT", "STATUSIND",
+]
 
-  STARTDTX:
-    total=264  blank=0  full(%Y-%m-%d)=264  short(%y-%m-%d ONLY)=0  other=0
+# -------------------------
+# STEP 1: Report Date
+# -------------------------
+reptdate  = dt.date.today() - dt.timedelta(days=1)
+RDATE     = reptdate.strftime("%d%m%y")
+REPTYEAR  = reptdate.strftime("%y")
+REPTMON   = reptdate.strftime("%m")
+REPTDAY   = reptdate.strftime("%d")
+REPTYMD   = reptdate.strftime("%y%m%d")
+REPTYMD4  = reptdate.strftime("%Y%m%d")
 
-  FIXDTX:
-    total=264  blank=0  full(%Y-%m-%d)=264  short(%y-%m-%d ONLY)=0  other=0
+dpfl_file = f"/host_pq/mis/input/textfile/dci/DPFL_{REPTYMD4}.txt"
+eqfl_file = f"/host_pq/mis/input/textfile/dci/EQFL_{REPTYMD4}.txt"
+ca_file   = f"/dwh/dpd_ca/ca{REPTYMD}.sas7bdat"
+sa_file   = f"/dwh/dpd_sa/sa{REPTYMD}.sas7bdat"
+fcy_file  = f"/dwh/dp_fcy/fcy{REPTYMD}.sas7bdat"
 
-  MATDTX:
-    total=264  blank=0  full(%Y-%m-%d)=264  short(%y-%m-%d ONLY)=0  other=0
+print(f"Report Date: {RDATE} ({REPTDAY}-{REPTMON}-{REPTYEAR})")
+sas_ds  = f"DCID{REPTYEAR}{REPTMON}{REPTDAY}"
+work_ds = f"work_dcid{REPTYEAR}{REPTMON}{REPTDAY}"
 
-  STOPDTX:
-    total=264  blank=264  full(%Y-%m-%d)=0  short(%y-%m-%d ONLY)=0  other=0
+# -------------------------
+# STEP 2: Verify files + header dates
+# -------------------------
+def _require(path, label):
+    if not os.path.exists(path):
+        d = os.path.dirname(path)
+        avail = sorted(glob.glob(os.path.join(d, label + "_*")))
+        msg = [f"âŒ {label} file not found: {path}"]
+        if avail:
+            msg.append(f"   Found {len(avail)} matching files:")
+            msg.extend(f"     - {os.path.basename(a)}" for a in avail[-10:])
+        else:
+            msg.append(f"   No '{label}_*' files in {d}.")
+        raise SystemExit("\n".join(msg))
 
-==============================================================================
-  4. TEST parse_sas_date ON EVERY EQFL VALUE
-==============================================================================
-  ✅ loaded parse_sas_date from source (274 chars)
+_require(dpfl_file, "DPFL")
+_require(eqfl_file, "EQFL")
 
-  TRADEDTX:
-    values not None that are NOT a date: 0
+with open(dpfl_file) as f:
+    hdr = f.readline()
+    DPDATE = dt.date(int(hdr[0:4]), int(hdr[5:7]), int(hdr[8:10]))
+with open(eqfl_file) as f:
+    hdr = f.readline()
+    EQDATE = dt.date(int(hdr[23:27]), int(hdr[21:23]), int(hdr[19:21]))
 
-  STARTDTX:
-    values not None that are NOT a date: 0
+print("DPDATE:", DPDATE.strftime("%d%m%y"), "EQDATE:", EQDATE.strftime("%d%m%y"))
+if DPDATE.strftime("%d%m%y") != RDATE:
+    raise SystemExit(f"âŒ DPDATE {DPDATE.strftime('%d%m%y')} does not match RDATE {RDATE}")
 
-  FIXDTX:
-    values not None that are NOT a date: 0
+# -------------------------
+# STEP 3: Parse DPFL â†’ DPST
+# -------------------------
+dp_schema = [
+    ("TICKETNO", 0, 7, "str"), ("BRANCH", 7, 12, "str"), ("CUSTNAME", 12, 38, "str"),
+    ("NEWIC", 38, 58, "str"), ("SALESID", 58, 66, "str"), ("CUSTCODE", 66, 71, "int"),
+    ("INVCURRAC", 71, 82, "str"), ("ALTCURRAC", 82, 93, "str"), ("INVCURR", 93, 96, "str"),
+    ("ALTCURR", 96, 99, "str"), ("INVAMT", 99, 112, "float"),
+    ("TRYY", 112, 116, "str"), ("TRMM", 117, 119, "str"), ("TRDD", 120, 122, "str"),
+    ("STYY", 122, 126, "str"), ("STMM", 127, 129, "str"), ("STDD", 130, 132, "str"),
+    ("FIYY", 132, 136, "str"), ("FIMM", 137, 139, "str"), ("FIDD", 140, 142, "str"),
+    ("MTYY", 142, 146, "str"), ("MTMM", 147, 149, "str"), ("MTDD", 150, 152, "str"),
+    ("TENOR", 152, 155, "int"), ("STRIKERT", 155, 168, "float"),
+    ("DCIRT", 168, 177, "float"), ("ACCINT", 177, 192, "float"),
+    ("ROLLOVER", 192, 193, "str"), ("CONVERTIND", 193, 194, "str"),
+    ("DEALERID", 194, 202, "str"), ("MANAGERID", 202, 210, "str"),
+]
 
-  MATDTX:
-    values not None that are NOT a date: 0
+rows = []
+with open(dpfl_file) as f:
+    next(f)
+    for line in f:
+        if not line.strip():
+            continue
+        row = {}
+        for col, start, end, typ in dp_schema:
+            raw = line[start:end].strip()
+            if typ == "int":
+                row[col] = int(raw) if raw else None
+            elif typ == "float":
+                row[col] = float(raw) if raw else None
+            else:
+                row[col] = raw
+        try:
+            row["TRADEDT"]  = dt.date(int(row["TRYY"]), int(row["TRMM"]), int(row["TRDD"]))
+            row["STARTDT"]  = dt.date(int(row["STYY"]), int(row["STMM"]), int(row["STDD"]))
+            row["FIXINGDT"] = dt.date(int(row["FIYY"]), int(row["FIMM"]), int(row["FIDD"]))
+            row["MATDT"]    = dt.date(int(row["MTYY"]), int(row["MTMM"]), int(row["MTDD"]))
+        except (ValueError, TypeError):
+            row["TRADEDT"] = row["STARTDT"] = row["FIXINGDT"] = row["MATDT"] = None
+        if row["CUSTCODE"] is not None:
+            c = row["CUSTCODE"]
+            if 100 <= c <= 999:
+                row["CUSTCODE"] = int(str(c)[1:3])
+            elif 1000 <= c <= 9999:
+                row["CUSTCODE"] = int(str(c)[2:4])
+            elif 10000 <= c <= 99999:
+                row["CUSTCODE"] = int(str(c)[3:5])
+        rows.append(row)
 
-  STOPDTX:
-    values not None that are NOT a date: 0
+def strip_lead_zeros_num(col):
+    """Strip spaces + LEADING zeros only, cast Int64."""
+    cleaned = pl.col(col).str.replace_all(" ", "").str.replace(r"^0+", "")
+    return (
+        pl.when(cleaned == "")
+          .then(pl.lit("0"))
+          .otherwise(cleaned)
+          .cast(pl.Int64)
+          .alias(col)
+    )
 
-==============================================================================
-  5. REPLICATE THE FAILING with_columns
-==============================================================================
-  TRADEDTX with_columns: ✅ OK
-  STARTDTX with_columns: ✅ OK
-  FIXDTX with_columns: ✅ OK
-  MATDTX with_columns: ✅ OK
-  STOPDTX with_columns: ✅ OK
+dpst = pl.DataFrame(rows).select([
+    "TICKETNO", "NEWIC", "SALESID", "CUSTCODE", "INVCURRAC", "ALTCURRAC",
+    "ROLLOVER", "CONVERTIND", "DEALERID", "MANAGERID", "CUSTNAME", "ACCINT"
+])
+dpst = dpst.filter(pl.col("TICKETNO") != "").with_columns([
+    pl.col("TICKETNO").str.replace_all(" ", ""),
+    strip_lead_zeros_num("INVCURRAC"),
+    strip_lead_zeros_num("ALTCURRAC"),
+])
+print(f"DPST records: {len(dpst)}")
 
-==============================================================================
-  6. WHAT TO LOOK FOR
-==============================================================================
+# -------------------------
+# STEP 4: Parse EQFL
+# -------------------------
+eq_columns = [
+    "CUSTICKETNO", "TICKETNO", "BRANCH", "CUSTNAME", "DEALID", "CUSTYPE",
+    "RESIDENCE_COUNTRY", "CUSTOMER_MNEMONIC", "CUSTOMER_LOC", "CUSTOMER_TYPE",
+    "PRODUCT", "INVCURR", "ALTCURR", "INVAMT", "INVAMTRM", "ALTAMT",
+    "TRADEDTX", "STARTDTX", "FIXDTX", "MATDTX", "STOPDTX", "TENOR",
+    "STRIKERT", "SPOTRT", "DCIRT", "DCI_DAILY_INT", "DCI_INT_ACCRUED",
+    "ACCINTEQ", "MMRT", "RPTSPOTRT", "PREMREC", "PREMPAID", "PROFIT",
+    "PROFITMYR", "UNWINDCOST", "STATIND", "NEWDEAL", "TRAN_TYPE",
+]
 
-  Look at sections 1, 2, 3, 4:
+eqtn_raw = pl.read_csv(
+    eqfl_file, separator="|", has_header=False, skip_rows=1,
+    new_columns=eq_columns,
+    schema_overrides={
+        "INVAMT": pl.Float64, "INVAMTRM": pl.Float64, "ALTAMT": pl.Float64,
+        "TENOR": pl.Float64, "STRIKERT": pl.Float64, "SPOTRT": pl.Float64,
+        "DCIRT": pl.Float64, "DCI_DAILY_INT": pl.Float64,
+        "DCI_INT_ACCRUED": pl.Float64, "ACCINTEQ": pl.Float64,
+        "MMRT": pl.Float64, "RPTSPOTRT": pl.Float64, "PREMREC": pl.Float64,
+        "PREMPAID": pl.Float64, "PROFIT": pl.Float64,
+        "PROFITMYR": pl.Float64, "UNWINDCOST": pl.Float64,
+    },
+)
 
-  • Section 1 — does parse_sas_date have `return s` or `return str(s)` at the
-    end? If yes → that is the bug. Change to `return None`.
+def parse_sas_date(s):
+    if not s or str(s).strip() == "":
+        return None
+    s = str(s).strip()
+    for fmt in ("%Y-%m-%d", "%y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    return None
 
-  • Section 3 — is `short(%y-%m-%d ONLY)` > 0 for any date column?
-    If yes → some values use %y-%m-%d (e.g. "26-12-22") while your prod
-    parse_sas_date may accept only %Y-%m-%d → those values fall through to
-    the `return s` fall-through → String → SchemaError.
+eqtn = eqtn_raw.with_columns([
+    pl.col("TRADEDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("TRADEDT"),
+    pl.col("STARTDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STARTDT"),
+    pl.col("FIXDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("FIXINGDT"),
+    pl.col("MATDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("MATDT"),
+    pl.col("STOPDTX").map_elements(parse_sas_date, return_dtype=pl.Date).alias("STOPDT"),
+])
+eqtn = eqtn.with_columns([
+    pl.col("ACCINTEQ").abs().alias("ACCINTEQ"),
+    pl.col("DCI_INT_ACCRUED").abs().alias("DCI_INT_ACCRUED"),
+    pl.col("PREMPAID").abs().alias("PREMPAID"),
+])
+status_map = {"New": "N ", "Outstanding": "OS", "Mature": "M",
+              "Premature": "P", "Cancelled": "C"}
+eqtn = eqtn.with_columns(
+    pl.col("STATIND").map_elements(lambda x: status_map.get((x or "").strip(), "")).alias("STATUSIND")
+)
+eqtn = eqtn.select([
+    "TICKETNO", "BRANCH", "PRODUCT", "INVCURR", "ALTCURR", "CUSTICKETNO",
+    "INVAMT", "ALTAMT", "TRADEDT", "STARTDT", "FIXINGDT", "MATDT", "TENOR",
+    "STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC", "PREMPAID",
+    "UNWINDCOST", "NEWDEAL", "STATUSIND", "STOPDT",
+]).with_columns(pl.col("TICKETNO").str.replace_all(" ", ""))
+print(f"EQTN records: {len(eqtn)}")
 
-  • Section 4 — shows the exact rows that return a non-date.
-    The `← ← ← CAUSES SchemaError` marks the culprit values.
+# -------------------------
+# STEP 5: Merge
+# -------------------------
+dcid = dpst.join(eqtn, on="TICKETNO", how="inner")
+dcid = dcid.filter(pl.col("NEWDEAL").is_in(["O", "N"])).drop("STOPDT")
+print(f"DCID records after merge: {len(dcid)}")
 
-  • Section 5 — which with_columns call actually fails in this env.
+# -------------------------
+# STEP 6: Reference join via DuckDB
+# -------------------------
+if len(dcid) > 0:
+    print("Reading reference files...")
+    ca_df, _  = pyreadstat.read_sas7bdat(ca_file)
+    sa_df, _  = pyreadstat.read_sas7bdat(sa_file)
+    fcy_df, _ = pyreadstat.read_sas7bdat(fcy_file)
 
-  Paste the whole output back.
+    def ref_key(col):
+        return (
+            pl.col(col)
+              .cast(pl.Utf8)
+              .str.replace_all(" ", "")
+              .str.replace(r"^0+", "")           # only leading zeros
+              .cast(pl.Float64)
+              .cast(pl.Int64)
+              .alias("INVCURRAC2")
+        )
+
+    ca = pl.from_pandas(ca_df).select(["ACCTNO", "CUSTFISS"]).with_columns([
+        pl.col("CUSTFISS").cast(pl.Utf8).str.slice(0, 2).cast(pl.Int64).alias("CUSTCODE2"),
+        ref_key("ACCTNO"),
+    ]).select(["INVCURRAC2", "CUSTCODE2"])
+
+    sa = pl.from_pandas(sa_df).select(["ACCTNO", "CUSTCODE"]).with_columns([
+        pl.col("CUSTCODE").cast(pl.Int64).alias("CUSTCODE2"),
+        ref_key("ACCTNO"),
+    ]).select(["INVCURRAC2", "CUSTCODE2"])
+
+    fcy = pl.from_pandas(fcy_df).select(["ACCTNO", "CUSTCD"]).with_columns([
+        pl.col("CUSTCD").cast(pl.Int64).alias("CUSTCODE2"),
+        ref_key("ACCTNO"),
+    ]).select(["INVCURRAC2", "CUSTCODE2"])
+
+    dpdata = pl.concat([sa, ca, fcy])
+    print(f"Reference data records: {len(dpdata)}")
+
+    def to_sas_date_int(col):
+        return pl.col(col).map_elements(
+            lambda d: ((d.date() if hasattr(d, "date") else d) - SAS_EPOCH).days
+            if d is not None and str(d) != "NaT" else None,
+            return_dtype=pl.Int32,
+        )
+
+    dcid_for_join = dcid.with_columns(
+        [to_sas_date_int(c).alias(c) for c in SAS_DATE_COLS if c in dcid.columns]
+    )
+
+    con = duckdb.connect()
+    con.register("dcid_tbl",   dcid_for_join.to_pandas())
+    con.register("dpdata_tbl", dpdata.to_pandas())
+    dcid2 = con.execute("""
+        SELECT d.* EXCLUDE (CUSTCODE),
+               COALESCE(p.CUSTCODE2, d.CUSTCODE) AS CUSTCODE
+        FROM dcid_tbl d
+        LEFT JOIN dpdata_tbl p ON d.INVCURRAC = p.INVCURRAC2
+    """).pl()
+    con.close()
+    print(f"Final records: {len(dcid2)}")
+
+    # -------------------------
+    # STEP 7: Value transforms
+    # -------------------------
+    dcid2 = dcid2.with_columns(
+        (pl.col("ACCINT") / ACCINT_DIVISOR).round(6).cast(pl.Float64).alias("ACCINT")
+    )
+
+    for c in ["STRIKERT", "SPOTRT", "DCIRT", "MMRT", "PREMREC", "PREMPAID", "ALTAMT", "INVAMT"]:
+        if c in dcid2.columns:
+            dcid2 = dcid2.with_columns(pl.col(c).round(6).alias(c))
+
+    for c in SAS_DATE_COLS:
+        if c in dcid2.columns and dcid2.schema[c] != pl.Int32:
+            dcid2 = dcid2.with_columns(pl.col(c).cast(pl.Int32).alias(c))
+
+    for c in ("INVCURRAC", "ALTCURRAC"):
+        if c in dcid2.columns:
+            dcid2 = dcid2.with_columns(pl.col(c).cast(pl.Int64).alias(c))
+
+    # -------------------------
+    # STEP 8: Enforce column order
+    # -------------------------
+    keep = [c for c in FINAL_COLUMNS if c in dcid2.columns]
+    dcid2 = dcid2.select(keep)
+    assert dcid2.columns == keep, f"Column order mismatch: {dcid2.columns} != {keep}"
+    print(f"âœ“ Column order enforced ({len(dcid2.columns)} cols)")
+
+        # -------------------------
+    # STEP 9: Save â€” ATTRIB BEFORE SET + clear formats after SET
+    # -------------------------
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(temp_dir, exist_ok=True)
+
+    # Build ATTRIB: chars -> LENGTH=$n (char type + width)
+    #               numerics -> LENGTH=8 (numeric type, no format)
+    attrib_parts = []
+    for c in FINAL_COLUMNS:
+        if c not in dcid2.columns:
+            continue
+        if c in SAS_LENGTHS:
+            attrib_parts.append(f"{c} LENGTH=${SAS_LENGTHS[c]}")
+        else:
+            attrib_parts.append(f"{c} LENGTH=8")
+    attrib_stmt = "    ATTRIB\n        " + "\n        ".join(attrib_parts) + ";"
+
+    try:
+        import saspy
+        sas = saspy.SASsession()
+        sas.df2sd(dcid2.to_pandas(), work_ds)
+
+        errors_found = False
+        for lib, path in [("DCI", out_dir), ("TEMP", temp_dir)]:
+            # ATTRIB before SET -> chars widen, order preserved
+            # FORMAT _NUMERIC_; after SET -> strips any inherited numeric formats
+            result = sas.submit(f"""
+                LIBNAME {lib} '{path}';
+                DATA {lib}.{sas_ds};
+                    {attrib_stmt}
+                    SET {work_ds};
+                    FORMAT _NUMERIC_;
+                RUN;
+            """)
+            log = str(result.get('LOG', ''))
+            if "ERROR" in log.upper():
+                print(f"âš  LOG for {lib}.{sas_ds}:", log)
+                errors_found = True
+            else:
+                print(f"âœ“ Saved: {lib}.{sas_ds}")
+
+        if errors_found:
+            raise SystemExit("âŒ SAS save failed â€” see LOG above.")
+
+        sas.endsas()
+    except ImportError:
+        print("âš  saspy not available. No output written.")
+    except Exception as e:
+        print(f"âš  Error saving SAS file: {e}")
