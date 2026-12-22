@@ -1,43 +1,600 @@
-28         PROC SORT DATA=A1.DCID261221_UAT;  BY TICKETNO; RUN;
-
-ERROR: User does not have appropriate authorization level for file A1.DCID261221_UAT.DATA.
-NOTE: The SAS System stopped processing this step because of errors.
-NOTE: PROCEDURE SORT used (Total process time):
-      real time           0.00 seconds
-      cpu time            0.00 seconds
-      
-
-
-29         PROC SORT DATA=A1.DCID261221_PROD; BY TICKETNO; RUN;
-
-ERROR: User does not have appropriate authorization level for file A1.DCID261221_PROD.DATA.
-NOTE: The SAS System stopped processing this step because of errors.
-NOTE: PROCEDURE SORT used (Total process time):
-      real time           0.00 seconds
-      cpu time            0.00 seconds
-      
-30         
+The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                                         Data Set Summary                                                           
+                                                                                                                                    
+                                   Dataset               Created          Modified  NVar    NObs                                    
+                                                                                                                                    
+                                   WORK.PROD_S  22DEC26:17:35:17  22DEC26:17:35:17    33     141                                    
+                                   WORK.UAT_S   22DEC26:17:35:17  22DEC26:17:35:17    33     141                                    
+                                                                                                                                    
+                                                                                                                                    
+                                                         Variables Summary                                                          
+                                                                                                                                    
+                                               Number of Variables in Common: 33.                                                   
 
 
-31         PROC COMPARE BASE=A1.DCID261221_PROD
-32                      COMPARE=A1.DCID261221_UAT
-33                      BY TICKETNO
-                        __
-                        22
-                        202
-ERROR 22-322: Syntax error, expecting one of the following: ;, (, ALLOBS, ALLSTATS, ALLVARS, BASE, BRIEFSUMMARY, COMPARE, 
-2                                                          The SAS System                           14:12 Tuesday, December 22, 2026
+                                                                                                                                    
+                                                                                                                                    
+                                                        Observation Summary                                                         
+                                                                                                                                    
+                                                   Observation      Base  Compare                                                   
+                                                                                                                                    
+                                                   First Obs           1        1                                                   
+                                                   First Unequal       1        1                                                   
+                                                   Last  Unequal     141      141                                                   
+                                                   Last  Obs         141      141                                                   
+                                                                                                                                    
+                                 Number of Observations in Common: 141.                                                             
+                                 Total Number of Observations Read from WORK.PROD_S: 141.                                           
+                                 Total Number of Observations Read from WORK.UAT_S: 141.                                            
+                                                                                                                                    
+                                 Number of Observations with Some Compared Variables Unequal: 141.                                  
+                                 Number of Observations with All Compared Variables Equal: 0.                                       
+                                                                                                                                    
+                                                                                                                                    
+                                                     Values Comparison Summary                                                      
+                                                                                                                                    
+                                  Number of Variables Compared with All Observations Equal: 25.                                     
+                                  Number of Variables Compared with Some Observations Unequal: 8.                                   
+                                  Total Number of Values which Compare Unequal: 428.                                                
+                                  Maximum Difference: 2.3283E-10.                                                                   
+                                                                                                                                    
+                                                                                                                                    
+                                                   Variables with Unequal Values                                                    
+                                                                                                                                    
+                                              Variable     Type  Len  Ndif   MaxDif                                                 
+                                                                                                                                    
+                                              ACCINT       NUM     8    52  227E-15                                                 
+                                              ALTAMT       NUM     8    58  233E-12                                                 
+                                              STRIKERT     NUM     8    73  888E-18                                                 
+                                              SPOTRT       NUM     8    73  888E-18                                                 
+                                              DCIRT        NUM     8    36  178E-17                                                 
+                                              MMRT         NUM     8    20  888E-18                                                 
+                                              PREMREC      NUM     8    64  909E-15                                                 
+                                              PREMPAID     NUM     8    52  114E-15                                                 
+                                                                                                                                    
 
-              CRITERION, ERROR, FUZZ, LISTALL, LISTBASE, LISTBASEOBS, LISTBASEVAR, LISTCOMP, LISTCOMPOBS, LISTCOMPVAR, 
-              LISTEQUALVAR, LISTOBS, LISTVAR, MAXPRINT, METHOD, NODATE, NOMISSBASE, NOMISSCOMP, NOMISSING, NOPRINT, NOSUMMARY, 
-              NOTE, NOVALUES, OUT, OUTALL, OUTBASE, OUTCOMP, OUTDIF, OUTNOEQUAL, OUTPERCENT, OUTSTATS, PRINTALL, STATS, TRANSPOSE, 
-              WARNING.  
-ERROR 202-322: The option or parameter is not recognized and will be ignored.
-34                      METHOD=RELATIVE(1E-12)
-35                      LISTALL;
-36         RUN;
 
-NOTE: The SAS System stopped processing this step because of errors.
-NOTE: PROCEDURE COMPARE used (Total process time):
-      real time           0.00 seconds
-      cpu time            0.00 seconds
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     ACCINT     ACCINT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             2  ||       1611       1611  2.274E-13  1.411E-14                                      
+                                             4  ||   157.2603   157.2603  2.842E-14  1.807E-14                                      
+                                             7  ||   165.2248   165.2248  2.842E-14   1.72E-14                                      
+                                             8  ||   590.3333   590.3333  1.137E-13  1.926E-14                                      
+                                             9  ||   378.0822   378.0822  5.684E-14  1.503E-14                                      
+                                            12  ||    92.0548    92.0548  1.421E-14  1.544E-14                                      
+                                            16  ||   625.9726   625.9726  1.137E-13  1.816E-14                                      
+                                            18  ||   126.5753   126.5753  1.421E-14  1.123E-14                                      
+                                            23  ||   230.1370   230.1370  2.842E-14  1.235E-14                                      
+                                            25  ||   126.5753   126.5753  1.421E-14  1.123E-14                                      
+                                            28  ||   165.2603   165.2603  2.842E-14   1.72E-14                                      
+                                            30  ||   106.8493   106.8493  1.421E-14   1.33E-14                                      
+                                            32  ||    46.0274    46.0274  7.105E-15  1.544E-14                                      
+                                            33  ||   167.6712   167.6712  2.842E-14  1.695E-14                                      
+                                            34  ||    34.5205    34.5205  7.105E-15  2.058E-14                                      
+                                            35  ||    63.6164    63.6164  7.105E-15  1.117E-14                                      
+                                            37  ||    34.5205    34.5205  7.105E-15  2.058E-14                                      
+                                            39  ||    47.9452    47.9452  7.105E-15  1.482E-14                                      
+                                            49  ||    84.3836    84.3836  1.421E-14  1.684E-14                                      
+                                            51  ||    63.2877    63.2877  7.105E-15  1.123E-14                                      
+                                            52  ||    63.8630    63.8630  7.105E-15  1.113E-14                                      
+                                            53  ||    47.9452    47.9452  7.105E-15  1.482E-14                                      
+                                            55  ||   359.5890   359.5890  5.684E-14  1.581E-14                                      
+                                            56  ||   164.9315   164.9315  2.842E-14  1.723E-14                                      
+                                            59  ||   464.1096   464.1096  5.684E-14  1.225E-14                                      
+                                            61  ||   383.5616   383.5616  5.684E-14  1.482E-14                                      
+                                            62  ||    43.9833    43.9833  7.105E-15  1.615E-14                                      
+                                            63  ||    27.5205    27.5205  3.553E-15  1.291E-14                                      
+                                            65  ||    52.8889    52.8889  7.105E-15  1.343E-14                                      
+                                            69  ||   402.7397   402.7397  5.684E-14  1.411E-14                                      
+                                            71  ||    26.8493    26.8493  3.553E-15  1.323E-14                                      
+                                            74  ||    61.6438    61.6438  7.105E-15  1.153E-14                                      
+                                            77  ||   111.7808   111.7808  1.421E-14  1.271E-14                                      
+                                            80  ||   102.7397   102.7397  1.421E-14  1.383E-14                                      
+                                            83  ||   111.6667   111.6667  1.421E-14  1.273E-14                                      
+                                            84  ||    15.0500    15.0500  1.776E-15   1.18E-14                                      
+                                            86  ||    26.3014    26.3014  3.553E-15  1.351E-14                                      
+                                            87  ||    22.1918    22.1918  3.553E-15  1.601E-14                                      
+                                            90  ||    47.9452    47.9452  7.105E-15  1.482E-14                                      
+                                            91  ||    65.0685    65.0685  1.421E-14  2.184E-14                                      
+                                            92  ||   204.3684   204.3684  2.842E-14  1.391E-14                                      
+                                            94  ||   130.1370   130.1370  2.842E-14  2.184E-14                                      
+                                            96  ||    91.1822    91.1822  1.421E-14  1.559E-14                                      
+                                            97  ||    95.6842    95.6842  1.421E-14  1.485E-14                                      
+                                            98  ||    61.6438    61.6438  7.105E-15  1.153E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     ACCINT     ACCINT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                           101  ||    85.6164    85.6164  1.421E-14   1.66E-14                                      
+                                           103  ||     7.7035     7.7035  8.882E-16  1.153E-14                                      
+                                           104  ||     9.0742     9.0742  1.776E-15  1.958E-14                                      
+                                           105  ||    21.9178    21.9178  3.553E-15  1.621E-14                                      
+                                           106  ||    13.9726    13.9726  1.776E-15  1.271E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable ACCINT. No more values will be printed for this comparison.  
+                                     __________________________________________________________                                     
+                                                                                                                                    
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     ALTAMT     ALTAMT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             8  ||     165488     165488   2.91E-11  1.759E-14                                      
+                                             9  ||      18525      18525  3.638E-12  1.964E-14                                      
+                                            19  ||       9203       9203  1.819E-12  1.977E-14                                      
+                                            23  ||      36443      36443  7.276E-12  1.997E-14                                      
+                                            24  ||    1587099    1587099  2.328E-10  1.467E-14                                      
+                                            26  ||      50076      50076  7.276E-12  1.453E-14                                      
+                                            28  ||      27871      27871  3.638E-12  1.305E-14                                      
+                                            29  ||      36684      36684  7.276E-12  1.983E-14                                      
+                                            30  ||      18389      18389  3.638E-12  1.978E-14                                      
+                                            31  ||      36846      36846  7.276E-12  1.975E-14                                      
+                                            32  ||       9301       9301  1.819E-12  1.956E-14                                      
+                                            33  ||      36188      36188  7.276E-12  2.011E-14                                      
+                                            35  ||      22108      22108  3.638E-12  1.646E-14                                      
+                                            37  ||      18437      18437  3.638E-12  1.973E-14                                      
+                                            40  ||      18450      18450  3.638E-12  1.972E-14                                      
+                                            41  ||      18519      18519  3.638E-12  1.965E-14                                      
+                                            42  ||      18450      18450  3.638E-12  1.972E-14                                      
+                                            44  ||      18450      18450  3.638E-12  1.972E-14                                      
+                                            46  ||      18423      18423  3.638E-12  1.975E-14                                      
+                                            47  ||      18567      18567  3.638E-12  1.959E-14                                      
+                                            48  ||      37037      37037  7.276E-12  1.965E-14                                      
+                                            50  ||      50072      50072  7.276E-12  1.453E-14                                      
+                                            52  ||      20045      20045  3.638E-12  1.815E-14                                      
+                                            55  ||      55026      55026  7.276E-12  1.322E-14                                      
+                                            56  ||      36684      36684  7.276E-12  1.983E-14                                      
+                                            67  ||      19143      19143  3.638E-12    1.9E-14                                      
+                                            71  ||      12048      12048  1.819E-12   1.51E-14                                      
+                                            73  ||      18546      18546  3.638E-12  1.962E-14                                      
+                                            74  ||      18580      18580  3.638E-12  1.958E-14                                      
+                                            75  ||      18546      18546  3.638E-12  1.962E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     ALTAMT     ALTAMT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                            76  ||      63088      63088  7.276E-12  1.153E-14                                      
+                                            78  ||      19143      19143  3.638E-12    1.9E-14                                      
+                                            79  ||      18567      18567  3.638E-12  1.959E-14                                      
+                                            81  ||       9346       9346  1.819E-12  1.946E-14                                      
+                                            82  ||      18525      18525  3.638E-12  1.964E-14                                      
+                                            85  ||      18657      18657  3.638E-12   1.95E-14                                      
+                                            86  ||       9346       9346  1.819E-12  1.946E-14                                      
+                                            89  ||      18608      18608  3.638E-12  1.955E-14                                      
+                                            91  ||      18594      18594  3.638E-12  1.957E-14                                      
+                                            92  ||     849999     849999  1.164E-10   1.37E-14                                      
+                                            96  ||      43018      43018  7.276E-12  1.691E-14                                      
+                                            98  ||       9318       9318  1.819E-12  1.952E-14                                      
+                                           101  ||      18587      18587  3.638E-12  1.957E-14                                      
+                                           103  ||      55267      55267  7.276E-12  1.317E-14                                      
+                                           105  ||      11168      11168  1.819E-12  1.629E-14                                      
+                                           106  ||      18657      18657  3.638E-12   1.95E-14                                      
+                                           113  ||      37481      37481  7.276E-12  1.941E-14                                      
+                                           114  ||      11183      11183  1.819E-12  1.627E-14                                      
+                                           116  ||      11166      11166  1.819E-12  1.629E-14                                      
+                                           119  ||      18553      18553  3.638E-12  1.961E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable ALTAMT. No more values will be printed for this comparison.  
+                                     __________________________________________________________                                     
+                                                                                                                                    
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||   STRIKERT   STRIKERT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             1  ||     3.1930     3.1930  4.441E-16  1.391E-14                                      
+                                             3  ||     2.7370     2.7370  4.441E-16  1.623E-14                                      
+                                             7  ||     3.1920     3.1920  4.441E-16  1.391E-14                                      
+                                            11  ||     4.1210     4.1210  8.882E-16  2.155E-14                                      
+                                            12  ||     2.7200     2.7200  4.441E-16  1.633E-14                                      
+                                            13  ||     2.7360     2.7360  4.441E-16  1.623E-14                                      
+                                            14  ||     2.7200     2.7200  4.441E-16  1.633E-14                                      
+                                            15  ||     3.2160     3.2160  4.441E-16  1.381E-14                                      
+                                            16  ||     4.1630     4.1630  8.882E-16  2.134E-14                                      
+                                            18  ||     3.2320     3.2320  4.441E-16  1.374E-14                                      
+                                            20  ||     2.2580     2.2580  4.441E-16  1.967E-14                                      
+                                            21  ||     4.1920     4.1920  8.882E-16  2.119E-14                                      
+                                            23  ||     2.7440     2.7440  4.441E-16  1.618E-14                                      
+                                            25  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            26  ||     0.6670     0.6670   1.11E-16  1.665E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||   STRIKERT   STRIKERT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                            27  ||     3.2200     3.2200  4.441E-16  1.379E-14                                      
+                                            32  ||     5.3760     5.3760  8.882E-16  1.652E-14                                      
+                                            34  ||     0.0255     0.0255  3.469E-18  1.363E-14                                      
+                                            36  ||     3.2040     3.2040  4.441E-16  1.386E-14                                      
+                                            37  ||     2.7120     2.7120  4.441E-16  1.637E-14                                      
+                                            41  ||     2.7000     2.7000  4.441E-16  1.645E-14                                      
+                                            45  ||     2.7130     2.7130  4.441E-16  1.637E-14                                      
+                                            47  ||     2.6930     2.6930  4.441E-16  1.649E-14                                      
+                                            48  ||     2.7000     2.7000  4.441E-16  1.645E-14                                      
+                                            49  ||     5.3970     5.3970  8.882E-16  1.646E-14                                      
+                                            50  ||     2.7290     2.7290  4.441E-16  1.627E-14                                      
+                                            52  ||     4.4900     4.4900  8.882E-16  1.978E-14                                      
+                                            53  ||     2.7200     2.7200  4.441E-16  1.633E-14                                      
+                                            54  ||     2.7290     2.7290  4.441E-16  1.627E-14                                      
+                                            57  ||     3.2210     3.2210  4.441E-16  1.379E-14                                      
+                                            60  ||     4.1900     4.1900  8.882E-16   2.12E-14                                      
+                                            61  ||     2.7170     2.7170  4.441E-16  1.634E-14                                      
+                                            65  ||     4.5140     4.5140  8.882E-16  1.968E-14                                      
+                                            66  ||     2.7120     2.7120  4.441E-16  1.637E-14                                      
+                                            67  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            68  ||     4.1630     4.1630  8.882E-16  2.134E-14                                      
+                                            71  ||     4.1500     4.1500  8.882E-16   2.14E-14                                      
+                                            73  ||     2.6960     2.6960  4.441E-16  1.647E-14                                      
+                                            75  ||     2.6960     2.6960  4.441E-16  1.647E-14                                      
+                                            78  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            79  ||     2.6930     2.6930  4.441E-16  1.649E-14                                      
+                                            83  ||     4.1730     4.1730  8.882E-16  2.128E-14                                      
+                                            84  ||     4.1810     4.1810  8.882E-16  2.124E-14                                      
+                                            85  ||     2.6800     2.6800  4.441E-16  1.657E-14                                      
+                                            87  ||     3.2120     3.2120  4.441E-16  1.383E-14                                      
+                                            88  ||     4.1820     4.1820  8.882E-16  2.124E-14                                      
+                                            90  ||     4.4950     4.4950  8.882E-16  1.976E-14                                      
+                                            91  ||     2.6890     2.6890  4.441E-16  1.652E-14                                      
+                                            94  ||     2.6880     2.6880  4.441E-16  1.652E-14                                      
+                                            95  ||     4.1730     4.1730  8.882E-16  2.128E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable STRIKERT. No more values will be printed for this comparison.
+                                     __________________________________________________________                                     
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     SPOTRT     SPOTRT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             5  ||     3.1900     3.1900  4.441E-16  1.392E-14                                      
+                                             6  ||     3.1900     3.1900  4.441E-16  1.392E-14                                      
+                                             8  ||     0.6592     0.6592   1.11E-16  1.684E-14                                      
+                                            10  ||     3.1909     3.1909  4.441E-16  1.392E-14                                      
+                                            12  ||     2.7379     2.7379  4.441E-16  1.622E-14                                      
+                                            13  ||     2.7312     2.7312  4.441E-16  1.626E-14                                      
+                                            15  ||     3.5240     3.5240  4.441E-16   1.26E-14                                      
+                                            16  ||     4.1722     4.1723  8.882E-16  2.129E-14                                      
+                                            17  ||     0.0260     0.0260  3.469E-18  1.334E-14                                      
+                                            18  ||     0.0260     0.0260  3.469E-18  1.334E-14                                      
+                                            24  ||     5.4228     5.4228  8.882E-16  1.638E-14                                      
+                                            25  ||     4.1740     4.1740  8.882E-16  2.128E-14                                      
+                                            26  ||     0.6590     0.6590   1.11E-16  1.685E-14                                      
+                                            27  ||     3.2169     3.2169  4.441E-16  1.381E-14                                      
+                                            28  ||     4.1595     4.1595  8.882E-16  2.135E-14                                      
+                                            32  ||     5.4012     5.4012  8.882E-16  1.644E-14                                      
+                                            33  ||     4.1410     4.1410  8.882E-16  2.145E-14                                      
+                                            38  ||     4.1680     4.1680  8.882E-16  2.131E-14                                      
+                                            39  ||     5.3812     5.3812  8.882E-16  1.651E-14                                      
+                                            40  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            41  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            42  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            43  ||     4.1680     4.1680  8.882E-16  2.131E-14                                      
+                                            44  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            45  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            46  ||     2.7026     2.7026  4.441E-16  1.643E-14                                      
+                                            52  ||     4.4985     4.4985  8.882E-16  1.974E-14                                      
+                                            63  ||     3.2169     3.2169  4.441E-16   1.38E-14                                      
+                                            64  ||     3.2169     3.2169  4.441E-16   1.38E-14                                      
+                                            65  ||     3.2169     3.2169  4.441E-16   1.38E-14                                      
+                                            67  ||     4.1718     4.1718  8.882E-16  2.129E-14                                      
+                                            69  ||     5.3786     5.3786  8.882E-16  1.651E-14                                      
+                                            72  ||     5.3785     5.3785  8.882E-16  1.651E-14                                      
+                                            73  ||     2.6951     2.6951  4.441E-16  1.648E-14                                      
+                                            74  ||     2.6951     2.6951  4.441E-16  1.648E-14                                      
+                                            75  ||     2.6951     2.6951  4.441E-16  1.648E-14                                      
+                                            76  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            77  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            78  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+                                            79  ||     2.6961     2.6961  4.441E-16  1.647E-14                                      
+                                            80  ||     2.6961     2.6961  4.441E-16  1.647E-14                                      
+                                            82  ||     2.6987     2.6987  4.441E-16  1.646E-14                                      
+                                            85  ||     2.6987     2.6987  4.441E-16  1.646E-14                                      
+                                            86  ||     5.3657     5.3657  8.882E-16  1.655E-14                                      
+                                            88  ||     4.1790     4.1790  8.882E-16  2.125E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||     SPOTRT     SPOTRT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                            89  ||     2.6829     2.6829  4.441E-16  1.655E-14                                      
+                                            90  ||     4.4923     4.4923  8.882E-16  1.977E-14                                      
+                                            91  ||     2.6827     2.6827  4.441E-16  1.655E-14                                      
+                                            92  ||     2.6842     2.6842  4.441E-16  1.654E-14                                      
+                                            93  ||     4.1783     4.1783  8.882E-16  2.126E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable SPOTRT. No more values will be printed for this comparison.  
+                                     __________________________________________________________                                     
+                                                                                                                                    
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||      DCIRT      DCIRT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             7  ||     2.2000     2.2000  4.441E-16  2.019E-14                                      
+                                             8  ||     8.4000     8.4000  1.776E-15  2.115E-14                                      
+                                            10  ||     2.1000     2.1000  4.441E-16  2.115E-14                                      
+                                            12  ||     3.2000     3.2000  4.441E-16  1.388E-14                                      
+                                            13  ||     6.7000     6.7000  8.882E-16  1.326E-14                                      
+                                            15  ||     2.1000     2.1000  4.441E-16  2.115E-14                                      
+                                            22  ||     4.2000     4.2000  8.882E-16  2.115E-14                                      
+                                            29  ||     5.2000     5.2000  8.882E-16  1.708E-14                                      
+                                            38  ||     3.7000     3.7000  4.441E-16    1.2E-14                                      
+                                            40  ||    12.9000    12.9000  1.776E-15  1.377E-14                                      
+                                            42  ||    12.9000    12.9000  1.776E-15  1.377E-14                                      
+                                            44  ||    12.9000    12.9000  1.776E-15  1.377E-14                                      
+                                            45  ||    12.9000    12.9000  1.776E-15  1.377E-14                                      
+                                            46  ||    12.9000    12.9000  1.776E-15  1.377E-14                                      
+                                            47  ||     3.2000     3.2000  4.441E-16  1.388E-14                                      
+                                            49  ||     8.8000     8.8000  1.776E-15  2.019E-14                                      
+                                            50  ||     4.7000     4.7000  8.882E-16   1.89E-14                                      
+                                            52  ||     3.7000     3.7000  4.441E-16    1.2E-14                                      
+                                            68  ||     3.2000     3.2000  4.441E-16  1.388E-14                                      
+                                            82  ||    12.3000    12.3000  1.776E-15  1.444E-14                                      
+                                            83  ||     6.7000     6.7000  8.882E-16  1.326E-14                                      
+                                            86  ||     3.2000     3.2000  4.441E-16  1.388E-14                                      
+                                            92  ||     4.7000     4.7000  8.882E-16   1.89E-14                                      
+                                            96  ||     3.7000     3.7000  4.441E-16    1.2E-14                                      
+                                            97  ||     9.4000     9.4000  1.776E-15   1.89E-14                                      
+                                            99  ||     8.3000     8.3000  1.776E-15   2.14E-14                                      
+                                           108  ||     3.2000     3.2000  4.441E-16  1.388E-14                                      
+                                           109  ||     4.4000     4.4000  8.882E-16  2.019E-14                                      
+                                           120  ||     3.7000     3.7000  4.441E-16    1.2E-14                                      
+                                           124  ||     2.1000     2.1000  4.441E-16  2.115E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||      DCIRT      DCIRT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                           125  ||     5.2000     5.2000  8.882E-16  1.708E-14                                      
+                                           127  ||     5.4000     5.4000  8.882E-16  1.645E-14                                      
+                                           133  ||     6.4000     6.4000  8.882E-16  1.388E-14                                      
+                                           138  ||     6.4000     6.4000  8.882E-16  1.388E-14                                      
+                                           140  ||     2.2000     2.2000  4.441E-16  2.019E-14                                      
+                                           141  ||     4.9000     4.9000  8.882E-16  1.813E-14                                      
+                                     __________________________________________________________                                     
+                                                                                                                                    
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||       MMRT       MMRT      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             1  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                             5  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                             6  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                             7  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            10  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            15  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            18  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            26  ||     4.6500     4.6500  8.882E-16   1.91E-14                                      
+                                            27  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            36  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            50  ||     4.6500     4.6500  8.882E-16   1.91E-14                                      
+                                            57  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            58  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            63  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            87  ||     1.5500     1.5500   2.22E-16  1.433E-14                                      
+                                            92  ||     4.6500     4.6500  8.882E-16   1.91E-14                                      
+                                            97  ||     4.6500     4.6500  8.882E-16   1.91E-14                                      
+                                           102  ||     1.0500     1.0500   2.22E-16  2.115E-14                                      
+                                           135  ||     4.6500     4.6500  8.882E-16   1.91E-14                                      
+                                           140  ||     1.0500     1.0500   2.22E-16  2.115E-14                                      
+                                     __________________________________________________________                                     
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||    PREMREC    PREMREC      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             1  ||   866.9800   866.9800  1.137E-13  1.311E-14                                      
+                                             2  ||       2659       2659  4.547E-13   1.71E-14                                      
+                                             3  ||   844.4700   844.4700  1.137E-13  1.346E-14                                      
+                                             5  ||    67.9200    67.9200  1.421E-14  2.092E-14                                      
+                                             6  ||    49.6300    49.6300  7.105E-15  1.432E-14                                      
+                                             7  ||   213.5800   213.5800  2.842E-14  1.331E-14                                      
+                                             8  ||       1538       1538  2.274E-13  1.478E-14                                      
+                                            18  ||   202.3700   202.3700  2.842E-14  1.404E-14                                      
+                                            19  ||   252.2700   252.2700  2.842E-14  1.127E-14                                      
+                                            20  ||   540.8600   540.8600  1.137E-13  2.102E-14                                      
+                                            21  ||   139.8400   139.8400  2.842E-14  2.032E-14                                      
+                                            23  ||   479.9200   479.9200  5.684E-14  1.184E-14                                      
+                                            26  ||   232.5600   232.5600  2.842E-14  1.222E-14                                      
+                                            28  ||   584.0800   584.0800  1.137E-13  1.946E-14                                      
+                                            31  ||   509.2200   509.2200  5.684E-14  1.116E-14                                      
+                                            33  ||   464.6800   464.6800  5.684E-14  1.223E-14                                      
+                                            38  ||   167.5500   167.5500  2.842E-14  1.696E-14                                      
+                                            39  ||   169.7800   169.7800  2.842E-14  1.674E-14                                      
+                                            43  ||   266.3700   266.3700  5.684E-14  2.134E-14                                      
+                                            45  ||   240.3400   240.3400  2.842E-14  1.183E-14                                      
+                                            46  ||   251.9900   251.9900  2.842E-14  1.128E-14                                      
+                                            47  ||    84.4200    84.4200  1.421E-14  1.683E-14                                      
+                                            50  ||    33.4500    33.4500  7.105E-15  2.124E-14                                      
+                                            52  ||   182.3700   182.3700  2.842E-14  1.558E-14                                      
+                                            54  ||       1081       1081  2.274E-13  2.103E-14                                      
+                                            56  ||   563.3300   563.3300  1.137E-13  2.018E-14                                      
+                                            57  ||   127.8700   127.8700  1.421E-14  1.111E-14                                      
+                                            59  ||       1216       1216  2.274E-13  1.869E-14                                      
+                                            61  ||       1031       1031  2.274E-13  2.205E-14                                      
+                                            63  ||    59.5700    59.5700  7.105E-15  1.193E-14                                      
+                                            64  ||    21.0100    21.0100  3.553E-15  1.691E-14                                      
+                                            65  ||   119.0100   119.0100  1.421E-14  1.194E-14                                      
+                                            66  ||   618.4700   618.4700  1.137E-13  1.838E-14                                      
+                                            67  ||   285.3600   285.3600  5.684E-14  1.992E-14                                      
+                                            69  ||       1930       1930  2.274E-13  1.178E-14                                      
+                                            71  ||   141.3700   141.3700  2.842E-14   2.01E-14                                      
+                                            72  ||   461.4900   461.4900  5.684E-14  1.232E-14                                      
+                                            74  ||   162.3100   162.3100  2.842E-14  1.751E-14                                      
+                                            75  ||   224.6100   224.6100  2.842E-14  1.265E-14                                      
+                                            76  ||    32.0900    32.0900  7.105E-15  2.214E-14                                      
+                                            77  ||   224.4600   224.4600  2.842E-14  1.266E-14                                      
+                                            78  ||   241.0800   241.0800  2.842E-14  1.179E-14                                      
+                                            80  ||   222.5500   222.5500  2.842E-14  1.277E-14                                      
+                                            85  ||    79.6400    79.6400  1.421E-14  1.784E-14                                      
+                                            90  ||   142.0600   142.0600  2.842E-14  2.001E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||    PREMREC    PREMREC      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                            91  ||   283.9100   283.9100  5.684E-14  2.002E-14                                      
+                                            92  ||   382.1600   382.1600  5.684E-14  1.487E-14                                      
+                                           100  ||   202.3600   202.3600  2.842E-14  1.405E-14                                      
+                                           104  ||    79.6200    79.6200  1.421E-14  1.785E-14                                      
+                                           106  ||   243.4900   243.4900  2.842E-14  1.167E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable PREMREC. No more values will be printed for this comparison. 
+                                     __________________________________________________________                                     
+                                                                                                                                    
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||   PREMPAID   PREMPAID      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                             2  ||   978.0800   978.0800  1.137E-13  1.162E-14                                      
+                                             3  ||   349.0400   349.0400  5.684E-14  1.629E-14                                      
+                                             4  ||    51.7800    51.7800  7.105E-15  1.372E-14                                      
+                                             7  ||    48.8200    48.8200  7.105E-15  1.455E-14                                      
+                                             8  ||   430.0400   430.0400  5.684E-14  1.322E-14                                      
+                                            18  ||    67.1200    67.1200  1.421E-14  2.117E-14                                      
+                                            26  ||    15.3300    15.3300  1.776E-15  1.159E-14                                      
+                                            28  ||   127.1200   127.1200  1.421E-14  1.118E-14                                      
+                                            29  ||   140.9600   140.9600  2.842E-14  2.016E-14                                      
+                                            32  ||     2.1200     2.1200  4.441E-16  2.095E-14                                      
+                                            33  ||    82.8100    82.8100  1.421E-14  1.716E-14                                      
+                                            34  ||     2.1200     2.1200  4.441E-16  2.095E-14                                      
+                                            47  ||     4.3200     4.3200  8.882E-16  2.056E-14                                      
+                                            51  ||    10.5500    10.5500  1.776E-15  1.684E-14                                      
+                                            54  ||   373.9700   373.9700  5.684E-14   1.52E-14                                      
+                                            55  ||   280.4800   280.4800  5.684E-14  2.027E-14                                      
+                                            60  ||   195.6200   195.6200  2.842E-14  1.453E-14                                      
+                                            61  ||   251.7100   251.7100  2.842E-14  1.129E-14                                      
+                                            62  ||    51.5700    51.5700  7.105E-15  1.378E-14                                      
+                                            63  ||    17.1200    17.1200  3.553E-15  2.075E-14                                      
+                                            64  ||     0.1600     0.1600  2.776E-17  1.735E-14                                      
+                                            65  ||     7.1600     7.1600  8.882E-16   1.24E-14                                      
+                                            68  ||    30.5500    30.5500  3.553E-15  1.163E-14                                      
+                                            70  ||    35.9600    35.9600  7.105E-15  1.976E-14                                      
+                                            71  ||     2.3300     2.3300  4.441E-16  1.906E-14                                      
+                                            73  ||    88.7000    88.7000  1.421E-14  1.602E-14                                      
+                                            75  ||    88.7000    88.7000  1.421E-14  1.602E-14                                      
+                                            77  ||    77.6700    77.6700  1.421E-14   1.83E-14                                      
+                                            81  ||    10.9600    10.9600  1.776E-15  1.621E-14                                      
+                                            84  ||     1.8000     1.8000   2.22E-16  1.234E-14                                      
+
+
+                                                       The COMPARE Procedure                                                        
+                                             Comparison of WORK.PROD_S with WORK.UAT_S                                              
+                                                           (Method=EXACT)                                                           
+                                                                                                                                    
+                                               Value Comparison Results for Variables                                               
+                                                                                                                                    
+                                     __________________________________________________________                                     
+                                                ||       Base    Compare                                                            
+                                            Obs ||   PREMPAID   PREMPAID      Diff.     % Diff                                      
+                                      ________  ||  _________  _________  _________  _________                                      
+                                                ||                                                                                  
+                                            87  ||    33.9500    33.9500  7.105E-15  2.093E-14                                      
+                                            90  ||    64.0400    64.0400  1.421E-14  2.219E-14                                      
+                                            97  ||   106.3700   106.3700  1.421E-14  1.336E-14                                      
+                                            98  ||    94.1800    94.1800  1.421E-14  1.509E-14                                      
+                                           103  ||    17.0500    17.0500  3.553E-15  2.084E-14                                      
+                                           104  ||    17.6700    17.6700  3.553E-15  2.011E-14                                      
+                                           105  ||    50.3400    50.3400  7.105E-15  1.411E-14                                      
+                                           112  ||    61.6400    61.6400  7.105E-15  1.153E-14                                      
+                                           114  ||    11.3000    11.3000  1.776E-15  1.572E-14                                      
+                                           116  ||    50.3400    50.3400  7.105E-15  1.411E-14                                      
+                                           117  ||   791.1000   791.1000  1.137E-13  1.437E-14                                      
+                                           118  ||    40.8500    40.8500  7.105E-15  1.739E-14                                      
+                                           119  ||    41.1000    41.1000  7.105E-15  1.729E-14                                      
+                                           122  ||    56.9600    56.9600  7.105E-15  1.247E-14                                      
+                                           125  ||    46.9900    46.9900  7.105E-15  1.512E-14                                      
+                                           127  ||    50.8200    50.8200  7.105E-15  1.398E-14                                      
+                                           130  ||    53.2800    53.2800  7.105E-15  1.334E-14                                      
+                                           132  ||   388.3600   388.3600  5.684E-14  1.464E-14                                      
+                                           133  ||    24.6900    24.6900  3.553E-15  1.439E-14                                      
+                                           134  ||    48.9900    48.9900  7.105E-15   1.45E-14                                      
+                                                                                                                                    
+NOTE: The MAXPRINT=50 printing limit has been reached for the variable PREMPAID. No more values will be printed for this comparison.
+                                     __________________________________________________________                                     
+
