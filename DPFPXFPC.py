@@ -1,58 +1,50 @@
- The COMPARE Procedure                                                        
-                                      Comparison of A1.DCID261221_UAT with A1.DCID261221_PROD                                       
-                                                           (Method=EXACT)                                                           
-                                                                                                                                    
-                                                         Data Set Summary                                                           
-                                                                                                                                    
-                                Dataset                      Created          Modified  NVar    NObs                                
-                                                                                                                                    
-                                A1.DCID261221_UAT   22DEC26:17:19:32  22DEC26:17:19:32    33     141                                
-                                A1.DCID261221_PROD  22DEC26:15:28:14  22DEC26:15:28:14    33     141                                
-                                                                                                                                    
-                                                                                                                                    
-                                                         Variables Summary                                                          
-                                                                                                                                    
-                                         Number of Variables in Common: 33.                                                         
-                                         Number of Variables with Differing Attributes: 18.                                         
+    # -------------------------
+    # STEP 9: Save — ATTRIB BEFORE SET + clear formats after SET
+    # -------------------------
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(temp_dir, exist_ok=True)
 
+    # Build ATTRIB: chars -> LENGTH=$n (char type + width)
+    #               numerics -> LENGTH=8 (numeric type, no format)
+    attrib_parts = []
+    for c in FINAL_COLUMNS:
+        if c not in dcid2.columns:
+            continue
+        if c in SAS_LENGTHS:
+            attrib_parts.append(f"{c} LENGTH=${SAS_LENGTHS[c]}")
+        else:
+            attrib_parts.append(f"{c} LENGTH=8")
+    attrib_stmt = "    ATTRIB\n        " + "\n        ".join(attrib_parts) + ";"
 
-                                                                                                                                    
-                                                                                                                                    
-                                       Listing of Common Variables with Differing Attributes                                        
-                                                                                                                                    
-                                       Variable    Dataset             Type  Length  Format                                         
-                                                                                                                                    
-                                       CUSTCODE    A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       INVCURRAC   A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       ALTCURRAC   A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       ACCINT      A1.DCID261221_UAT   Num        8  20.6                                           
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       INVAMT      A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       ALTAMT      A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       TENOR       A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       STRIKERT    A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       SPOTRT      A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       DCIRT       A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       MMRT        A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       PREMREC     A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       PREMPAID    A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       UNWINDCOST  A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       TRADEDT     A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       STARTDT     A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8                                                 
-                                       FIXINGDT    A1.DCID261221_UAT   Num        8  BEST12.                                        
-                                                   A1.DCID261221_PROD  Num        8             
+    try:
+        import saspy
+        sas = saspy.SASsession()
+        sas.df2sd(dcid2.to_pandas(), work_ds)
+
+        errors_found = False
+        for lib, path in [("DCI", out_dir), ("TEMP", temp_dir)]:
+            # ATTRIB before SET -> chars widen, order preserved
+            # FORMAT _NUMERIC_; after SET -> strips any inherited numeric formats
+            result = sas.submit(f"""
+                LIBNAME {lib} '{path}';
+                DATA {lib}.{sas_ds};
+                    {attrib_stmt}
+                    SET {work_ds};
+                    FORMAT _NUMERIC_;
+                RUN;
+            """)
+            log = str(result.get('LOG', ''))
+            if "ERROR" in log.upper():
+                print(f"⚠ LOG for {lib}.{sas_ds}:", log)
+                errors_found = True
+            else:
+                print(f"✓ Saved: {lib}.{sas_ds}")
+
+        if errors_found:
+            raise SystemExit("❌ SAS save failed — see LOG above.")
+
+        sas.endsas()
+    except ImportError:
+        print("⚠ saspy not available. No output written.")
+    except Exception as e:
+        print(f"⚠ Error saving SAS file: {e}")
