@@ -33,36 +33,41 @@ SAS_LENGTHS = {
     "STATUSIND": 2,
 }
 
-# ACCINT is stored as integer with 6 implied decimals (value * 1e6)
+# ACCINT stored as integer with 6 implied decimals (value * 1e6)
 ACCINT_SCALE = 1_000_000
 
-# Date columns -> SAS DATE (numeric, days since 1960-01-01)
+# Date columns -> SAS DATE (days since 1960-01-01)
 SAS_DATE_COLS = ["TRADEDT", "STARTDT", "FIXINGDT", "MATDT"]
 
 # -------------------------
 # STEP 1: Report Date (yesterday)
 # -------------------------
-reptdate = dt.date.today() - dt.timedelta(days=1)
-RDATE    = reptdate.strftime("%d%m%y")
-REPTYEAR = reptdate.strftime("%y")
-REPTMON  = reptdate.strftime("%m")
-REPTDAY  = reptdate.strftime("%d")
-REPTYMD  = reptdate.strftime("%y%m%d")
+reptdate  = dt.date.today() - dt.timedelta(days=1)
+RDATE     = reptdate.strftime("%d%m%y")     # 211226
+REPTYEAR  = reptdate.strftime("%y")         # 26
+REPTMON   = reptdate.strftime("%m")         # 12
+REPTDAY   = reptdate.strftime("%d")         # 21
+REPTYMD   = reptdate.strftime("%y%m%d")     # 261221  -> SAS ref files
+REPTYMD4  = reptdate.strftime("%Y%m%d")     # 20261221 -> DPFL / EQFL
 
-dpfl_file = f"/host_pq/mis/input/textfile/dci/DPFL_{REPTYMD}.txt"
-eqfl_file = f"/host_pq/mis/input/textfile/dci/EQFL_{REPTYMD}.txt"
+# Text input files use YYYYMMDD
+dpfl_file = f"/host_pq/mis/input/textfile/dci/DPFL_{REPTYMD4}.txt"
+eqfl_file = f"/host_pq/mis/input/textfile/dci/EQFL_{REPTYMD4}.txt"
 
+# SAS reference files keep YYMMDD
 ca_file   = f"/dwh/dpd_ca/ca{REPTYMD}.sas7bdat"
 sa_file   = f"/dwh/dpd_sa/sa{REPTYMD}.sas7bdat"
 fcy_file  = f"/dwh/dp_fcy/fcy{REPTYMD}.sas7bdat"
 
 print(f"Report Date: {RDATE} ({REPTDAY}-{REPTMON}-{REPTYEAR})")
+print(f"DPFL file  : {dpfl_file}")
+print(f"EQFL file  : {eqfl_file}")
 
 # Output file naming -> dcid{yy}{mm}{dd}
 out_file = f"{out_dir}/dcid{REPTYEAR}{REPTMON}{REPTDAY}"
 
 # -------------------------
-# STEP 2: Read header dates
+# STEP 2: Read header dates from text files
 # -------------------------
 with open(dpfl_file) as f:
     hdr = f.readline()
@@ -78,7 +83,7 @@ if DPDATE.strftime("%d%m%y") != RDATE:
     raise SystemExit(f"❌ DPDATE {DPDATE.strftime('%d%m%y')} does not match RDATE {RDATE}")
 
 # -------------------------
-# STEP 3: Parse DPFL fixed-width → DPST
+# STEP 3: Parse DPFL fixed-width -> DPST
 # -------------------------
 dp_schema = [
     ("TICKETNO", 0, 7, "str"), ("BRANCH", 7, 12, "str"), ("CUSTNAME", 12, 38, "str"),
@@ -259,13 +264,13 @@ if len(dcid) > 0:
     print(f"Final records: {len(dcid2)}")
 
     # -------------------------
-    # STEP 7: ACCINT → integer with 6 implied decimals (× 1e6)
+    # STEP 7: ACCINT -> integer with 6 implied decimals (x 1e6)
     # -------------------------
     dcid2 = dcid2.with_columns(
         (pl.col("ACCINT") * ACCINT_SCALE).round(0).cast(pl.Int64).alias("ACCINT")
     )
 
-    # Dates → SAS DATE (days since 1960-01-01)
+    # Dates -> SAS DATE (days since 1960-01-01)
     for c in SAS_DATE_COLS:
         if c in dcid2.columns:
             dcid2 = dcid2.with_columns(
@@ -300,7 +305,6 @@ if len(dcid) > 0:
         print("Uploading data to SAS...")
         sas.df2sd(dcid2.to_pandas(), work_ds)
 
-        # DCI library
         result = sas.submit(f"""
             LIBNAME DCI '{out_dir}';
             DATA DCI.{sas_ds};
@@ -312,7 +316,6 @@ if len(dcid) > 0:
         log = str(result.get('LOG', ''))
         print("⚠ DCI LOG:", log) if "ERROR" in log.upper() else print(f"✓ Saved: DCI.{sas_ds}")
 
-        # TEMP library
         result = sas.submit(f"""
             LIBNAME TEMP '{temp_dir}';
             DATA TEMP.{sas_ds};
