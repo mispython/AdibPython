@@ -1,17 +1,9 @@
-Report Date: 211226 (21-12-26)
-DPDATE: 211226 EQDATE: 211226
-DPST records: 91970
-EQTN records: 282
-DCID records after merge: 141
-Reading reference files...
-Reference data records: 5301447
-Final records: 141
-✓ Column order enforced (33 cols)
-Using SAS Config named: default
-SAS Connection established. Subprocess id is 1701994
+PROC SORT DATA=A1.DCID261221_UAT;  BY TICKETNO; RUN;
+PROC SORT DATA=A1.DCID261221_PROD; BY TICKETNO; RUN;
 
-✓ Saved: DCI.DCID261221
-✓ Saved: TEMP.DCID261221
-SAS Connection terminated. Subprocess id was 1701994
-
-✅ Processing completed successfully!
+PROC COMPARE BASE=A1.DCID261221_PROD
+             COMPARE=A1.DCID261221_UAT
+             BY TICKETNO
+             METHOD=RELATIVE(1E-12)
+             LISTALL;
+RUN;
