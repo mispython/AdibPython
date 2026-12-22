@@ -267,13 +267,10 @@ if len(dcid) > 0:
     print(f"Column order ({len(keep)}): {dcid2.columns}")
 
     # -------------------------
-    # STEP 9: Save
+    # STEP 9: Save (SAS only — no Parquet)
     # -------------------------
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(temp_dir, exist_ok=True)
-    parquet_file = f"{out_file}.parquet"
-    dcid2.write_parquet(parquet_file)
-    print(f"✓ Saved Parquet: {parquet_file}")
 
     sas_ds  = f"DCID{REPTYEAR}{REPTMON}{REPTDAY}"
     work_ds = f"work_dcid{REPTYEAR}{REPTMON}{REPTDAY}"
@@ -308,7 +305,7 @@ if len(dcid) > 0:
 
         sas.endsas()
     except ImportError:
-        print("⚠ saspy not available. Only Parquet file created.")
+        print("⚠ saspy not available. No output written.")
     except Exception as e:
         print(f"⚠ Error saving SAS file: {e}")
 
