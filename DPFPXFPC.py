@@ -1,12 +1,5 @@
- TICKETNO   WORK.BASE_BYIDNUM     Char       6                                                  
-                                                WORK.COMPARE_BYIDNUM  Char       7                                                  
-                                     NEWIC      WORK.BASE_BYIDNUM     Char      12                                                  
-                                                WORK.COMPARE_BYIDNUM  Char      20                                                  
-                                     SALESID    WORK.BASE_BYIDNUM     Char       5                                                  
-                                                WORK.COMPARE_BYIDNUM  Char       8                                                  
-                                     DEALERID   WORK.BASE_BYIDNUM     Char       7                                                  
-                                                WORK.COMPARE_BYIDNUM  Char       8                                                  
-                                     MANAGERID  WORK.BASE_BYIDNUM     Char       7                                                  
-                                                WORK.COMPARE_BYIDNUM  Char       8                                                  
-                                     CUSTNAME   WORK.BASE_BYIDNUM     Char      24                                                  
-                                                WORK.COMPARE_BYIDNUM  Char      26                
+     Base    Compare                                                     
+                               TICKETNO  NEWIC         ||     ACCINT     ACCINT      Diff.     % Diff                               
+                               ________  ____________  ||  _________  _________  _________  _________                               
+                                                       ||                                                                           
+                               Z34173    750424017838  ||  140136986   140.1370  -1.4014E8   -99.9999    
