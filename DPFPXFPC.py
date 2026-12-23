@@ -56,7 +56,7 @@ PQ_BASE = '/host_pq/dp/parquet'
 
 # Output base template. {yyyy} is substituted per-run inside main()
 # using the report year (derived from TBDATE). Do NOT create this
-# directory at import time — the year is unknown until the report
+# directory at import time - the year is unknown until the report
 # date has been parsed.
 BNM_BASE = '/host_pq/mis/input/year/{yyyy}/pibb'
 
@@ -166,34 +166,20 @@ def _parse_tbdate(raw):
 def _hive_path(year: str, mon: str, day: str) -> str:
     return f'{PQ_BASE}/year={year}/month={mon}/day={day}/DPTRBLGS.parquet'
 
-def _find_latest_partition(base: str):
-    pattern = os.path.join(base, 'year=*', 'month=*', 'day=*')
-    parts = glob.glob(pattern)
-    if not parts:
-        return None
-    parsed = []
-    for p in parts:
-        m = re.search(r'year=(\d{4})/month=(\d{2})/day=(\d{2})', p.replace('\\', '/'))
-        if m:
-            parsed.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
-    if not parsed:
-        return None
-    y, mo, d = max(parsed)
-    return f'{y:04d}', f'{mo:02d}', f'{d:02d}'
-
 
 def _resolve_input_path(cli_arg_date=None):
     """
-    Resolve the Hive-partitioned input parquet path.
+    Determine the input parquet path and its partition date.
 
     Returns a tuple: (parquet_path, partition_date_tuple)
     where partition_date_tuple is (year_str, month_str, day_str).
 
     Resolution order:
-      1. CLI arg YYYY-MM-DD / YYYYMMDD → use that partition (must exist)
-      2. Latest partition → peek TBDATE → prefer partition matching TBDATE
-      3. Fallback → latest partition
+      1. CLI arg YYYY-MM-DD or YYYYMMDD (if provided) -> use that partition
+      2. Yesterday's partition (system date - 1 day) -> use that partition
+      3. Fallback: latest partition strictly before today
     """
+    # 1. Explicit CLI argument wins
     if cli_arg_date:
         s = cli_arg_date.strip()
         for fmt in ('%Y-%m-%d', '%Y%m%d'):
@@ -204,41 +190,46 @@ def _resolve_input_path(cli_arg_date=None):
                 if not os.path.exists(path):
                     print(f"ERROR: requested partition missing: {path}")
                     sys.exit(1)
-                print(f"Using CLI date {dt.isoformat()} → {path}")
+                print(f"Using CLI date {dt.isoformat()} -> {path}")
                 return path, (y, mo, d)
             except ValueError:
                 continue
         print(f"ERROR: CLI date '{cli_arg_date}' not YYYY-MM-DD or YYYYMMDD")
         sys.exit(1)
 
-    latest = _find_latest_partition(PQ_BASE)
-    if latest is None:
-        print(f"ERROR: no partitions found under {PQ_BASE}")
+    # 2. Yesterday's partition (system date - 1 day)
+    today = datetime.today().date()
+    yest = today - timedelta(days=1)
+    y, mo, d = f'{yest.year:04d}', f'{yest.month:02d}', f'{yest.day:02d}'
+    yest_path = _hive_path(y, mo, d)
+    if os.path.exists(yest_path):
+        print(f"Using yesterday's partition: {yest_path}")
+        return yest_path, (y, mo, d)
+
+    print(f"WARN: yesterday's partition missing: {yest_path}")
+
+    # 3. Fallback: latest partition strictly before today
+    pattern = os.path.join(PQ_BASE, 'year=*', 'month=*', 'day=*')
+    parsed = []
+    for p in glob.glob(pattern):
+        m = re.search(r'year=(\d{4})/month=(\d{2})/day=(\d{2})',
+                      p.replace('\\', '/'))
+        if m:
+            py, pmo, pd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            try:
+                pdate = datetime(py, pmo, pd).date()
+            except ValueError:
+                continue
+            if pdate < today:
+                parsed.append((pdate, py, pmo, pd))
+    if not parsed:
+        print(f"ERROR: no partitions found under {PQ_BASE} before {today}")
         sys.exit(1)
-    y, mo, d = latest
-    probe = _hive_path(y, mo, d)
-    print(f"Probing latest partition: {probe}")
-    if not os.path.exists(probe):
-        print(f"ERROR: probe file missing: {probe}")
-        sys.exit(1)
 
-    try:
-        tbdate_raw = pl.read_parquet(probe, columns=['TBDATE']) \
-                       .select(pl.col('TBDATE').first()).item()
-        reptdate = _parse_tbdate(tbdate_raw)
-    except Exception as e:
-        print(f"WARN: cannot parse TBDATE from probe ({e}); using partition date {y}-{mo}-{d}")
-        reptdate = datetime(int(y), int(mo), int(d)).date()
-
-    y2, mo2, d2 = f'{reptdate.year:04d}', f'{reptdate.month:02d}', f'{reptdate.day:02d}'
-    preferred = _hive_path(y2, mo2, d2)
-    if os.path.exists(preferred):
-        print(f"Using TBDATE-derived partition: {preferred}")
-        return preferred, (y2, mo2, d2)
-
-    print(f"WARN: TBDATE={reptdate.isoformat()} but partition {preferred} missing.")
-    print(f"      Falling back to latest available: {probe}")
-    return probe, (y, mo, d)
+    pdate, py, pmo, pd = max(parsed)
+    fb_path = _hive_path(f'{py:04d}', f'{pmo:02d}', f'{pd:02d}')
+    print(f"WARN: falling back to latest partition before today: {fb_path}")
+    return fb_path, (f'{py:04d}', f'{pmo:02d}', f'{pd:02d}')
 
 
 # ------------------------------------------------------------------
@@ -470,7 +461,7 @@ def main() -> int:
                         elif odc == '13': branch_data[branch]['ODDH']  += od_bal
                         elif odc == '17': branch_data[branch]['ODCAG'] += od_bal
 
-            # Interest routing (Islamic — differs from conventional)
+            # Interest routing (Islamic - differs from conventional)
             if custcd in INTEREST_CUSTCODES and deptype in ('S','D','N','C'):
                 if prodcd in ('42110','42120','42130','42310','42320','42133'):
                     branch_data[branch]['INTP'] += intpaybl
@@ -530,7 +521,7 @@ def main() -> int:
         else:
             print(f"  Mid-week (Day {reptday}): append (dedupe on REPTDATE)")
             if not _sas_table_exists(sas, SAS_LIBREF, table_name):
-                print(f"  NOTE: {table_name} not found — bootstrapping fresh table.")
+                print(f"  NOTE: {table_name} not found - bootstrapping fresh table.")
                 _write_df_to_sas(sas, df_melw, SAS_LIBREF, table_name)
             else:
                 try:
