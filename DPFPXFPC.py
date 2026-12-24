@@ -12,7 +12,7 @@ import polars as pl
 import pyreadstat
 
 # ===================================================================
-# REPORT DATE — match what eibdcitx.py uses (today - 1)
+# REPORT DATE - match what eibdcitx.py uses (today - 1)
 # ===================================================================
 today = date.today() - timedelta(days=1)
 REPTDAY   = f"{today.day:02d}"
@@ -22,7 +22,7 @@ REPTYEAR4 = f"{today.year:04d}"
 RDATE     = today.strftime("%d/%m/%y")
 
 # ===================================================================
-# PATHS — SAS-derived. Edit only if your env differs.
+# PATHS - SAS-derived. Edit only if your env differs.
 # ===================================================================
 PATHS = {
     "DPFL":       f"/host_pq/mis/input/textfile/dci/DPFL_BRH_{REPTYEAR4}{REPTMON}{REPTDAY}.txt",
@@ -31,7 +31,7 @@ PATHS = {
     "CFA":        f"/sasdata/rawdata/deposit/DPCFATXT_{REPTYEAR4}{REPTMON}{REPTDAY}",
     "FNT":        f"/sasdata/rawdata/deposit/DPCFARNT_{REPTYEAR4}{REPTMON}{REPTDAY}",
     "EQRATE":     f"/dwh/eq_d/eqrate{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat",
-    "CRA_EQ":     f"/dwh/eq_d/cra{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat",   # <-- EQRT.CRA{yy}{mm}{dd}
+    "CRA_EQ":     f"/dwh/eq_d/cra{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat",
     "MNITB_SAV":  f"/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat",
     "MNITB_CUR":  f"/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat",
     "DCID":       f"/dwh/dci/dcid{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat",
@@ -42,8 +42,7 @@ CFA_RECORD_LENGTH = 1015
 FNT_RECORD_LENGTH = 1912
 
 # ===================================================================
-# EBCDIC / packed-decimal decoders (copied from eibdcitx.py so this
-# script is self-contained)
+# EBCDIC / packed-decimal decoders (self-contained)
 # ===================================================================
 def decode_ebcdic_text(raw):
     try:
@@ -83,7 +82,7 @@ def parse_ebcdic_yymmdd10(text):
     return text
 
 # ===================================================================
-# Layouts — SAS-derived. CRA 1017, CFA 1015, FNT 1912.
+# Layouts - SAS-derived. CRA 1017, CFA 1015, FNT 1912.
 # NOTE: offsets are 0-based; SAS @nnn is 1-based.
 # ===================================================================
 CRA_LAYOUT = [
@@ -98,7 +97,7 @@ CRA_LAYOUT = [
     ("TENOR",         485,   2, "pd",   0),
     ("INV_STATUS",    487,   3, "text", 0),
     ("ACCINT",        493,   8, "pd",   6),
-    ("CUSTCODE_DB2",  838,   2, "text", 0),   # SAS: $EBCDIC2 then INPUT(...,2.)
+    ("CUSTCODE_DB2",  838,   2, "text", 0),
 ]
 
 CFA_LAYOUT = [
@@ -106,7 +105,7 @@ CFA_LAYOUT = [
     ("CUSTICKETNO",     6,  60, "text", 0),
     ("INVCURAC",       66,   6, "pd",   0),
     ("CUSTNAME",       72, 140, "text", 0),
-    ("TRANCHE",       392,  50, "text", 0),   # <-- SAS @393 $EBCDIC50
+    ("TRANCHE",       392,  50, "text", 0),
     ("INVAMT",        442,   7, "pd",   2),
     ("STARTDT",       449,  10, "date", 0),
     ("MATDT",         459,  10, "date", 0),
@@ -176,7 +175,7 @@ def load_ebcdic_records(path, record_length, layout, name):
     return pl.DataFrame(rows) if rows else pl.DataFrame()
 
 # ===================================================================
-# SECTION 1 — File existence
+# SECTION 1 - File existence
 # ===================================================================
 def section_files():
     hdr("1. INPUT FILE EXISTENCE")
@@ -185,17 +184,16 @@ def section_files():
         size = f"{os.path.getsize(p):,}" if exists else "MISSING"
         print(f"  {k:<12} {'OK ' if exists else 'ERR'}  {size:>12}  {p}")
 
-    # CRA/CFA may have .txt suffix fallback
     for k in ("CRA", "CFA"):
         p = PATHS[k]
         if not os.path.exists(p) and os.path.exists(p + ".txt"):
             print(f"  {k:<12} NOTE  .txt exists: {p}.txt")
 
 # ===================================================================
-# SECTION 2 — EQRT.CRA (the missing file from your Python)
+# SECTION 2 - EQRT.CRA (the missing file from your Python)
 # ===================================================================
 def section_cra_eq():
-    hdr("2. EQRT.CRA{yy}{mm}{dd}.sas7bdat  (RMCRA/FXCRA source — MISSING from your Python)")
+    hdr("2. EQRT.CRA{yy}{mm}{dd}.sas7bdat  (RMCRA/FXCRA source - MISSING from your Python)")
     path = PATHS["CRA_EQ"]
     if not os.path.exists(path):
         print(f"  [ERR] FILE NOT FOUND: {path}")
@@ -207,7 +205,6 @@ def section_cra_eq():
         return
     show_columns(df, "CRA_EQ")
 
-    # SAS expects these column names (RENAME= in DATA RMCRA)
     expected = {
         "DEALREF":        "TICKETNO",
         "CURRENCY":       "INVCURR",
@@ -225,7 +222,6 @@ def section_cra_eq():
         present = src in df.columns
         print(f"  {src:<18} {'OK ' if present else 'MISSING'}  -> {dst or '(kept)'}")
 
-    # Filter exactly as SAS does
     sub("SAS filter: STARTDT <= INDATES < MATDT AND CUSTCODE >= 80")
     work = df
     rename = {k: v for k, v in expected.items() if v}
@@ -237,7 +233,6 @@ def section_cra_eq():
               .cast(pl.Int64, strict=False).alias("CUSTCODE")
         )
     if all(c in work.columns for c in ("STARTDT", "MATDT")):
-        # normalize types to date string for comparison
         if work["STARTDT"].dtype != pl.Utf8:
             work = work.with_columns(
                 pl.col("STARTDT").cast(pl.Utf8).str.slice(0, 10).alias("STARTDT"),
@@ -247,7 +242,7 @@ def section_cra_eq():
         before = work.height
         work = work.filter(
             (pl.col("STARTDT") <= today_s)
-            & (today_s < pl.col("MATDT"))   # strict < on MATDT
+            & (today_s < pl.col("MATDT"))
             & (pl.col("CUSTCODE") >= 80)
         )
         print(f"  {before:,} -> {work.height:,} rows after date+custcode filter")
@@ -262,7 +257,7 @@ def section_cra_eq():
         print(f"  RMCRA (MYR): {myr.height:,} rows")
         print(f"  FXCRA (FCY): {fcy.height:,} rows")
 
-        sub("RMCRA sample (MYR — expect the 3 FXRA rows)")
+        sub("RMCRA sample (MYR - expect the 3 FXRA rows)")
         cols = [c for c in ("CUSTICKETNO","CUSTNAME","INVCURR","CUSTCODE","ACCINT") if c in myr.columns]
         if cols:
             print(myr.select(cols).head(20))
@@ -271,7 +266,7 @@ def section_cra_eq():
             print(f"\n  FXRA rows in RMCRA: {fx.height}")
             print(fx.select(cols).head(20) if fx.height else "  (none)")
 
-        sub("FXCRA sample (FCY — expect the ANZ row)")
+        sub("FXCRA sample (FCY - expect the ANZ row)")
         if cols:
             print(fcy.select(cols).head(20))
         if "CUSTNAME" in fcy.columns:
@@ -283,7 +278,7 @@ def section_cra_eq():
                 print(anz.select(more).head(20))
 
 # ===================================================================
-# SECTION 3 — CRA / CFA / FNT raw EBCDIC
+# SECTION 3 - CRA / CFA / FNT raw EBCDIC
 # ===================================================================
 def section_cra_cfa():
     hdr("3. CRA / CFA / FNT raw EBCDIC files")
@@ -301,11 +296,9 @@ def section_cra_cfa():
             continue
         show_columns(df, key)
 
-        # CUSTCODE_DB2 decode check
         if "CUSTCODE_DB2" in df.columns:
             print("  CUSTCODE_DB2 sample:", df["CUSTCODE_DB2"].head(10).to_list())
 
-        # INV_STATUS distinct values — critical for VALID_STATUSES check
         if "INV_STATUS" in df.columns:
             print("\n  INV_STATUS value counts:")
             print(df.group_by("INV_STATUS").len().sort("len", descending=True))
@@ -322,25 +315,23 @@ def section_cra_cfa():
             if unexpected:
                 print(f"  *** Statuses in file not in SAS valid list: {sorted(unexpected)} ***")
 
-        # FXRA rows in CRA/CFA files (should be absent — they live in EQRT.CRA)
         if "CUSTICKETNO" in df.columns:
             fx = df.filter(pl.col("CUSTICKETNO").cast(pl.Utf8).str.contains("FXRA"))
             print(f"\n  FXRA rows in {key} file: {fx.height}")
             if fx.height:
-                print("  (surprising — FXRA should come from EQRT.CRA, not this file)")
+                print("  (surprising - FXRA should come from EQRT.CRA, not this file)")
                 print(fx.select([c for c in ("CUSTICKETNO","INV_STATUS","INVCURAC") if c in fx.columns]).head(10))
             anz = df.filter(pl.col("CUSTNAME").cast(pl.Utf8).str.contains("ANZ")) if "CUSTNAME" in df.columns else pl.DataFrame()
             if anz.height:
                 print(f"\n  ANZ rows in {key} file: {anz.height}")
                 print(anz.select([c for c in ("CUSTICKETNO","CUSTNAME","INV_STATUS","INVCURAC") if c in anz.columns]).head(10))
 
-        # CFA TRANCHE check
         if key == "CFA":
             if "TRANCHE" in df.columns:
                 print(f"\n  CFA TRANCHE populated: {df['TRANCHE'].is_not_null().sum()} / {df.height}")
                 print("  TRANCHE sample:", df["TRANCHE"].head(5).to_list())
             else:
-                print("\n  *** CFA has no TRANCHE column — layout is wrong ***")
+                print("\n  *** CFA has no TRANCHE column - layout is wrong ***")
 
     sub("FNT")
     p = PATHS["FNT"]
@@ -370,7 +361,6 @@ def section_cra_cfa():
         print("  FNT sample:")
         print(fnt.head(5))
 
-        # Join test: CFA.TRANCHE -> FNT.TRANCHE
         cfa_path = PATHS["CFA"]
         if not os.path.exists(cfa_path) and os.path.exists(cfa_path + ".txt"):
             cfa_path = cfa_path + ".txt"
@@ -383,7 +373,7 @@ def section_cra_cfa():
             print(joined.group_by("INVCURR").len().sort("len", descending=True))
 
 # ===================================================================
-# SECTION 4 — EQFL (the interbank / customer EQ source)
+# SECTION 4 - EQFL (the interbank / customer EQ source)
 # ===================================================================
 def section_eqfl():
     hdr("4. EQFL pipe-delimited file")
@@ -408,7 +398,7 @@ def section_eqfl():
         print(f"  line 1 (header? FIRSTOBS=2 in SAS): {lines[0][:120]!r}")
         print(f"  line 2: {lines[1][:120]!r}")
     data = []
-    for line in lines[1:]:   # SAS FIRSTOBS=2
+    for line in lines[1:]:
         if not line.strip():
             continue
         fields = line.split("|")
@@ -435,7 +425,6 @@ def section_eqfl():
         print("\n  INVCURR value counts:")
         print(df.group_by("INVCURR").len().sort("len", descending=True))
 
-    # ANZ row
     if "CUSTNAME" in df.columns:
         anz = df.filter(pl.col("CUSTNAME").str.contains("ANZ"))
         print(f"\n  ANZ rows in EQFL: {anz.height}")
@@ -445,20 +434,17 @@ def section_eqfl():
         fx = df.filter(pl.col("CUSTICKETNO").str.contains("FXRA"))
         print(f"\n  FXRA rows in EQFL: {fx.height}")
 
-    # Date filter parity check
     if all(c in df.columns for c in ("STARTDT","MATDT")):
         today_s = today.strftime("%Y-%m-%d")
-        # EQFL dates come in as YYMMDD10 SAS format -> usually yyyy-mm-dd already
         s = df["STARTDT"].str.slice(0, 10)
         m = df["MATDT"].str.slice(0, 10)
         keep = (s <= today_s) & (m >= today_s)
         print(f"\n  STARTDT <= {today_s} <= MATDT: {int(keep.sum()):,} / {df.height:,}")
-        # strict version used by EQRT.CRA path
         keep_strict = (s <= today_s) & (m > today_s)
         print(f"  STARTDT <= {today_s} <  MATDT: {int(keep_strict.sum()):,} / {df.height:,}")
 
 # ===================================================================
-# SECTION 5 — EQRATE
+# SECTION 5 - EQRATE
 # ===================================================================
 def section_eqrate():
     hdr("5. EQRATE")
@@ -478,10 +464,10 @@ def section_eqrate():
         usd = df.filter(pl.col(ccy_col).cast(pl.Utf8) == "USD")
         print(f"\n  USD present: {usd.height > 0}")
     else:
-        print("  *** No CURRENCY/INVCURR column — join will fail ***")
+        print("  *** No CURRENCY/INVCURR column - join will fail ***")
 
 # ===================================================================
-# SECTION 6 — MNITB / DCID
+# SECTION 6 - MNITB / DCID
 # ===================================================================
 def section_mnitb_dcid():
     hdr("6. MNITB and DCID")
@@ -526,7 +512,7 @@ def section_mnitb_dcid():
         print(f"  CUSTCODE nulls: {df['CUSTCODE'].is_null().sum():,}")
 
 # ===================================================================
-# SECTION 7 — DPFL
+# SECTION 7 - DPFL
 # ===================================================================
 def section_dpfl():
     hdr("7. DPFL fixed-width")
@@ -540,7 +526,6 @@ def section_dpfl():
     if lines:
         print(f"  line 1 (FIRSTOBS=2 in SAS): {lines[0][:120]!r}")
         print(f"  line 2: {lines[1][:120]!r}")
-    # Check line-1 header would be parsed as a data row by the Python loader
     if len(lines) > 1:
         first = lines[0]
         widths = [7, 26, 20, 5, 11, 11, 15]
@@ -556,18 +541,16 @@ def section_dpfl():
         print(f"  line 3 (first real data): {lines[2][:120]!r}")
 
 # ===================================================================
-# SECTION 8 — Reconstruct expected counts (what SAS would produce)
+# SECTION 8 - Reconstruct expected counts (what SAS would produce)
 # ===================================================================
 def section_expected_counts():
     hdr("8. EXPECTED ROW COUNTS (SAS logic reconstruction)")
 
-    # --- CRA ---
     cra_path = PATHS["CRA"]
     if not os.path.exists(cra_path) and os.path.exists(cra_path + ".txt"):
         cra_path = cra_path + ".txt"
     cra = load_ebcdic_records(cra_path, CRA_RECORD_LENGTH, CRA_LAYOUT, "CRA")
 
-    # --- CFA + FNT ---
     cfa_path = PATHS["CFA"]
     if not os.path.exists(cfa_path) and os.path.exists(cfa_path + ".txt"):
         cfa_path = cfa_path + ".txt"
@@ -614,7 +597,6 @@ def section_expected_counts():
             print("  CFA INVCURR after FNT:")
             print(cfa_f.group_by("INVCURR").len().sort("len", descending=True))
 
-    # --- CRA_EQ ---
     if os.path.exists(PATHS["CRA_EQ"]):
         eq, _ = safe_load_sas(PATHS["CRA_EQ"])
         if eq is not None and eq.height:
@@ -645,15 +627,14 @@ def section_expected_counts():
                     print("  CRA_EQ INVCURR split:")
                     print(eq_f.group_by("INVCURR").len().sort("len", descending=True))
     else:
-        print(f"\n  CRA_EQ MISSING — expected 3 MYR FXRA + 1 FCY ANZ rows will be absent")
+        print(f"\n  CRA_EQ MISSING - expected 3 MYR FXRA + 1 FCY ANZ rows will be absent")
 
 # ===================================================================
-# SECTION 9 — Known-bug checklist (self-contained verifications)
+# SECTION 9 - Known-bug checklist
 # ===================================================================
 def section_bug_checklist():
     hdr("9. KNOWN-BUG CHECKLIST")
 
-    # 9.1 VALID_STATUSES
     print("\n[9.1] VALID_STATUSES in eibdcitx.py vs SAS")
     sas_valid = {"ACT","CEP","CEU","CCU","CMU","FEP","FEU","FCU","FMU","FAC"}
     py_valid  = {"ACT","CEP","CEU","CCU","CMU","FAC"}
@@ -661,53 +642,45 @@ def section_bug_checklist():
     print(f"  Python: {sorted(py_valid)}")
     print(f"  Missing from Python: {sorted(sas_valid - py_valid)}")
 
-    # 9.2 .abs() bug
     print("\n[9.2] Sign handling")
     print("  SAS EQFL path: IF x < 0 THEN x = x*(-1)  (conditional, positive-ize)")
     print("  SAS RMCRA/FXCRA: ACCINT = ACCINT*(-1)     (unconditional negation)")
     print("  Python current: .abs() on all five columns (unconditional positive-ize)")
     print("  -> Diverges for ANZ FCY row where ACCINT should stay NEGATIVE (-14888.93).")
 
-    # 9.3 CUSTCODE coalesce fallback
     print("\n[9.3] CUSTCODE join semantics (CRA/CFA -> DEPO)")
     print("  SAS: MERGE DPCRA(IN=A) DEPO; BY INVCURAC; IF A; IF CUSTCODE >= 80;")
     print("       -> CUSTCODE comes ONLY from DEPO; unmatched rows have null CUSTCODE and are dropped.")
     print("  Python: pl.coalesce([CUSTCODE_DEPO, CUSTCODE_DB2])")
     print("       -> Keeps CRA rows SAS drops. Diverges if any CRA row's INVCURAC is not in DEPO.")
 
-    # 9.4 Header skip
     print("\n[9.4] Header row skip")
     print("  SAS: DPFL FIRSTOBS=2, EQFL FIRSTOBS=2, CRA/CFA/FNT FIRSTOBS=1")
     print("  Python: load_fixed_width_file / load_eqfl_file read ALL lines (no skip).")
     print("       -> Junk header row enters DPST/EQFL; may be silently dropped downstream,")
     print("          or may pollute row counts. Verify with section 7 / section 4 output.")
 
-    # 9.5 CFA TRANCHE
     print("\n[9.5] CFA TRANCHE + FNT join")
     print("  SAS: CFA INPUT includes @393 TRANCHE $EBCDIC50, then MERGE CFA FNT BY TRANCHE.")
     print("  Python: CFA layout has NO TRANCHE field; FNT is never loaded.")
     print("  -> CFA INVCURR is wrong: Python hard-codes CRA004->USD, else MYR.")
 
-    # 9.6 Date comparison divergence
     print("\n[9.6] Date comparison")
     print("  SAS EQFL:   STARTDT <= INDATES <= MATDT   (inclusive both ends)")
     print("  SAS CRA_EQ: STARTDT <= INDATES <  MATDT   (strict on MATDT)")
     print("  Python:     (STARTDT <= today) & (MATDT >= today)  [inclusive]")
     print("  -> EQFL path OK. CRA_EQ path must use '<' on MATDT.")
 
-    # 9.7 FISSCODE string vs numeric
     print("\n[9.7] FISSCODE filter")
     print("  SAS: IF FISSCODE >= 80;  (numeric comparison, FISSCODE is $2 char field -> auto-numeric)")
     print("  Python: eqi.filter(pl.col('FISSCODE') >= '80')  (STRING comparison)")
     print("  -> Works for '84' but breaks for ' 84' with leading space, or non-2-char values.")
 
-    # 9.8 Dedup / join explosion
     print("\n[9.8] Join explosion vs SAS BY-merge")
     print("  SAS MERGE ... BY KEY is 1-to-1; duplicate keys are consumed, not exploded.")
     print("  Polars join(how='inner'/'left') EXPLODES duplicate keys.")
     print("  -> Check DCID, EQC, EQI for duplicate TICKETNO (see sections 6 and 4).")
 
-    # 9.9 Column widths
     print("\n[9.9] Output column widths (SAS FORMAT vs Python f-string)")
     sas_fmt = {
         "CUSTICKETNO": ("$30.", 30), "TICKETNO": ("$7.", 7), "CUSTNAME": ("$27.", 27),
@@ -737,7 +710,7 @@ def section_bug_checklist():
         for k, fmt, w, pw in mismatches:
             print(f"    {k:<14} SAS {fmt:<10} width={w:<3}  Python width={pw}")
     else:
-        print("  All widths match (unlikely — verify manually).")
+        print("  All widths match (unlikely - verify manually).")
     print("  NOTE: SAS OBS column is 3-wide, Python uses {obs:>4}.")
 
 # ===================================================================
