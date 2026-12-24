@@ -374,6 +374,18 @@ def process_utsas(rep_date):
 # CIS EQUITY (hive parquet) -> CISEQ
 # =============================================================================
 def process_cis_equity(rep_date):
+    """
+    Reads CIS_CUST_DAILY.parquet and returns equity account records.
+
+    Uses PyArrow to read + filter (bypasses a Polars Parquet panic
+    'mid > len' that occurs on this file with the installed Polars version).
+    Converted to a Polars DataFrame afterwards so the rest of the function
+    is unchanged.
+    """
+    import pyarrow.parquet as pq
+    import pyarrow.compute as pc
+    import pyarrow as pa
+
     y, m, d = rep_date['year'], rep_date['month'], rep_date['day_of_month']
     candidates = [
         f"{CIS_PARQUET_ROOT}year={y}/month={m:02d}/day={d:02d}/CIS_CUST_DAILY.parquet",
@@ -384,28 +396,83 @@ def process_cis_equity(rep_date):
         return []
     print(f"  Using CIS file: {cis_file}")
 
-    lf = pl.scan_parquet(cis_file, hive_partitioning=False)
-    try:
-        names = lf.collect_schema().names()
-    except AttributeError:
-        names = lf.columns
-    ren = {c: c.lower() for c in names if c != c.lower()}
-    if ren:
-        lf = lf.rename(ren)
-    low = [c.lower() for c in names]
-    need = ['acctcode', 'prisec', 'acctno', 'custno', 'aliaskey', 'alias', 'custname', 'newic']
-    cols = [c for c in need if c in low]
-    if not require('acctcode' in cols and 'prisec' in cols,
+    # --- Inspect schema with PyArrow (cheap, no data read) -----------------
+    pf = pq.ParquetFile(cis_file)
+    arrow_schema = pf.schema_arrow
+    raw_names = [f.name for f in arrow_schema]
+    lower_to_orig = {n.lower(): n for n in raw_names}
+    low = [n.lower() for n in raw_names]
+
+    need = ['acctcode', 'prisec', 'acctno', 'custno',
+            'aliaskey', 'alias', 'custname', 'newic']
+    requested = [lower_to_orig[c] for c in need if c in lower_to_orig]
+
+    if not require('acctcode' in lower_to_orig and 'prisec' in lower_to_orig,
                    f"CIS parquet lacks acctcode/prisec. Columns: {low}"):
         return []
-    has_newic = 'newic' in cols
 
-    df = (lf.select(cols)
-            .filter((pl.col('acctcode').cast(pl.Utf8).str.strip_chars() == 'EQC') &
-                    (pl.col('prisec').cast(pl.Float64, strict=False) == 901))
-            .collect())
+    has_newic = 'newic' in lower_to_orig
+
+    acct_col = lower_to_orig['acctcode']
+    pris_col = lower_to_orig['prisec']
+
+    # --- Read + filter with PyArrow (streams row groups, low memory) -------
+    kept_batches = []                 # list of pyarrow.RecordBatch
+    total_read = 0
+    total_kept = 0
+    for batch in pf.iter_batches(columns=requested, batch_size=500_000):
+        total_read += batch.num_rows
+
+        # acctcode (string) stripped == 'EQC'
+        acct_arr = batch.column(acct_col)
+        try:
+            acct_utf8 = pc.cast(acct_arr, 'utf8')
+        except Exception:
+            acct_utf8 = acct_arr
+        eqc_mask = pc.equal(
+            pc.utf8_trim_whitespace(acct_utf8),
+            'EQC'
+        )
+
+        # prisec numeric == 901 (handle string/float/int)
+        pris_arr = batch.column(pris_col)
+        try:
+            pris_num = pc.cast(pris_arr, 'float64')
+        except Exception:
+            pris_num = pris_arr
+        pris_mask = pc.equal(pris_num, 901)          # plain literal, auto-broadcast
+
+        mask = pc.and_(eqc_mask, pris_mask)
+
+        filtered = batch.filter(mask)
+        n_keep = filtered.num_rows
+        total_kept += n_keep
+        if n_keep:
+            kept_batches.append(filtered)            # keep RecordBatch
+
+    print(f"    CIS rows scanned: {total_read:,}  ->  kept (EQC/901): {total_kept:,}")
+
+    if not kept_batches:
+        print("    CIS equity rows after filter: 0")
+        return []
+
+    # Build a single Table from the kept RecordBatches (correct API)
+    table = pa.Table.from_batches(kept_batches)
+    df = pl.from_arrow(table)
+
+    # Normalise to lowercase column names (match original behaviour)
+    ren = {c: c.lower() for c in df.columns if c != c.lower()}
+    if ren:
+        df = df.rename(ren)
+
+    # Ensure the expected columns exist (default nulls) so downstream code is safe
+    for c in need:
+        if c not in df.columns:
+            df = df.with_columns(pl.lit(None).alias(c))
+
     print(f"    CIS equity rows after filter: {len(df):,}")
 
+    # --- Build records (same as original) ----------------------------------
     records = []
     for row in df.iter_rows(named=True):
         newic = row.get('newic') if has_newic else ''
