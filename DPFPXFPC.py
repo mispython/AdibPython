@@ -1,58 +1,54 @@
-# detect_record_len.py
-from collections import Counter
-from pathlib import Path
 
-def detect_record_length(file_path):
-    raw = Path(file_path).read_bytes()
-    size = len(raw)
-    print(f"\n{file_path}")
-    print(f"  size = {size:,}")
+/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCRATXT_20261223
+  size = 1,830,600
+  candidate record starts: 81216
+  most common gaps between candidates:
+         1  (67416 times)
+        12  (2399 times)
+         8  (1623 times)
+        17  (1567 times)
+       413  (1560 times)
+       192  (1545 times)
+       169  (1201 times)
+       174  (1012 times)
+       149  (598 times)
+       151  (584 times)
+  brute-force record length scan:
+  top record lengths by 'starts with 3 EBCDIC digits' ratio:
+    L= 1017  n_records= 1800  ratio=1.000
+    L=  936  n_records= 1955  ratio=0.120
+    L= 1197  n_records= 1529  ratio=0.118
+    L= 1071  n_records= 1709  ratio=0.118
+    L= 1089  n_records= 1680  ratio=0.117
+    L=  882  n_records= 2075  ratio=0.116
+    L= 1161  n_records= 1576  ratio=0.116
+    L= 1062  n_records= 1723  ratio=0.115
+    L= 1026  n_records= 1784  ratio=0.115
+    L=  963  n_records= 1900  ratio=0.115
 
-    # BRANCH = 3 EBCDIC digits at offset 0 of each record.
-    # CUSTICKETNO starts at offset 6 with 3 EBCDIC digits (e.g. '156' or 'TMR').
-    # Actually CUSTICKETNO starts with a 3-char code that can be letters OR digits.
-    # So use a looser pattern: 3 EBCDIC digits at offset 0, and 3 EBCDIC
-    # alphanumerics at offset 6.
-    def is_ebcdic_alnum(b):
-        return (0xF0 <= b <= 0xF9) or (0xC1 <= b <= 0xC9) or (0xD1 <= b <= 0xD9) \
-            or (0xE2 <= b <= 0xE9) or (0x81 <= b <= 0x89) or (0x91 <= b <= 0x99) \
-            or (0xA2 <= b <= 0xA9) or 0x40 == b
-
-    candidates = []
-    for i in range(0, size - 10):
-        b0, b1, b2 = raw[i], raw[i+1], raw[i+2]
-        if not (0xF0 <= b0 <= 0xF9 and 0xF0 <= b1 <= 0xF9 and 0xF0 <= b2 <= 0xF9):
-            continue
-        # next 3 bytes after BRANCH (offset 3-5) and offset 6-8 should be alnum
-        if all(is_ebcdic_alnum(raw[i+k]) for k in (3, 4, 5, 6, 7, 8)):
-            candidates.append(i)
-
-    print(f"  candidate record starts: {len(candidates)}")
-    if len(candidates) > 1:
-        diffs = Counter(candidates[i+1] - candidates[i] for i in range(len(candidates)-1))
-        print(f"  most common gaps between candidates:")
-        for gap, count in diffs.most_common(10):
-            print(f"    {gap:>6}  ({count} times)")
-
-    # Also try: treat every L in [800..1200] and count how many "records"
-    # start with 3 EBCDIC digits at offset 0.
-    print(f"  brute-force record length scan:")
-    best = []
-    for L in range(800, 1201):
-        if L >= size:
-            continue
-        # count records (excluding last partial) that start with 3 EBCDIC digits
-        n = size // L
-        ok = 0
-        for k in range(n):
-            b0, b1, b2 = raw[k*L], raw[k*L+1], raw[k*L+2]
-            if 0xF0 <= b0 <= 0xF9 and 0xF0 <= b1 <= 0xF9 and 0xF0 <= b2 <= 0xF9:
-                ok += 1
-        best.append((ok / n if n else 0, L, n))
-    best.sort(reverse=True)
-    print(f"  top record lengths by 'starts with 3 EBCDIC digits' ratio:")
-    for ratio, L, n in best[:10]:
-        print(f"    L={L:>5}  n_records={n:>5}  ratio={ratio:.3f}")
-
-detect_record_length("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCRATXT_20261223")
-detect_record_length("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223")
+/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223
+  size = 74,095
+  candidate record starts: 3128
+  most common gaps between candidates:
+         1  (2581 times)
+        12  (91 times)
+        17  (74 times)
+       413  (73 times)
+       192  (65 times)
+         8  (65 times)
+       167  (54 times)
+       174  (48 times)
+       147  (18 times)
+       151  (16 times)
+  brute-force record length scan:
+  top record lengths by 'starts with 3 EBCDIC digits' ratio:
+    L= 1015  n_records=   73  ratio=1.000
+    L=  812  n_records=   91  ratio=0.407
+    L= 1109  n_records=   66  ratio=0.182
+    L= 1178  n_records=   62  ratio=0.177
+    L=  865  n_records=   85  ratio=0.165
+    L= 1012  n_records=   73  ratio=0.164
+    L= 1187  n_records=   62  ratio=0.161
+    L=  980  n_records=   75  ratio=0.160
+    L=  978  n_records=   75  ratio=0.160
+    L= 1158  n_records=   63  ratio=0.159
