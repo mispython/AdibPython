@@ -1,55 +1,283 @@
-                                                    PUBLIC BANK BERHAD                                                            15:22 Thursday, December 24, 2026   1
-                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT 23/12/26
- Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
-   1 BSR/CRA001/000001                     LEOW KIM LENG WENDY                  96 129      5021907425                MYR                  100000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      33.53      33.53       0.00       0.00
-   2 SUA/CRA001/000001                     NG EK CHEONG                         95 287      4353940104                MYR                  100000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      33.53      33.53       0.00       0.00
-   3 SUA/CRA001/000003                     AGUSTINA                             96 287      6498056116                MYR                  100000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      33.53      33.53       0.00       0.00
-   4 TNM/CRA008/000001                     DENG JIANFENG                        96 197      5121299507                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30     763.84     763.84       0.00       0.00
-   5 MKA/CRA001/000002                     YOO AEKYOUNG                         95 269      6362746314                MYR                  100000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      33.53      33.53       0.00       0.00
-   6 KLC/CRA001/000016                     CHOU DACHANG                         96 168      5047518128                MYR                  400000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30     134.14     134.14       0.00       0.00
-   7 KLC/CRA001/000017                     GUO YUE                              96 168      5051139819                MYR                  300000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30     100.60     100.60       0.00       0.00
-   8 KLC/CRA001/000018                     CHOU, SA-LI @ SALLY CHOU             96 168      5087103233                MYR                 2000000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30     670.68     670.68       0.00       0.00
-   9 PSG/CRA001/000026                     LIEW HUN SANG                        95 146      5106947033                MYR                  150000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      50.30      50.30       0.00       0.00
-  10 MKA/CRA001/000009                     WONG SIEW HWA                        95 269      5047240203                MYR                  100000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30      33.53      33.53       0.00       0.00
-  11 KLC/CRA001/000046                     SHUANGYAN QIAN                       96 168      5054699212                MYR                  300000.00         0.00      5    1.0000000  4.08000 Outstanding      19/06/25     19/06/30     100.60     100.60       0.00       0.00
-  12 KLC/CRA003/000072                     SHUANGYAN QIAN                       96 168      5054699212                MYR                  200000.00         0.00      5    1.0000000  4.20000 Outstanding      10/10/25     10/10/30    1656.99    1656.99       0.00       0.00
-  13 PTS/CRA003/000015                     LI YULING                            95 126      5042180833                MYR                  450000.00         0.00      5    1.0000000  4.20000 Outstanding      10/10/25     10/10/30    3728.22    3728.22       0.00       0.00
-  14 KKU/CRA003/000019                     CHEN YAN                             96 033      5105402200                MYR                  100000.00         0.00      5    1.0000000  4.20000 Outstanding      10/10/25     10/10/30     828.49     828.49       0.00       0.00
-  15 JRC/CRA005/000008                     JIN, WEI                             96 003      5069443023                MYR                  100000.00         0.00      3    1.0000000  4.06000 Outstanding      28/01/26     29/01/29     634.03     634.03       0.00       0.00
-  16 SSH/CRA005/000005                     LADDA SAE-YUAN                       96 230      4562117718                MYR                  100000.00         0.00      3    1.0000000  4.06000 Outstanding      28/01/26     29/01/29     634.03     634.03       0.00       0.00
-  17 JRC/CRA005/000009                     SHEN JIA                             96 003      5088021518                MYR                  100000.00         0.00      3    1.0000000  4.06000 Outstanding      28/01/26     29/01/29     634.03     634.03       0.00       0.00
-  18 JYK/CRA005/000098                     KHOO KIM KEE                         95 009      5076602735                MYR                  100000.00         0.00      3    1.0000000  4.06000 Outstanding      28/01/26     29/01/29     634.03     634.03       0.00       0.00
-  19 MKA/CRA006/000016                     YOO AEKYOUNG                         95 269      6362746314                MYR                  750000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     842.47     842.47       0.00       0.00
-  20 MLB/CRA006/000006                     FOONG CHEE SING                      95 080      5121486835                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     224.66     224.66       0.00       0.00
-  21 PTS/CRA006/000025                     AGNES KUA HUN CHOO                   95 126      5119986028                MYR                  100000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     112.33     112.33       0.00       0.00
-  22 SMY/CRA006/000019                     YANG CHAO-WEN                        96 022      4686513215                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     224.66     224.66       0.00       0.00
-  23 JYK/CRA006/000110                     KHOO KIM KEE                         95 009      5076602735                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     224.66     224.66       0.00       0.00
-  24 JRC/CRA006/000011                     LIU JIANMIN                          96 003      5113353120                MYR                  100000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     112.33     112.33       0.00       0.00
-  25 JRC/CRA006/000012                     HU YANHUI                            96 003      5096094209                MYR                  100000.00         0.00      4    1.0000000  4.10000 Outstanding      13/03/26     13/03/30     112.33     112.33       0.00       0.00
-  26 JYK/CRA007/000115                     KHOO KIM KEE                         95 009      5076602735                MYR                  200000.00         0.00      4    1.0000000  4.20000 Outstanding      23/04/26     23/04/30    1426.85    1426.85       0.00       0.00
-  27 PSG/CRA007/000038                     LIEW HUN SANG                        95 146      5106947033                MYR                  100000.00         0.00      4    1.0000000  4.20000 Outstanding      23/04/26     23/04/30     713.42     713.42       0.00       0.00
-  28 TJJ/CRA007/000041                     SIM GUAY KEK JASMINE                 95 110      5051621229                MYR                  100000.00         0.00      4    1.0000000  4.20000 Outstanding      23/04/26     23/04/30     713.42     713.42       0.00       0.00
-  29 BPI/CRA008/000049                     LI HAIQING                           96 270      6342159803                MYR                  100000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30     381.92     381.92       0.00       0.00
-  30 TJJ/CRA008/000046                     LUM PAK YUEN                         95 110      3250550305                MYR                  500000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30    1909.59    1909.59       0.00       0.00
-  31 TJJ/CRA008/000047                     KOH CHIN MENG                        95 110      3244592306                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30     763.84     763.84       0.00       0.00
-  32 JYK/CRA008/000143                     LOOI WAN LIMM                        95 009      6399781123                MYR                  100000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30     381.92     381.92       0.00       0.00
-  33 JYK/CRA008/000144                     TAN KWEE WAA                         95 009      6476816310                MYR                  200000.00         0.00      4    1.0000000  4.10000 Outstanding      20/05/26     20/05/30     763.84     763.84       0.00       0.00
-  34 Z35109                     Z35107     CAO FEI                              96 003      5070571512   3591239328   MYR      AUD         100000.00     37202.38     11    1.0000000  9.50000 Outstanding      18/12/26     29/12/26     182.19     182.19     203.42     203.42
-  35 Z35154                     Z35152     SANG QIANQIAN                        96 269      5078628605   3590798517   MYR      USD          50000.00     11961.72     15    1.0000000  3.20000 Outstanding      21/12/26     05/01/27      17.53      17.53       9.25       9.25
-  36 Z35173                     Z35171     CHOU DACHANG                         96 168      5047518128   3595570032   MYR      USD         200000.00     47812.57     15    1.0000000  3.50000 Outstanding      21/12/26     05/01/27      76.71      76.71      61.64      61.64
-  37 Z34731                     Z34729     RAKHEE SINGH                         96 168      5073069010   3596280202   MYR      USD         116000.00     27871.22     32    1.0000000  4.00000 Outstanding      10/12/26     11/01/27     190.68     190.68     127.12     127.12
-                                                                             ========== ========== ========== ==========
-                                                                               20112.98   20112.98     401.43     401.43
+# diag_combined.py
+# Combined diagnostic:
+#   Part A - trace the 3 missing FXRA rows through CRA -> INV_STATUS -> DEPO join
+#   Part B - compare stale Parquet cache vs fresh SAS for DEPO
+#
+# Run: python3 diag_combined.py
+# Paste the full output back.
 
-                                                    PUBLIC BANK BERHAD                                                            15:22 Thursday, December 24, 2026   2
-                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR FCY AS AT 23/12/26
- Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
-   1 KLC/CRA004/000106                     SAYAKA UEMURA                        96 168      3593992027                USD                  305000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30    1313.19    5475.02       0.00       0.00
-   2 JRC/CRA004/000006                     JIN, WEI                             96 003      3595972828                USD                   25000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30     107.64     448.78       0.00       0.00
-   3 KLI/CRA004/000003                     CAI LI                               96 061      3594093907                USD                   25000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30     107.64     448.78       0.00       0.00
-   4 BDA/CRA004/000010                     HSIAO CHIH CHE                       96 066      3594932310                USD                   35000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30     150.69     628.26       0.00       0.00
-   5 KLC/CRA004/000109                     CHEN HUI                             96 168      3595661023                USD                   25000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30     107.64     448.78       0.00       0.00
-   6 KKM/CRA004/000012                     SELVIA CHANDRA                       96 294      3599041111                USD                  505000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30    2174.31    9065.24       0.00       0.00
-   7 KLC/CRA004/000113                     CHEN HUI                             96 168      3595661023                USD                   25000.00         0.00      5    4.1692500  5.00000 Outstanding      21/11/25     21/11/30     107.64     448.78       0.00       0.00
-                                                                             ========== ========== ========== ==========
-                                                                                4068.75   16963.64       0.00       0.00
+import polars as pl
+import pyreadstat
+import os
+import datetime
+from pathlib import Path
+
+# ---- paths (same as eibdcitx.py) ----
+CRA_PATH = "/sasdata/rawdata/deposit/DPCRATXT_20261223"
+CFA_PATH = "/sasdata/rawdata/deposit/DPCFATXT_20261223"
+SAVING_PATH  = "/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat"
+CURRENT_PATH = "/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat"
+CACHE_SAVING  = "/host_pq/mis/parquet/citx/intg_dp_acct_saving.parquet"
+CACHE_CURRENT = "/host_pq/mis/parquet/citx/intg_dp_acct_current.parquet"
+
+TARGETS = ["TWU/FXRA001/000002", "KKM/FXRA002/000020", "JYK/FXRA002/000162"]
+TARGET_ACCTS = ["4649545832", "5083201113", "6458618718"]
+VALID_STATUSES = ["ACT","CEP","CEU","CCU","CMU"]
+
+# ---- copied loaders (same as eibdcitx.py) ----
+CRA_LAYOUT = [
+    ('BRANCH',              0,   3, 'text',   0),
+    ('CUSTICKETNO',         6,  60, 'text',   0),
+    ('INVCURAC',           66,   6, 'pd',     0),
+    ('CUSTNAME',           72, 140, 'text',   0),
+    ('INVAMT',            442,   7, 'pd',     2),
+    ('STARTDT',           449,  10, 'date',   0),
+    ('MATDT',             459,  10, 'date',   0),
+    ('DCIRT',             476,   7, 'pd',     7),
+    ('TENOR',             485,   2, 'pd',     0),
+    ('INV_STATUS',        487,   3, 'text',   0),
+    ('ACCINT',            493,   8, 'pd',     6),
+    ('CUSTCODE_DB2',      838,   2, 'zoned',  0),
+]
+CRA_RECORD_LENGTH = 1017
+CFA_RECORD_LENGTH = 1015
+
+def unpack_packed_decimal(raw_bytes, decimal_places=0):
+    if not raw_bytes:
+        return None
+    digits = []
+    for b in raw_bytes[:-1]:
+        digits.append((b >> 4) & 0x0F)
+        digits.append(b & 0x0F)
+    last = raw_bytes[-1]
+    digits.append((last >> 4) & 0x0F)
+    sign = last & 0x0F
+    if any(d > 9 for d in digits):
+        return None
+    s = ''.join(str(d) for d in digits)
+    v = int(s) if s else 0
+    if sign == 0xD:
+        v = -v
+    if decimal_places > 0:
+        v = v / (10 ** decimal_places)
+    return v
+
+def decode_ebcdic_text(raw_bytes):
+    try:
+        return raw_bytes.decode('cp037').strip()
+    except Exception:
+        return raw_bytes.decode('cp037', errors='replace').strip()
+
+def parse_ebcdic_yymmdd10(text):
+    text = text.strip()
+    if not text:
+        return None
+    text = text.replace('/', '-')
+    parts = text.split('-')
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        y, m, d = parts
+        return f"{y}-{m.zfill(2)}-{d.zfill(2)}"
+    return text
+
+def load_cra(path, rec_len):
+    raw = Path(path).read_bytes()
+    n = len(raw) // rec_len
+    data = []
+    for i in range(n):
+        rec = raw[i*rec_len:(i+1)*rec_len]
+        if not rec.strip(b'\x00'):
+            continue
+        row = {}
+        for name, start, length, kind, dec in CRA_LAYOUT:
+            chunk = rec[start:start+length]
+            if kind == 'text':
+                row[name] = decode_ebcdic_text(chunk)
+            elif kind == 'date':
+                row[name] = parse_ebcdic_yymmdd10(decode_ebcdic_text(chunk))
+            elif kind == 'pd':
+                row[name] = unpack_packed_decimal(chunk, dec)
+            elif kind == 'zoned':
+                t = decode_ebcdic_text(chunk)
+                try:
+                    row[name] = int(t) if t.strip() else None
+                except ValueError:
+                    row[name] = None
+        data.append(row)
+    df = pl.DataFrame(data)
+    df = df.with_columns(
+        pl.col('INVCURAC').cast(pl.Utf8).str.strip_chars()
+          .str.replace(r'\.0$','').str.zfill(10).alias('INVCURAC')
+    )
+    if 'CUSTCODE_DB2' in df.columns:
+        df = df.with_columns(
+            pl.col('CUSTCODE_DB2').cast(pl.Int64, strict=False).alias('CUSTCODE')
+        )
+    return df
+
+def norm_acct(col):
+    return (pl.col(col).cast(pl.Utf8).str.strip_chars()
+            .str.replace(r'\.0$','').str.zfill(10))
+
+# =====================================================================
+# PART A - TRACE THE 3 FXRA ROWS
+# =====================================================================
+
+print("=" * 80)
+print("PART A - FXRA ROW TRACE")
+print("=" * 80)
+
+print("\n--- A1. RAW CRA ---")
+cra = load_cra(CRA_PATH, CRA_RECORD_LENGTH)
+print(f"CRA rows: {len(cra)}")
+for t in TARGETS:
+    hit = cra.filter(pl.col("CUSTICKETNO") == t)
+    if len(hit) > 0:
+        r = hit.row(0, named=True)
+        print(f"  {t}: FOUND")
+        print(f"    BRANCH       = {r.get('BRANCH')!r}")
+        print(f"    INV_STATUS   = {r.get('INV_STATUS')!r}")
+        print(f"    CUSTCODE_DB2 = {r.get('CUSTCODE_DB2')!r}")
+        print(f"    CUSTCODE     = {r.get('CUSTCODE')!r}")
+        print(f"    INVCURAC     = {r.get('INVCURAC')!r}")
+        print(f"    ACCINT       = {r.get('ACCINT')!r}")
+        print(f"    CUSTNAME     = {r.get('CUSTNAME')!r}")
+    else:
+        prefix = t.split("/")[0]
+        hit2 = cra.filter(pl.col("CUSTICKETNO").str.contains(prefix, literal=True))
+        print(f"  {t}: NOT FOUND (prefix {prefix!r} hits: {len(hit2)})")
+        for row in hit2.head(3).iter_rows(named=True):
+            print(f"    partial: {row.get('CUSTICKETNO')!r} "
+                  f"STATUS={row.get('INV_STATUS')!r} "
+                  f"DB2={row.get('CUSTCODE_DB2')!r} "
+                  f"ACCT={row.get('INVCURAC')!r}")
+
+print("\n--- A2. RAW CFA ---")
+if os.path.exists(CFA_PATH):
+    cfa = load_cra(CFA_PATH, CFA_RECORD_LENGTH)
+    print(f"CFA rows: {len(cfa)}")
+    for t in TARGETS:
+        hit = cfa.filter(pl.col("CUSTICKETNO") == t)
+        if len(hit) > 0:
+            r = hit.row(0, named=True)
+            print(f"  {t}: FOUND in CFA")
+            print(f"    INV_STATUS   = {r.get('INV_STATUS')!r}")
+            print(f"    CUSTCODE_DB2 = {r.get('CUSTCODE_DB2')!r}")
+            print(f"    INVCURAC     = {r.get('INVCURAC')!r}")
+            print(f"    ACCINT       = {r.get('ACCINT')!r}")
+        else:
+            prefix = t.split("/")[0]
+            hit2 = cfa.filter(pl.col("CUSTICKETNO").str.contains(prefix, literal=True))
+            print(f"  {t}: NOT FOUND in CFA (prefix hits: {len(hit2)})")
+else:
+    print(f"CFA file not found: {CFA_PATH}")
+
+print("\n--- A3. AFTER INV_STATUS FILTER ---")
+cra_valid = cra.filter(pl.col("INV_STATUS").is_in(VALID_STATUSES))
+print(f"CRA after INV_STATUS filter: {len(cra_valid)} rows")
+for t in TARGETS:
+    hit = cra_valid.filter(pl.col("CUSTICKETNO") == t)
+    print(f"  {t}: {'KEPT' if len(hit) else 'DROPPED by INV_STATUS filter'}")
+
+# =====================================================================
+# PART B - DEPO CACHE vs FRESH
+# =====================================================================
+
+print()
+print("=" * 80)
+print("PART B - DEPO CACHE vs FRESH")
+print("=" * 80)
+
+print("\n--- B1. PARQUET CACHE (may be stale) ---")
+for label, cache in [("SAVING_CACHE", CACHE_SAVING), ("CURRENT_CACHE", CACHE_CURRENT)]:
+    if os.path.exists(cache):
+        sz = os.path.getsize(cache)
+        mtime = os.path.getmtime(cache)
+        print(f"  {label}: EXISTS size={sz:,} "
+              f"mtime={datetime.datetime.fromtimestamp(mtime)}")
+        d = pl.read_parquet(cache)
+        print(f"    rows={len(d)} cols={d.columns}")
+        if "ACCTNO" in d.columns:
+            for acct in TARGET_ACCTS:
+                hit = d.filter(norm_acct("ACCTNO") == acct)
+                if len(hit) > 0:
+                    r = hit.row(0, named=True)
+                    print(f"    ACCT {acct}: FOUND  "
+                          f"CUSTCODE={r.get('CUSTCODE')!r}  "
+                          f"ENTITY_CD={r.get('ENTITY_CD')!r}")
+                else:
+                    print(f"    ACCT {acct}: not in cache")
+        else:
+            print(f"    (no ACCTNO column)")
+    else:
+        print(f"  {label}: DOES NOT EXIST (will be rebuilt on next run)")
+
+print("\n--- B2. FRESH SAS (no filter) ---")
+for label, path in [("SAVING", SAVING_PATH), ("CURRENT", CURRENT_PATH)]:
+    if not os.path.exists(path):
+        print(f"  {label}: NOT FOUND {path}")
+        continue
+    df, _ = pyreadstat.read_sas7bdat(path)
+    pl_df = pl.DataFrame(df)
+    print(f"  {label}: rows={len(pl_df)} cols={pl_df.columns}")
+    if "ENTITY_CD" in pl_df.columns:
+        ec = pl_df["ENTITY_CD"].cast(pl.Utf8).str.strip_chars()
+        print(f"    ENTITY_CD nulls: {ec.null_count()}/{len(pl_df)}")
+        print(f"    ENTITY_CD counts: {ec.value_counts().head(10).to_dicts()}")
+    if "ACCTNO" in pl_df.columns:
+        for acct in TARGET_ACCTS:
+            hit = pl_df.filter(norm_acct("ACCTNO") == acct)
+            if len(hit) > 0:
+                r = hit.row(0, named=True)
+                print(f"    ACCT {acct}: FOUND  "
+                      f"CUSTCODE={r.get('CUSTCODE')!r}  "
+                      f"ENTITY_CD={r.get('ENTITY_CD')!r}")
+            else:
+                print(f"    ACCT {acct}: NOT FOUND")
+
+# =====================================================================
+# PART C - SIMULATE THE DEPO LEFT JOIN (FRESH, NO FILTER)
+# =====================================================================
+
+print()
+print("=" * 80)
+print("PART C - SIMULATED DEPO LEFT JOIN (FRESH, NO FILTER)")
+print("=" * 80)
+
+depo_parts = []
+for path in [SAVING_PATH, CURRENT_PATH]:
+    if os.path.exists(path):
+        df, _ = pyreadstat.read_sas7bdat(path)
+        depo_parts.append(pl.DataFrame(df))
+if depo_parts:
+    depo = pl.concat(depo_parts, how="diagonal_relaxed")
+    depo = depo.rename({"ACCTNO": "INVCURAC"})
+    depo = depo.with_columns(norm_acct("INVCURAC").alias("INVCURAC"))
+    print(f"  DEPO combined: {len(depo)} rows")
+    depo_slim = depo.select([
+        pl.col("INVCURAC"),
+        pl.col("CUSTCODE").alias("CUSTCODE_DEPO"),
+    ]).unique(subset=["INVCURAC"], keep="first")
+    joined = cra_valid.join(depo_slim, on="INVCURAC", how="left")
+    joined = joined.with_columns([
+        pl.coalesce([
+            pl.col("CUSTCODE_DEPO"),
+            pl.col("CUSTCODE")
+        ]).cast(pl.Int64, strict=False).alias("CUSTCODE_FINAL")
+    ])
+    for t in TARGETS:
+        hit = joined.filter(pl.col("CUSTICKETNO") == t)
+        if len(hit) > 0:
+            r = hit.row(0, named=True)
+            print(f"  {t}: CUSTCODE_DEPO={r.get('CUSTCODE_DEPO')!r} "
+                  f"CUSTCODE={r.get('CUSTCODE')!r} "
+                  f"CUSTCODE_FINAL={r.get('CUSTCODE_FINAL')!r} "
+                  f"{'-> SURVIVES' if (r.get('CUSTCODE_FINAL') or 0) >= 80 else '-> DROPPED'}")
+        else:
+            print(f"  {t}: NOT in joined (dropped before join)")
+else:
+    print("  DEPO could not be loaded")
+
+print()
+print("=" * 80)
+print("DIAGNOSTIC COMPLETE")
+print("=" * 80)
