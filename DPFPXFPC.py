@@ -1,889 +1,414 @@
-                                                    PUBLIC BANK BERHAD                                                            18:29 Thursday, December 24, 2026   1
-                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT 23/12/26
-Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
-  1 TJJ/CRA008/000047                      KOH CHIN MENG                  95 110 3244592306              MYR      200000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
-  2 TJJ/CRA008/000046                      LUM PAK YUEN                   95 110 3250550305              MYR      500000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30    1909.59    1909.59       0.00       0.00
-  3 SUA/CRA001/000001                      NG EK CHEONG                   95 287 4353940104              MYR      100000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
-  4 SSH/CRA005/000005                      LADDA SAE-YUAN                 96 230 4562117718              MYR      100000.00                3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
-  5 TWU/FXRA001/000002                     INDRA KURNIAWAN KONG           96 044 4649545832              MYR      100000.00                6   1.0000000  4.30000 Outstanding     18/08/26 18/02/27     424.11     424.11       0.00       0.00
-  6 SMY/CRA006/000019                      YANG CHAO-WEN                  96 022 4686513215              MYR      200000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
-  7 BSR/CRA001/000001                      LEOW KIM LENG WENDY            96 129 5021907425              MYR      100000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
-  8 PTS/CRA003/000015                      LI YULING                      95 126 5042180833              MYR      450000.00                5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30    3728.22    3728.22       0.00       0.00
-  9 MKA/CRA001/000009                      WONG SIEW HWA                  95 269 5047240203              MYR      100000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
- 10 KLC/CRA001/000016                      CHOU DACHANG                   96 168 5047518128              MYR      400000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     134.14     134.14       0.00       0.00
- 11 KLC/CRA001/000017                      GUO YUE                        96 168 5051139819              MYR      300000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     100.60     100.60       0.00       0.00
- 12 TJJ/CRA007/000041                      SIM GUAY KEK JASMINE           95 110 5051621229              MYR      100000.00                4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30     713.42     713.42       0.00       0.00
- 13 KLC/CRA001/000046                      SHUANGYAN QIAN                 96 168 5054699212              MYR      300000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     100.60     100.60       0.00       0.00
- 14 KLC/CRA003/000072                      SHUANGYAN QIAN                 96 168 5054699212              MYR      200000.00                5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30    1656.99    1656.99       0.00       0.00
- 15 JRC/CRA005/000008                      JIN, WEI                       96 003 5069443023              MYR      100000.00                3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
- 16 JYK/CRA005/000098                      KHOO KIM KEE                   95 009 5076602735              MYR      100000.00                3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
- 17 JYK/CRA006/000110                      KHOO KIM KEE                   95 009 5076602735              MYR      200000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
- 18 JYK/CRA007/000115                      KHOO KIM KEE                   95 009 5076602735              MYR      200000.00                4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30    1426.85    1426.85       0.00       0.00
- 19 KKM/FXRA002/000020                     HADI SUGIARTO PRAJOGO          96 294 5083201113              MYR      500000.00                6   1.0000000  4.30000 Outstanding     24/09/26 24/03/27    5360.27    5360.27       0.00       0.00
- 20 KLC/CRA001/000018                      CHOU, SA-LI @ SALLY CHOU       96 168 5087103233              MYR     2000000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     670.68     670.68       0.00       0.00
- 21 JRC/CRA005/000009                      SHEN JIA                       96 003 5088021518              MYR      100000.00                3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
- 22 JRC/CRA006/000012                      HU YANHUI                      96 003 5096094209              MYR      100000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
- 23 KKU/CRA003/000019                      CHEN YAN                       96 033 5105402200              MYR      100000.00                5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30     828.49     828.49       0.00       0.00
- 24 PSG/CRA001/000026                      LIEW HUN SANG                  95 146 5106947033              MYR      150000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      50.30      50.30       0.00       0.00
- 25 PSG/CRA007/000038                      LIEW HUN SANG                  95 146 5106947033              MYR      100000.00                4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30     713.42     713.42       0.00       0.00
- 26 JRC/CRA006/000011                      LIU JIANMIN                    96 003 5113353120              MYR      100000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
- 27 PTS/CRA006/000025                      AGNES KUA HUN CHOO             95 126 5119986028              MYR      100000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
- 28 TNM/CRA008/000001                      DENG JIANFENG                  96 197 5121299507              MYR      200000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
- 29 MLB/CRA006/000006                      FOONG CHEE SING                95 080 5121486835              MYR      200000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
- 30 BPI/CRA008/000049                      LI HAIQING                     96 270 6342159803              MYR      100000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     381.92     381.92       0.00       0.00
- 31 MKA/CRA001/000002                      YOO AEKYOUNG                   95 269 6362746314              MYR      100000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
- 32 MKA/CRA006/000016                      YOO AEKYOUNG                   95 269 6362746314              MYR      750000.00                4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     842.47     842.47       0.00       0.00
- 33 JYK/CRA008/000143                      LOOI WAN LIMM                  95 009 6399781123              MYR      100000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     381.92     381.92       0.00       0.00
- 34 JYK/FXRA002/000162                     WANG, QUANYONG                 96 009 6458618718              MYR      150000.00                6   1.0000000  4.30000 Outstanding     24/09/26 24/03/27    1608.08    1608.08       0.00       0.00
- 35 JYK/CRA008/000144                      TAN KWEE WAA                   95 009 6476816310              MYR      200000.00                4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
- 36 SUA/CRA001/000003                      AGUSTINA                       96 287 6498056116              MYR      100000.00                5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
- 37 Z35173                         Z35171  CHOU DACHANG                   96 168 5047518128  3595570032  MYR USD  200000.00   47812.57    15   1.0000000  3.50000 Outstanding     21/12/26 05/01/27      76.71      76.71      61.64      61.64
- 38 Z35109                         Z35107  CAO FEI                        96 003 5070571512  3591239328  MYR AUD  100000.00   37202.38    11   1.0000000  9.50000 Outstanding     18/12/26 29/12/26     182.19     182.19     203.42     203.42
- 39 Z34731                         Z34729  RAKHEE SINGH                   96 168 5073069010  3596280202  MYR USD  116000.00   27871.22    32   1.0000000  4.00000 Outstanding     10/12/26 11/01/27     190.68     190.68     127.12     127.12
- 40 Z35154                         Z35152  SANG QIANQIAN                  96 269 5078628605  3590798517  MYR USD   50000.00   11961.72    15   1.0000000  3.20000 Outstanding     21/12/26 05/01/27      17.53      17.53       9.25       9.25
-                                                                             ========== ========== ========== ==========
-                                                                               27505.44   27505.44     401.43     401.43
+*******************************************************
+* Job:      EIBDLCRM                                  *
+* Location: /sas/pythonITD/mis/Job                    *
+*                                                     *
+* Modified: Wednesday, December 23, 2026, 01:33:54 PM *
+*******************************************************
+Program start : 2026/12/23 18:19:03
 
-                                                    PUBLIC BANK BERHAD                                                            18:29 Thursday, December 24, 2026   2
-                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR FCY AS AT 23/12/26
-Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
-  1 KLC/CRA004/000106                      SAYAKA UEMURA                  96 168 3593992027              USD      305000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30    1313.19    5475.02       0.00       0.00
-  2 KLI/CRA004/000003                      CAI LI                         96 061 3594093907              USD       25000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
-  3 BDA/CRA004/000010                      HSIAO CHIH CHE                 96 066 3594932310              USD       35000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     150.69     628.26       0.00       0.00
-  4 KLC/CRA004/000109                      CHEN HUI                       96 168 3595661023              USD       25000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
-  5 KLC/CRA004/000113                      CHEN HUI                       96 168 3595661023              USD       25000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
-  6 JRC/CRA004/000006                      JIN, WEI                       96 003 3595972828              USD       25000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
-  7 KKM/CRA004/000012                      SELVIA CHANDRA                 96 294 3599041111              USD      505000.00                5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30    2174.31    9065.24       0.00       0.00
-  8                                X16     ANZ BANKING GROUP LTD MEL      84                             USD     17531696.3             1826   4.1692500  4.06110 Outstanding     21/11/25 21/11/30  -14888.93  -62075.67       0.00       0.00
-                                                                             ========== ========== ========== ==========
-                                                                              -10820.18  -45112.04       0.00       0.00
+1	"""
+2	import os
+3	import re
+4	import sys
+5	import math
+6	import argparse
+7	import calendar
+8	import traceback
+9	from collections import defaultdict
+10	from pathlib import Path
+11	from datetime import date, datetime, timedelta
+12	import polars as pl
+13	import pyreadstat
+14	import KALMLIQ
+15	from KALMLIQ import build_kalmliq, _parse_date
+16	from PBLCRFMT import (lcrcdequ_fmt, lcrcdmni_fmt, lcrcdmniopr_fmt, lcrcdgl_fmt,
+17	from PBBELF import format_ctype
+18	TEST_MODE = os.environ.get('LCR_TEST', '0') == '1'
+19	ALLOW_TEST_FALLBACK = TEST_MODE          # newest-file fallback when dated file missing
+20	DCI_TEST_IGNORE_DATES = TEST_MODE        # skip "live on report date" filter for DCI
+21	    'lcr':    '/host_pq/mis/input/lcr',
+22	    'lcrm':   '/host_pq/mis/input/lcr/lcrm',        # not read by this program yet
+23	    'cisdp':  '/dwh/rsd_cis',
+24	    'cisca':  '/dwh/rsd_cis',
+25	    'cis':    '/host_pq/cis/parquet',
+26	    'dciwh':  '/dwh/dci',
+27	    'equa':   '/dwh/eq_d',
+28	    'bnmk':   '/exdwh/host/kapiti',
+29	    'list':   '/exdwh/host/lcr/listdata',
+30	    'templ':  '/host_pq/mis/input/textfile',
+31	    'walk':  '/host_pq/dwh/input/GL',
+32	    'output': '/host_pq/mis/output/report/lcr',
+33	PATHS = {
+34	PATHS = {k: v.strip().rstrip('/') + '/' for k, v in PATHS.items()}
+35	CIS_PARQUET_ROOT = PATHS['cis']                      # .../year=YYYY/month=MM/day=DD/CIS_CUST_DAILY.parquet
+36	    'cisdp': ['cisr1sa', 'cisr1fd'],                 # CISDP = SA + FD
+37	    'cisca': ['cisr1ca'],                            # CISCA = CA
+38	CIS_DEPOSIT_SOURCES = {                              # PATHS key -> dated file prefixes
+39	WALK_PATTERN = 'DAILY_NLF_{yyyy}{mm}{dd}'            # flat file, no extension
+40	inst = 'PBB'                                         # &INST
+41	CONVERT_TREASURY_TO_MYR = False
+42	    '08': [76, 77, 78, 95, 96],
+43	    '19': [41, 42, 43, 44, 46, 47, 48, 49, 51, 52, 53, 54, 65, 66, 67, 68, 69],
+44	    '29': [0, 45, 57, 59, 60, 61, 62, 63, 64, 75, 79, 85, 86, 87, 88, 89, 98, 99],
+45	    '39': [1, 71, 72, 73, 74, 90, 91, 92],
+46	    '49': [2, 3, 7, 12, 81, 82, 83, 84],
+47	    '59': [4, 5, 6, 13, 20] + list(range(30, 41)) + [17],
+48	cust_map = {
+49	CUST_OF = {code: cat for cat, codes in cust_map.items() for code in codes}
+50	SPECIAL_39 = {'KWSP', 'KWAP', 'KWAN', 'LEMTAB'}
+51	SPECIAL_49 = {'AIM', 'PBL', 'PBLEUR', 'PBLNID', 'PBLUSD', 'PIVMYR', 'IPBB'}
+52	SPECIAL_CUSTNO_39 = {4391161, 2115999, 12579649, 13468207, 14300254,
+53	EXCLUDE_CUSTNO = {14094942, 16557696, 3728510, 11335374, 16265490,
+54	PRODUCT_SIGN_R = {106, 151, 158, 97, 164, 201, 215}
+55	INTPLAN_SIGN_R = (set(range(400, 420)) | set(range(600, 659)) | set(range(720, 741)) |
+56	                  set(range(864, 891)) | set(range(941, 968)))
+57	FX_RATES_ARE_PLACEHOLDER = True
+58	    'MYR': 1.0, 'USD': 4.0, 'SGD': 3.0, 'HKD': 0.5, 'AUD': 3.0,
+59	    'JPY': 0.03, 'XAU': 200.0, 'GBP': 5.0, 'EUR': 4.5, 'CNY': 0.6,
+60	FX_RATES = {
+61	SAS_EPOCH = date(1960, 1, 1)
+62	def require(cond, msg):
+63	def _txt(v):
+64	def _key(v):
+65	def _int_or_none(v):
+66	def cust_category(code):
+67	def sas_date_to_pydate(val):
+68	def years_ge_1(d0, d1):
+69	def sas_round_k(x):
+70	def _normalize_columns(df):
+71	def warn_missing_columns(df, expected, context):
+72	def read_sas_file(filepath, columns=None):
+73	def list_ci(folder, regex):
+74	def find_dated(folder, exact_name, fallback_regex=None):
+75	def col_list(df, name):
+76	def _read_sas_kapiti_sas7bdat(path):
+77	KALMLIQ._read_sas_kapiti = _read_sas_kapiti_sas7bdat
+78	def get_report_date(override=None):
+79	def calculate_remaining_months(matdt, reptdate, days_in_month):
+80	def read_walk_file(filepath):
+81	def read_templ_file(filepath):
+82	def read_walk_and_templ(rep_date):
+83	def process_dci(rep_date):
+84	def process_utsas(rep_date):
+85	def process_cis_equity(rep_date):
+86	def process_core_banking(rep_date):
+87	def process_cis_info(rep_date):
+88	def process_ecp():
+89	def find_kapiti_file(prefix, rep_date):
+90	def ktbl_to_records(ktbl, rep_date):
+91	def build_utsas_dict(utsas_records, cis_dict):
+92	def build_enhanced_treasury(all_treasury, utsas_dict):
+93	def enhance_banking(banking_records, cis_info, ecp_dict, rep_date, toticeq_fn):
+94	def apply_insurance_split(records):
+95	def apply_fd_step(records):
+96	def _v(prefix):
+97	COLS = (['FD95311RM1', 'FD95311RM2', 'FD95311RM', 'FD96311FX1', 'FD96311FX2', 'FD96311FX',
+98	        + _v('NID95840') + _v('IBB9X810') + _v('DCI9X329') + _v('IBR95820') + _v('BAP95850')
+99	    return [f'{prefix}V{i}' for i in range(1, 7)] + [prefix]
+100	        + ['OTHSOURCE', 'TOTALV1', 'TOTALDP', 'FDPLEDGE1', 'FDPLEDGE2', 'FXPLEDGE1', 'FXPLEDGE2'])
+101	    ('STD95830',  ['STD95830V1', 'STD95830V2']),
+102	    ('STD95830Q', ['STD95830Q1', 'STD95830Q2']),
+103	    ('NID95840',  [f'NID95840V{i}' for i in range(1, 7)]),
+104	    ('IBB9X810',  [f'IBB9X810V{i}' for i in range(1, 7)]),
+105	    ('DCI9X329',  [f'DCI9X329V{i}' for i in range(1, 7)]),
+106	    ('IBR95820',  [f'IBR95820V{i}' for i in range(1, 7)]),
+107	    ('BAP95850',  [f'BAP95850V{i}' for i in range(1, 7)]),
+108	DERIVED_SUMS = [
+109	def build_deposit_cells(banking_rows, treasury_rows):
+110	def build_fdhold(rows):
+111	def build_gl(walk_records):
+112	def _sum(*vals):
+113	def assemble_rows(cells, fdp, gl):
+114	def write_lcr_report(rows, templ, rep_date):
+115	def check_paths():
+116	def main(date_override=None):
+117	if __name__ == "__main__":
+118	    ap = argparse.ArgumentParser(description="BNM LCR report (Conventional)")
+119	    ap.add_argument('--date', help="report date YYYY-MM-DD (default: today - 1)")
+120	    args = ap.parse_args()
+121	    try:
+122	        sys.exit(main(args.date))
+123	    print("=" * 60)
+============================================================
+124	    print("EIBDLCRM - BNM LCR Reporting (Conventional Banking)")
+EIBDLCRM - BNM LCR Reporting (Conventional Banking)
+125	    print("=" * 60)
+============================================================
+126	    if TEST_MODE:
+127	    if FX_RATES_ARE_PLACEHOLDER:
+128	        print("*** WARNING: FX_RATES are placeholders - DCI and gold amounts are NOT real ***")
+*** WARNING: FX_RATES are placeholders - DCI and gold amounts are NOT real ***
+129	    check_paths()
+130	    Path(PATHS['output']).mkdir(parents=True, exist_ok=True)
+131	    missing = [f"{k}: {p}" for k, p in PATHS.items()
+132	               if k not in ('output', 'lcrm') and not os.path.isdir(p)]
+133	    if missing:
+134	    rep_date = get_report_date(date_override)
+135	    override = override or os.environ.get('LCR_REPTDATE')
+136	    if override:
+137	        reptdate = date.today() - timedelta(days=1)
+138	    day = reptdate.day
+139	    nowk = '1' if day <= 8 else '2' if day <= 15 else '3' if day <= 22 else '4'
+140	    dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+141	    if calendar.isleap(reptdate.year):
+142	        'date': reptdate, 'nowk': nowk,
+143	        'mon': f"{reptdate.month:02d}", 'day': f"{reptdate.day:02d}",
+144	        'rdate': reptdate.strftime('%d%m%y'), 'rptdt': reptdate.strftime('%y%m%d'),
+145	        'year': reptdate.year, 'month': reptdate.month, 'day_of_month': day,
+146	        'days_in_month': dim,
+147	    return {
+148	    print(f"\nReport Date: {rep_date['date'].strftime('%d/%m/%Y')}   "
+149	          f"Week: {rep_date['nowk']}   Month: {rep_date['mon']}")
 
+Report Date: 22/12/2026   Week: 3   Month: 12
+150	    print(f"K1/K3: k1tbl{rep_date['mon']}{rep_date['nowk']} / k3tbl{rep_date['mon']}{rep_date['nowk']} (.sas7bdat)")
+K1/K3: k1tbl123 / k3tbl123 (.sas7bdat)
+151	    print(f"UTSAS: utms/utfx/utrp{rep_date['rptdt']}   DCI: dcid{rep_date['rptdt']}")
+UTSAS: utms/utfx/utrp261222   DCI: dcid261222
+152	    print("\n" + "=" * 60 + "\nLOADING INPUTS\n" + "=" * 60)
 
+============================================================
+LOADING INPUTS
+============================================================
+153	    print("\n1. WALK and TEMPL...")
 
+1. WALK and TEMPL...
+154	    walk_records, templ_records = read_walk_and_templ(rep_date)
+155	    walk_records, templ_records = [], []
+156	    walk_name = WALK_PATTERN.format(yyyy=rep_date['year'], mm=rep_date['mon'], dd=rep_date['day'])
+157	    walk_fp = find_dated(PATHS['walk'], walk_name, r'^DAILY_NLF_?\d{8}$')
+158	    try:
+159	        files = os.listdir(folder)
+160	    for f in files:
+161	        if f.lower() == exact_name.lower():
+162	            return os.path.join(folder, f)
+163	    if require(walk_fp is not None, f"WALK file {walk_name} not found in {PATHS['walk']}"):
+164	    if not cond:
+165	    return bool(cond)
+166	        print(f"    Using WALK file: {walk_fp}")
+    Using WALK file: /host_pq/dwh/input/GL/DAILY_NLF_20261222
+167	        walk_records = read_walk_file(walk_fp)
+168	    records = []
+169	    with open(filepath, 'r', errors='replace') as f:
+170	        for line in f:
+171	            line = line.rstrip('\r\n')
+172	            if len(line) < 62:
+173	            set_id = line[1:20].strip()
+174	            amount_raw = line[41:61].strip()
+175	            sign = line[61:62].strip()
+176	            if not set_id:
+177	            try:
+178	                amount = float(amount_raw.replace(',', '')) if amount_raw else 0.0
+179	            if sign == '':
+180	                amount = -1 * amount
+181	            records.append({'set_id': set_id, 'amount': amount, 'sign': sign,
+182	                            'item': lcrcdgl_fmt(set_id).strip()})
+183	                continue
+184	            except ValueError:
+185	                amount = 0.0
+186	    print(f"    Read {len(records)} records from {os.path.basename(filepath)}")
+    Read 73 records from DAILY_NLF_20261222
+187	    return records
+188	    templs = list_ci(PATHS['templ'], r'^PBB_TEMPL.*\.txt$')
+189	    rx = re.compile(regex, re.I)
+190	    try:
+191	        return sorted(f for f in os.listdir(folder) if rx.match(f))
+192	    if require(bool(templs), f"TEMPL.TXT not found in {PATHS['templ']}"):
+193	        templ_records = read_templ_file(os.path.join(PATHS['templ'], templs[0]))
+194	    records = []
+195	    with open(filepath, 'r', errors='replace') as f:
+196	        for line in f:
+197	            line = line.rstrip('\r\n')
+198	            if not line.strip():
+199	            records.append({'item': line[0:5].strip(), 'idesc': line[7:127]})
+200	    print(f"    Read {len(records)} records from {os.path.basename(filepath)}")
+    Read 73 records from PBB_TEMPL.txt
+201	    return records
+202	    return walk_records, templ_records
+203	    print("\n2. KALMLIQ (K1TBL + K3TBL)...")
 
-******************************************************
-* Job:      EIBDCITX                                 *
-* Location: /sas/pythonITD/mis/Job                   *
-*                                                    *
-* Modified: Thursday, December 24, 2026, 06:28:33 PM *
-******************************************************
-Program start : 2026/12/24 18:29:05
+2. KALMLIQ (K1TBL + K3TBL)...
+204	    treasury_records = []
+205	    k1_path = find_kapiti_file('k1tbl', rep_date)
+206	    name = f"{prefix}{rep_date['mon']}{rep_date['nowk']}.sas7bdat"
+207	    return find_dated(PATHS['bnmk'], name, rf'^{prefix}\d{{3}}\.sas7bdat$')
+208	    k3_path = find_kapiti_file('k3tbl', rep_date)
+209	    if require(k1_path is not None and k3_path is not None,
+210	               f"K1TBL/K3TBL not found in {PATHS['bnmk']}"):
+211	        ktbl, dist_summary = build_kalmliq(
+212	            Path(k1_path), Path(k3_path), rep_date['date'],
+213	            rep_date['year'], rep_date['month'], rep_date['day_of_month'],
+214	            rep_date['days_in_month'], inst=inst)
+    [_build_k1tbl] reading /exdwh/host/kapiti/k1tbl123.sas7bdat
+215	    df, _ = pyreadstat.read_sas7bdat(str(path))
+216	    pdf = pl.from_pandas(df)
+217	    pdf = pdf.rename({c: c.upper() for c in pdf.columns if c != c.upper()})
+218	    for c in ("GWMDT", "GWSDT", "MATDT", "ISSDT"):
+219	        if c in pdf.columns and pdf[c].dtype in (pl.Float64, pl.Float32, pl.Int64, pl.Int32):
+220	            pdf = pdf.with_columns(
+221	                (pl.date(1960, 1, 1) +
+222	                 pl.duration(days=pl.col(c).cast(pl.Int64, strict=False))).alias(c))
+223	    print(f"    [sas7bdat reader] {Path(path).name}: {len(pdf):,} rows")
+    [sas7bdat reader] k1tbl123.sas7bdat: 7,077 rows
+224	    return pdf
+    [_build_k1tbl] columns: ['REPTDATE', 'GWAB', 'GWAN', 'GWAS', 'GWAPP', 'GWACS', 'GWBALA', 'GWBALC', 'GWPAIA', 'GWPAIC', 'GWSHN', 'GWCTP', 'GWACT', 'GWACD', 'GWSAC', 'GWNANC', 'GWCNAL', 'GWCCY', 'GWCNAR', 'GWCNAP', 'GWDIAA', 'GWDIAC', 'GWCIAA', 'GWCIAC', 'GWRATD', 'GWRATC', 'GWDIPA', 'GWDIPC', 'GWCIPA', 'GWCIPC', 'GWPL1D', 'GWPL2D', 'GWPL1C', 'GWPL2C', 'GWPALA', 'GWPALC', 'GWDLP', 'GWDLR', 'GWSDT', 'GWRDT', 'GWRRT', 'GWPDT', 'GWPRT', 'GWPCM', 'GWMOTC', 'GWMRTC', 'GWMRT', 'GWMDT', 'GWMCM', 'GWMWM', 'GWMVT', 'GWMVTS', 'GWSRC', 'GWUC1', 'GWUC2', 'GWC2R', 'GWAMAP', 'GWEXR', 'GWOPT', 'GWOCY', 'GWCBD']
+    [_build_k1tbl] rows: 7077
+    [_build_k1tbl] GWMDT sample: [None, datetime.date(2026, 12, 23), datetime.date(2026, 12, 23)]
+    [_build_k1tbl] GWMDT dtype: Date
+    [_build_k1tbl] after filter GWMVT='P': 7058
+    [_build_k1tbl] emitted rows: 4618
+    [_build_k3tbl] reading /exdwh/host/kapiti/k3tbl123.sas7bdat
+    [sas7bdat reader] k3tbl123.sas7bdat: 20,605 rows
+    [_build_k3tbl] columns: ['REPTDATE', 'UTSTY', 'UTREF', 'UTDLP', 'UTDLR', 'UTSMN', 'UTCUS', 'UTCLC', 'UTCTP', 'UTFCV', 'UTIDT', 'UTLCD', 'UTNCD', 'UTMDT', 'UTCBD', 'UTCPR', 'UTQDS', 'UTPCP', 'UTAMOC', 'UTDPF', 'UTAICT', 'UTAICY', 'UTAIT', 'UTDPET', 'UTDPEY', 'UTDPE', 'UTASN', 'UTOSD', 'UTCA2', 'UTSAC', 'UTCNAP', 'UTCNAR', 'UTCNAL', 'UTCCY', 'UTAMTS', 'MATDT', 'ISSDT', 'DDATE', 'XDATE']
+    [_build_k3tbl] rows: 20605
+    [_build_k3tbl] MATDT sample: [None, datetime.date(2032, 7, 30), datetime.date(2028, 8, 7)]
+    [_build_k3tbl] MATDT dtype: Date
+    [_build_k3tbl] emitted rows: 1562
+    [build_kalmliq] ktbl rows: 12360
+    [sas7bdat reader] k1tbl123.sas7bdat: 7,077 rows
+    [sas7bdat reader] k3tbl123.sas7bdat: 20,605 rows
+225	        print(f"  KTBLALL rows: {len(ktbl):,}")
+  KTBLALL rows: 12,360
+226	        treasury_records = ktbl_to_records(ktbl, rep_date)
+227	    records = []
+228	    if ktbl is None or len(ktbl) == 0:
+229	    reptdate, dim = rep_date['date'], rep_date['days_in_month']
+230	    for r in ktbl.iter_rows(named=True):
+231	        is_k1 = r.get('TBL') == '1'
+232	        cur = (r.get('GWCCY') if is_k1 else r.get('UTCCY')) or 'MYR'
+233	        amt = r.get('AMOUNT') or 0.0
+234	        if CONVERT_TREASURY_TO_MYR:
+235	        matdt = _parse_date(r.get('MATDT'))
+236	        issdt = _parse_date(r.get('ISSDT'))
+237	        if matdt is None or (matdt - reptdate).days < 8:
+238	            remmth, rem30d = calculate_remaining_months(matdt, reptdate, dim)
+239	    if matdt <= reptdate:
+240	    rp_days = days_in_month[reptdate.month - 1]
+241	    md_day = min(matdt.day, rp_days)
+242	    remmth = ((matdt.year - reptdate.year) * 12 + (matdt.month - reptdate.month)
+243	              + (md_day - reptdate.day) / rp_days)
+244	    rem30d = (matdt - reptdate).days / 30
+245	    return remmth, rem30d
+246	        ori30d = (matdt - issdt).days / 30 if (matdt and issdt) else 0
+247	        records.append({
+248	            'src': 'k1tbl' if is_k1 else 'k3tbl',
+249	            'bnmcode': r['BNMCODE'],
+250	            'cur': cur, 'amt': amt,
+251	            'dealref': r.get('GWDLR') if is_k1 else r.get('UTDLR'),
+252	            'dealtype': r.get('GWDLP') if is_k1 else r.get('UTSTY'),
+253	            'custfiss': r.get('GWC2R') if is_k1 else None,
+254	            'custno': '' if is_k1 else (r.get('UTCUS') or ''),
+255	            'utctp': '' if is_k1 else (r.get('UTCTP') or ''),
+256	            'remmth': remmth, 'rem30d': rem30d, 'ori30d': ori30d,
+257	            remmth, rem30d = 0.1, None
+258	    return records
+259	        if len(dist_summary):
+260	    print(f"  Treasury records: {len(treasury_records):,}")
+  Treasury records: 12,360
+261	    print("\n3. DCI...")
 
-1	import polars as pl
-2	from datetime import date, datetime, timedelta
-3	import pyreadstat
-4	import os
-5	import codecs
-6	from pathlib import Path
-7	import posixpath
-8	import paramiko
-9	    "DPFL": "/host_pq/mis/input/textfile/dci/DPFL_BRH_{yyyy}{mm}{dd}.txt",
-10	    "EQFL": "/sasdata/rawdata/eq/UTSASDCID_{yyyy}{mm}{dd}.txt",
-11	    "CRA":  "/stgsrcsys/host/uat/maa/DPCRATXT_{yyyy}{mm}{dd}",
-12	    "CFA":  "/stgsrcsys/host/uat/maa/DPCFATXT_{yyyy}{mm}{dd}",
-13	    "FNT":  "/stgsrcsys/host/uat/maa/DPCFARNT_{yyyy}{mm}{dd}",
-14	    "EQRATE": "/dwh/eq_d/eqrate{yy}{mm}{dd}.sas7bdat",
-15	    "CRA_EQ": "/dwh/eq_d/cra{yy}{mm}{dd}.sas7bdat",
-16	    "MNITB_SAVING": "/sas/deposit/dwh/integration/intg_dp_acct_saving_d{day}.sas7bdat",
-17	    "MNITB_CURRENT": "/sas/deposit/dwh/integration/intg_dp_acct_CURRENT_d{day}.sas7bdat",
-18	    "DCID": "/dwh/dci/dcid{yy}{mm}{dd}.sas7bdat",
-19	INPUT_PATHS = {
-20	    "MNITB_SAVING": "/host_pq/mis/parquet/citx/intg_dp_acct_saving_d{day}.parquet",
-21	    "MNITB_CURRENT": "/host_pq/mis/parquet/citx/intg_dp_acct_CURRENT_d{day}.parquet",
-22	PARQUET_CACHE = {
-23	    "SAS": "/host_pq/mis/output/report/dci{mon}{wk}.sas7bdat",
-24	    "TEXT": "/host_pq/mis/output/report/DCI_NR_{dd}.txt",
-25	OUTPUT_PATHS = {
-26	ENABLE_SFTP = False
-27	DRR_HOST_DESC       = "Data Report Repository (DRR)"
-28	DRR_REMOTE_DIR      = "FD-BNM REPORTING/PBB/BNM RPTG"
-29	SFTP_CONTROL_FILE   = Path('/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat')
-30	EQC_KEEP_COLS = ['TICKETNO','CUSTICKETNO','BRANCH','INVCURR','ALTCURR',
-31	EQI_KEEP_COLS = ['TICKETNO','CUSTNAME','CUSTRES','CUSTLOC','FISSCODE',
-32	    "ACCINTRM": "4911095000000Y",
-33	    "PREMIUM": "4929996000000Y"
-34	BNM_CODES = {
-35	    "MIN_CUSTCODE": 80,
-36	    "VALID_STATUSES": ["ACT","CEP","CEU","CCU","CMU","FEP","FEU","FCU","FMU","FAC"],
-37	    "JPY_CURRENCY": "JPY",
-38	    "MYR_CURRENCY": "MYR",
-39	    "DECIMAL_PLACES_JPY": 0,
-40	    "DECIMAL_PLACES_OTHER": 2,
-41	    "EXCLUDED_ENTITY": "PIBB",
-42	    "APPLY_ENTITY_FILTER": False,
-43	REPORT_CONFIG = {
-44	    1:'DAYA', 9:'DAYA', 16:'DAYA', 23:'DAYA',
-45	    2:'DAYB',10:'DAYB', 17:'DAYB', 24:'DAYB',
-46	    3:'DAYC',11:'DAYC', 18:'DAYC', 25:'DAYC',
-47	    4:'DAYD',12:'DAYD', 19:'DAYD', 26:'DAYD',
-48	    5:'DAYE',13:'DAYE', 20:'DAYE', 27:'DAYE',
-49	    6:'DAYF',14:'DAYF', 21:'DAYF', 28:'DAYF',
-50	    7:'DAYG',29:'DAYG',
-51	    30:'DAYH',
-52	    8:'DAYI',15:'DAYI', 22:'DAYI', 31:'DAYI'
-53	ELDAY_MAPPING = {
-54	CRA_LAYOUT = [
-55	CFA_LAYOUT = [
-56	CRA_RECORD_LENGTH = 1017
-57	CFA_RECORD_LENGTH = 1015
-58	FNT_RECORD_LENGTH = 1912
-59	def get_sftp_info(host_desc: str):
-60	def sftp_upload(host_desc: str, remote_dir: str, local_file: Path,
-61	                remote_name: str) -> None:
-62	def sftp_to_drr(file_pairs: list) -> None:
-63	def ensure_directory(path):
-64	def format_path_with_date(path, date_vars):
-65	def get_input_path(file_key, date_vars):
-66	def get_output_path(file_key, date_vars):
-67	def _norm_acct(col: str):
-68	def unpack_packed_decimal(raw_bytes, decimal_places=0):
-69	def decode_ebcdic_text(raw_bytes):
-70	def parse_ebcdic_yymmdd10(text):
-71	def _sas_date_to_iso(x):
-72	def load_cra_ebcdic_file(file_path, record_length=CRA_RECORD_LENGTH, layout=CRA_LAYOUT):
-73	def load_fnt_file(file_path):
-74	def load_fixed_width_file(file_path, widths, columns, dtypes=None, encoding='utf-8',
-75	def load_eqfl_file(file_path, separator='|', columns=None, dtypes=None, skip_header=False):
-76	def load_sas_file_fast(file_path, columns_to_keep=None):
-77	def load_mnitb_with_cache(file_path, cache_path, columns_to_keep=None):
-78	def ensure_join_key_type(df, column_name, target_type=pl.Int64):
-79	def format_ddmmyy8(date_str):
-80	def safe_concat(frames):
-81	def to_float(val):
-82	def to_int(val):
-83	def fmt_sas_num(num, width=10, decimals=2, right=True):
-84	def write_sas_file(df, file_path):
-85	def write_cus_row(f_obj, obs, row):
-86	def write_ibn_row(f_obj, obs, row):
-87	def main():
-88	if __name__ == "__main__":
-89	    main()
-90	    today = date.today() - timedelta(days=1)
-91	    REPTDAY = f"{today.day:02d}"
-92	    REPTMON = f"{today.month:02d}"
-93	    REPTYEAR = f"{today.year % 100:02d}"
-94	    REPTYEAR4 = f"{today.year:04d}"
-95	    RDATE = today.strftime("%d/%m/%y")
-96	    day = today.day
-97	    if 1 <= day <= 8: WK = "1"
-98	    elif 9 <= day <= 15: WK = "2"
-99	    elif 16 <= day <= 22: WK = "3"
-100	    else: WK = "4"
-101	        'yyyy': REPTYEAR4, 'yy': REPTYEAR, 'mm': REPTMON, 'dd': REPTDAY,
-102	        'date': f"{REPTYEAR}{REPTMON}{REPTDAY}",
-103	        'day': REPTDAY, 'mon': REPTMON, 'year': REPTYEAR,
-104	        'wk': WK, 'rdate': RDATE
-105	    date_vars = {
-106	    print(f"Running EIBDCITX for {RDATE} (WK={WK})")
-Running EIBDCITX for 23/12/26 (WK=4)
-107	    print("=" * 80)
-================================================================================
-108	    for output_path in OUTPUT_PATHS.values():
-109	        ensure_directory(output_path)
-110	    Path(path).parent.mkdir(parents=True, exist_ok=True)
-111	    print("\nLoading input files...")
+3. DCI...
+262	    dci_records = process_dci(rep_date)
+263	    records = []
+264	    name = f"dcid{rep_date['rptdt']}.sas7bdat"
+265	    fp = find_dated(PATHS['dciwh'], name, r'^dcid\d{4}\.sas7bdat$')
+266	    if not require(fp is not None, f"DCI file {name} not found in {PATHS['dciwh']}"):
+267	    df = read_sas_file(fp)
+268	    if columns:
+269	        df, _ = pyreadstat.read_sas7bdat(str(filepath))
+270	    print(f"    Read {os.path.basename(str(filepath))} ({len(df):,} rows, {len(df.columns)} columns)")
+    Read dcid261222.sas7bdat (132 rows, 33 columns)
+271	    return _normalize_columns(pl.from_pandas(df))
+272	    rename_map = {c: c.lower() for c in df.columns if c != c.lower()}
+273	    return df.rename(rename_map) if rename_map else df
+274	    need = ['matdt', 'startdt', 'invamt', 'invcurr']
+275	    missing = [c for c in need if c not in df.columns]
+276	    if missing:
+277	    rep = rep_date['date']
+278	    n_live = 0
+279	    for matdt_v, startdt_v, invamt_v, invcurr_v, cust_v, prod_v, tkt_v in zip(
+280	            col_list(df, 'matdt'), col_list(df, 'startdt'), col_list(df, 'invamt'),
+281	    return df[name].to_list() if name in df.columns else [None] * len(df)
+282	            col_list(df, 'invcurr'), col_list(df, 'custcode'), col_list(df, 'product'),
+283	            col_list(df, 'ticketno')):
+284	        matdt = sas_date_to_pydate(matdt_v)
+285	    if val is None:
+286	    if isinstance(val, datetime):
+287	    if isinstance(val, date):
+288	    if isinstance(val, (int, float)):
+289	        try:
+290	            return SAS_EPOCH + timedelta(days=int(val))
+291	        startdt = sas_date_to_pydate(startdt_v)
+292	        if not (matdt and startdt):
+293	        live = matdt > rep and startdt <= rep
+294	        n_live += live
+295	        if not (live or DCI_TEST_IGNORE_DATES):
+296	        if (matdt - rep).days < 8:
+297	            remmth, rem30d = calculate_remaining_months(matdt, rep, rep_date['days_in_month'])
+298	        invccy = _txt(invcurr_v).upper() or 'MYR'
+299	    return '' if v is None else str(v).strip()
+300	        invamt = invamt_v or 0
+301	        invamt = round(invamt) if invccy == 'JPY' else round(invamt, 2)
+302	        amount = invamt * FX_RATES.get(invccy, 1.0)
+303	        part = '95' if invccy == 'MYR' else '96'
+304	        cust_n = _int_or_none(cust_v)
+305	    try:
+306	        return int(float(v))
+307	        records.append({
+308	            'src': 'dci',
+309	            'bnmcode': f"{part}32900{remfmt(remmth)}0000Y",
+310	            'cur': invccy, 'amt': amount,
+311	            'custfiss': f"{cust_n:02d}" if cust_n is not None else None,
+312	            'dealtype': _txt(prod_v), 'dealref': _txt(tkt_v),
+313	            'custno': '', 'utctp': '',
+314	            'remmth': remmth, 'rem30d': rem30d, 'ori30d': 0,
+315	            remmth, rem30d = 0.1, None
+316	            continue
+317	    print(f"    DCI rows live on {rep}: {n_live} of {len(df)}")
+    DCI rows live on 2026-12-22: 112 of 132
+318	    return records
+319	    print(f"  DCI records: {len(dci_records):,}")
+  DCI records: 112
+320	    print("\n4. CIS equity (parquet)...")
 
-Loading input files...
-112	    try:
-113	        dpfl_path = get_input_path("DPFL", date_vars)
-114	    return format_path_with_date(INPUT_PATHS[file_key], date_vars)
-115	    result = path
-116	    for key, value in date_vars.items():
-117	        result = result.replace(f'{{{key}}}', str(value))
-118	    return result
-119	        dpfl = load_fixed_width_file(
-120	            dpfl_path,
-121	            [7, 26, 20, 5, 11, 11, 15],
-122	            ['TICKETNO', 'CUSTNAME', 'NEWIC', 'CUSTCODE', 'INVCURAC', 'ALTCURAC', 'ACCINT'],
-123	            {'TICKETNO': pl.Utf8, 'CUSTNAME': pl.Utf8, 'NEWIC': pl.Utf8,
-124	             'CUSTCODE': pl.Int64, 'INVCURAC': pl.Int64, 'ALTCURAC': pl.Int64, 'ACCINT': pl.Float64},
-125	            implied_decimals={'ACCINT': 6},
-126	            skip_header=True,
-127	    implied_decimals = implied_decimals or {}
-128	    try:
-129	        with open(file_path, 'r', encoding=encoding) as f:
-130	            lines = f.readlines()
-131	    if skip_header and lines:
-132	        lines = lines[1:]
-133	    data = []
-134	    for line in lines:
-135	        if not line.strip():
-136	        row = {}
-137	        start = 0
-138	        for i, width in enumerate(widths):
-139	            field = line[start:start+width].strip()
-140	            col_name = columns[i]
-141	            decimals = implied_decimals.get(col_name)
-142	            if decimals is not None:
-143	            elif dtypes and col_name in dtypes:
-144	                dtype = dtypes[col_name]
-145	                if dtype == pl.Int64:
-146	                elif dtype == pl.Float64:
-147	                    row[col_name] = field
-148	            start += width
-149	                    try:
-150	                        row[col_name] = int(field) if field else None
-151	                try:
-152	                    if field:
-153	                        sign = -1 if field.startswith('-') else 1
-154	                        digits_str = field.lstrip('-').strip()
-155	                        row[col_name] = sign * int(digits_str) / (10 ** decimals) if digits_str else None
-156	        data.append(row)
-157	    if data:
-158	        return pl.DataFrame(data)
-159	        print(f"  [OK] Loaded DPFL: {len(dpfl):,} rows")
-  [OK] Loaded DPFL: 91,993 rows
-160	    try:
-161	        eqfl_path = get_input_path("EQFL", date_vars)
-162	        eqfl = load_eqfl_file(
-163	            eqfl_path,
-164	            separator='|',
-165	            columns=[
-166	            dtypes={'STARTDT': pl.Utf8, 'MATDT': pl.Utf8, 'ACCINTRM': pl.Float64,
-167	                    'ACCINTAMT': pl.Float64, 'TOTINTAMT': pl.Float64,
-168	                    'PREMPAID': pl.Float64, 'PREMREC': pl.Float64},
-169	            skip_header=True,
-170	    try:
-171	        with open(file_path, 'r', encoding='utf-8') as f:
-172	            lines = f.readlines()
-173	    if skip_header and lines:
-174	        lines = lines[1:]
-175	    data = []
-176	    for line in lines:
-177	        line = line.strip()
-178	        if not line:
-179	        fields = line.split(separator)
-180	        if len(fields) > len(columns):
-181	        elif len(fields) < len(columns):
-182	        row = {}
-183	        for i, col_name in enumerate(columns):
-184	            field = fields[i].strip() if i < len(fields) and fields[i] else ''
-185	            if dtypes and col_name in dtypes:
-186	                row[col_name] = field
-187	                dtype = dtypes[col_name]
-188	                if dtype == pl.Int64:
-189	                elif dtype == pl.Float64:
-190	                    row[col_name] = field
-191	                    try:
-192	                        row[col_name] = float(field) if field else None
-193	        data.append(row)
-194	    if data:
-195	        return pl.DataFrame(data)
-196	        print(f"  [OK] Loaded EQFL: {len(eqfl):,} rows")
-  [OK] Loaded EQFL: 242 rows
-197	    try:
-198	        cra_path = get_input_path("CRA", date_vars)
-199	        if not os.path.exists(cra_path):
-200	        cra = load_cra_ebcdic_file(cra_path, record_length=CRA_RECORD_LENGTH, layout=CRA_LAYOUT)
-201	    with open(file_path, 'rb') as f:
-202	        raw = f.read()
-203	    total_len = len(raw)
-204	    if total_len == 0:
-205	    if total_len % record_length != 0:
-206	    num_records = total_len // record_length
-207	    data = []
-208	    for i in range(num_records):
-209	        rec = raw[i * record_length: (i + 1) * record_length]
-210	        if not rec.strip(b'\x00'):
-211	        row = {}
-212	        for field_name, start, length, kind, decimals in layout:
-213	            chunk = rec[start:start + length]
-214	            if kind == 'text':
-215	                row[field_name] = decode_ebcdic_text(chunk)
-216	    try:
-217	        return raw_bytes.decode('cp037').strip()
-218	            elif kind == 'date':
-219	            elif kind == 'pd':
-220	                row[field_name] = unpack_packed_decimal(chunk, decimals)
-221	    if not raw_bytes:
-222	    digits = []
-223	    for b in raw_bytes[:-1]:
-224	        digits.append((b >> 4) & 0x0F)
-225	        digits.append(b & 0x0F)
-226	    last_byte = raw_bytes[-1]
-227	    digits.append((last_byte >> 4) & 0x0F)
-228	    sign_nibble = last_byte & 0x0F
-229	    if any(d > 9 for d in digits):
-230	    digit_str = ''.join(str(d) for d in digits)
-231	    value = int(digit_str) if digit_str else 0
-232	    if sign_nibble == 0xD:
-233	    if decimal_places > 0:
-234	    return value
-235	        value = value / (10 ** decimal_places)
-236	                row[field_name] = parse_ebcdic_yymmdd10(decode_ebcdic_text(chunk))
-237	    text = text.strip()
-238	    if not text:
-239	    text = text.replace('/', '-')
-240	    parts = text.split('-')
-241	    if len(parts) == 3 and all(p.isdigit() for p in parts):
-242	        yyyy, mm, dd = parts
-243	        return f"{yyyy}-{mm.zfill(2)}-{dd.zfill(2)}"
-244	        data.append(row)
-245	    if not data:
-246	    df = pl.DataFrame(data)
-247	    if 'INVCURAC' in df.columns:
-248	        df = df.with_columns(_norm_acct('INVCURAC').alias('INVCURAC'))
-249	        pl.col(col)
-250	        .cast(pl.Utf8)
-251	        .str.replace(r"\.0$", "")
-252	        .str.zfill(10)
-253	    return (
-254	    if 'TENOR' in df.columns:
-255	        df = df.with_columns(pl.col('TENOR').cast(pl.Int64, strict=False))
-256	    if 'CUSTCODE_DB2' in df.columns:
-257	        df = df.with_columns(
-258	            pl.col('CUSTCODE_DB2').cast(pl.Utf8).str.strip_chars()
-259	              .cast(pl.Int64, strict=False).alias('CUSTCODE')
-260	    return df
-261	        print(f"  [OK] Loaded CRA: {len(cra):,} rows")
-  [OK] Loaded CRA: 1,800 rows
-262	        cra = ensure_join_key_type(cra, 'CUSTCODE', pl.Int64)
-263	    if column_name in df.columns:
-264	        return df.with_columns([pl.col(column_name).cast(target_type)])
-265	    try:
-266	        cfa_path = get_input_path("CFA", date_vars)
-267	        if not os.path.exists(cfa_path):
-268	        if os.path.exists(cfa_path):
-269	            cfa = load_cra_ebcdic_file(cfa_path, record_length=CFA_RECORD_LENGTH, layout=CFA_LAYOUT)
-270	            print(f"  [OK] Loaded CFA: {len(cfa):,} rows")
-  [OK] Loaded CFA: 73 rows
-271	            cfa = ensure_join_key_type(cfa, 'CUSTCODE', pl.Int64)
-272	            fnt_path = get_input_path("FNT", date_vars)
-273	            fnt = load_fnt_file(fnt_path)
-274	    if not os.path.exists(file_path):
-275	    with open(file_path, 'rb') as f:
-276	        raw = f.read()
-277	    n = len(raw) // FNT_RECORD_LENGTH
-278	    rows = []
-279	    for i in range(n):
-280	        rec = raw[i * FNT_RECORD_LENGTH:(i + 1) * FNT_RECORD_LENGTH]
-281	        if not rec.strip(b'\x00'):
-282	        rows.append({
-283	            'TRANCHE': decode_ebcdic_text(rec[0:50]),
-284	            'INVCURR': decode_ebcdic_text(rec[1909:1912]),
-285	    return pl.DataFrame(rows) if rows else pl.DataFrame(schema={'TRANCHE': pl.Utf8, 'INVCURR': pl.Utf8})
-286	            print(f"  [OK] Loaded FNT: {len(fnt):,} rows")
-  [OK] Loaded FNT: 1 rows
-287	            if 'TRANCHE' in cfa.columns and len(fnt) > 0:
-288	                fnt_slim = fnt.select(['TRANCHE', 'INVCURR']).unique(subset=['TRANCHE'], keep='first')
-289	                cfa = cfa.join(fnt_slim, on='TRANCHE', how='left')
-290	                matched = cfa.filter(pl.col('INVCURR').is_not_null()).height
-291	                print(f"  [OK] CFA -> FNT join: {matched:,} / {len(cfa):,} matched")
-  [OK] CFA -> FNT join: 73 / 73 matched
-292	    try:
-293	        cra_eq_path = get_input_path("CRA_EQ", date_vars)
-294	        if os.path.exists(cra_eq_path):
-295	            cra_eq = load_sas_file_fast(cra_eq_path)
-296	    try:
-297	        try:
-298	            df, _ = pyreadstat.read_sas7bdat(file_path, columns=columns_to_keep)
-299	        except TypeError:
-300	            print(f"  Note: pyreadstat doesn't support column selection, loading full file then filtering...")
-  Note: pyreadstat doesn't support column selection, loading full file then filtering...
-301	            df, _ = pyreadstat.read_sas7bdat(file_path)
-302	            pl_df = pl.DataFrame(df)
-303	            if columns_to_keep:
-304	            return pl_df
-305	            print(f"  [OK] Loaded CRA_EQ: {len(cra_eq):,} rows")
-  [OK] Loaded CRA_EQ: 11 rows
-306	                "DEALREF": "TICKETNO",
-307	                "CURRENCY": "INVCURR",
-308	                "PAY_RATE_FUND": "DCIRT",
-309	                "VALUE_DT": "STARTDT",
-310	                "MATURE_DT": "MATDT",
-311	                "ORI_TENURE_DAY": "TENOR",
-312	                "INT_PAY_FUND": "ACCINT",
-313	            rename_map = {
-314	            cra_eq = cra_eq.rename({k: v for k, v in rename_map.items() if k in cra_eq.columns})
-315	            print("  [DEBUG] CRA_EQ columns:", cra_eq.columns)
-  [DEBUG] CRA_EQ columns: ['DEALTYPE', 'TICKETNO', 'INVCURR', 'FACE_VALUE_ORI_STRUC', 'FACE_VALUE_ORI_FUND', 'FACE_VALUE_REDEEM_STRUC', 'FACE_VALUE_REDEEM_FUND', 'FACE_VALUE_FINAL_STRUC', 'FACE_VALUE_FINAL_FUND', 'SPOTRATE', 'FACE_VALUE_FINAL_STRUC_MYR', 'FACE_VALUE_FINAL_FUND_MYR', 'REC_PAY_TYPE_STRUC', 'REC_PAY_TYPE_FUND', 'INDEX_RATE_TYPE_STRUC', 'BENCHMARK_RATE_TYPE_STRUC', 'INDEX_RATE_TYPE_FUND', 'REC_RATE_STRUC', 'PAY_RATE_STRUC', 'REC_RATE_FUND', 'DCIRT', 'INT_PAY_STRUC', 'INT_REC_STRUC', 'ACCINT', 'INT_REC_FUND', 'MTM_GAIN_AMT', 'MTM_LOSS_AMT', 'UPFRONT_FEE_STRUC', 'UPFRONT_FEE_FUND', 'TRANSFER_PRICE_AMT', 'PENALTY_FEE', 'TRADE_DT', 'STARTDT', 'BUSDATE', 'NXT_COUPON_DT_STRUC', 'NXT_COUPON_DT_FUND', 'MATDT', 'TENOR', 'REMAIN_MAT_TENURE_DAY', 'REMAIN_MAT_TENURE_MTH', 'REMAIN_MAT_TENURE_GRP', 'PRICE_TENURE_DAY', 'PRICE_TENURE_MTH', 'PRICE_TENURE_GRP', 'ENTITY', 'PCC', 'CUSTNO', 'CUSTNAME', 'CUSTID', 'CUSTFISS', 'CUSTGRP', 'CUSTLOC', 'CUSTRESC', 'CUSTPRTC', 'DEAL_FOLDER']
-316	            if 'CUSTFISS' in cra_eq.columns:
-317	                print("  [DEBUG] CUSTFISS dtype/sample:", cra_eq['CUSTFISS'].dtype,
-318	                      cra_eq['CUSTFISS'].head(11).to_list())
-  [DEBUG] CUSTFISS dtype/sample: String ['02', '02', '02', '02', '02', '02', '02', '02', '02', '02', '84']
-319	            if 'STARTDT' in cra_eq.columns:
-320	                print("  [DEBUG] STARTDT dtype/sample:", cra_eq['STARTDT'].dtype,
-321	                      cra_eq['STARTDT'].head(11).to_list())
-  [DEBUG] STARTDT dtype/sample: Float64 [23959.0, 24336.0, 24178.0, 24246.0, 24310.0, 24448.0, 24134.0, 23911.0, 24373.0, 24442.0, 24066.0]
-322	            if 'MATDT' in cra_eq.columns:
-323	                print("  [DEBUG] MATDT dtype/sample:", cra_eq['MATDT'].dtype,
-324	                      cra_eq['MATDT'].head(11).to_list())
-  [DEBUG] MATDT dtype/sample: Float64 [25785.0, 24520.0, 25639.0, 25707.0, 25737.0, 25850.0, 25231.0, 25737.0, 24554.0, 25680.0, 25892.0]
-325	            if 'INVCURR' in cra_eq.columns:
-326	                print("  [DEBUG] INVCURR sample:", cra_eq['INVCURR'].head(11).to_list())
-  [DEBUG] INVCURR sample: ['MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'MYR', 'USD']
-327	            if 'CUSTFISS' in cra_eq.columns:
-328	                cra_eq = cra_eq.with_columns(
-329	                    pl.col('CUSTFISS').cast(pl.Utf8).str.strip_chars().str.slice(0, 2)
-330	                      .cast(pl.Int64, strict=False).alias('CUSTCODE')
-331	            print("  [DEBUG] CUSTCODE sample:",
-332	                  cra_eq['CUSTCODE'].head(11).to_list() if 'CUSTCODE' in cra_eq.columns else 'n/a')
-  [DEBUG] CUSTCODE sample: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 84]
-333	            today_sas = (today - date(1960, 1, 1)).days
-334	            print(f"  [DEBUG] today = {today.isoformat()}, today_sas = {today_sas}")
-  [DEBUG] today = 2026-12-23, today_sas = 24463
-335	            for col in ('STARTDT', 'MATDT'):
-336	                if col in cra_eq.columns:
-337	                    dtype = cra_eq[col].dtype
-338	                    if dtype == pl.Date or str(dtype).startswith('Datetime'):
-339	                    elif dtype == pl.Utf8:
-340	            print("  [DEBUG] STARTDT dtype after norm:",
-341	                  cra_eq['STARTDT'].dtype if 'STARTDT' in cra_eq.columns else 'n/a')
-  [DEBUG] STARTDT dtype after norm: Float64
-342	            print("  [DEBUG] MATDT dtype after norm:",
-343	                  cra_eq['MATDT'].dtype if 'MATDT' in cra_eq.columns else 'n/a')
-  [DEBUG] MATDT dtype after norm: Float64
-344	            before = len(cra_eq)
-345	            if all(c in cra_eq.columns for c in ('STARTDT', 'MATDT', 'CUSTCODE')):
-346	                n_start = len(cra_eq.filter(pl.col('STARTDT') <= today_sas))
-347	                n_mat   = len(cra_eq.filter(today_sas < pl.col('MATDT')))
-348	                n_cust  = len(cra_eq.filter(pl.col('CUSTCODE') >= REPORT_CONFIG['MIN_CUSTCODE']))
-349	                print(f"  [DEBUG] pass STARTDT<={today_sas}: {n_start}/{len(cra_eq)}")
-  [DEBUG] pass STARTDT<=24463: 11/11
-350	                print(f"  [DEBUG] pass {today_sas}<MATDT: {n_mat}/{len(cra_eq)}")
-  [DEBUG] pass 24463<MATDT: 11/11
-351	                print(f"  [DEBUG] pass CUSTCODE>={REPORT_CONFIG['MIN_CUSTCODE']}: {n_cust}/{len(cra_eq)}")
-  [DEBUG] pass CUSTCODE>=80: 1/11
-352	                cra_eq = cra_eq.filter(
-353	                    (pl.col('STARTDT') <= today_sas)
-354	                    & (today_sas < pl.col('MATDT'))
-355	                    & (pl.col('CUSTCODE') >= REPORT_CONFIG['MIN_CUSTCODE'])
-356	            print(f"  [OK] CRA_EQ after date+custcode filter: {before:,} -> {len(cra_eq):,}")
-  [OK] CRA_EQ after date+custcode filter: 11 -> 1
-357	            if len(cra_eq) > 0 and 'INVCURR' in cra_eq.columns:
-358	                myr_n = len(cra_eq.filter(pl.col('INVCURR').cast(pl.Utf8).str.strip_chars() == 'MYR'))
-359	                fcy_n = len(cra_eq.filter(pl.col('INVCURR').cast(pl.Utf8).str.strip_chars() != 'MYR'))
-360	                print(f"  [OK] CRA_EQ split: MYR={myr_n}, FCY={fcy_n}")
-  [OK] CRA_EQ split: MYR=0, FCY=1
-361	            for col in ('STARTDT', 'MATDT'):
-362	                if col in cra_eq.columns and cra_eq[col].dtype in (pl.Float64, pl.Int32, pl.Int64):
-363	                    cra_eq = cra_eq.with_columns(
-364	                        pl.col(col).map_elements(_sas_date_to_iso, return_dtype=pl.Utf8).alias(col)
-365	    if x is None:
-366	    try:
-367	        return (date(1960, 1, 1) + timedelta(days=int(x))).isoformat()
-368	            cra_eq = cra_eq.with_columns([
-369	                pl.lit('Outstanding').alias('STATUSIND'),
-370	                pl.lit(0.0).alias('PREMPAID'),
-371	                (pl.col('ACCINT') * -1).alias('ACCINT'),
-372	            if 'INVCURR' in cra_eq.columns:
-373	                cra_eq = cra_eq.with_columns(
-374	                    pl.when(pl.col('INVCURR').cast(pl.Utf8).str.strip_chars() == 'MYR')
-375	                      .then(pl.col('FACE_VALUE_FINAL_STRUC'))
-376	                      .otherwise(pl.col('FACE_VALUE_FINAL_STRUC_MYR'))
-377	                      .alias('INVAMT')
-378	    try:
-379	        eqrate_path = get_input_path("EQRATE", date_vars)
-380	        eqrt = load_sas_file_fast(eqrate_path)
-  Note: pyreadstat doesn't support column selection, loading full file then filtering...
-381	        print(f"  [OK] Loaded EQRATE: {len(eqrt):,} rows")
-  [OK] Loaded EQRATE: 57 rows
-382	    try:
-383	        print(f"  Loading MNITB Saving (day-stamped)...")
-  Loading MNITB Saving (day-stamped)...
-384	        mnitb_saving = load_mnitb_with_cache(
-385	            get_input_path("MNITB_SAVING", date_vars),
-386	            format_path_with_date(PARQUET_CACHE["MNITB_SAVING"], date_vars),
-387	            columns_to_keep=['ACCTNO', 'CUSTCODE', 'ENTITY_CD']
-388	    if columns_to_keep is None:
-389	    ensure_directory(cache_path)
-390	    if os.path.exists(cache_path):
-391	        print(f"  [OK] Loading from Parquet cache: {cache_path}")
-  [OK] Loading from Parquet cache: /host_pq/mis/parquet/citx/intg_dp_acct_saving_d23.parquet
-392	        pl_df = pl.read_parquet(cache_path)
-393	    if REPORT_CONFIG["APPLY_ENTITY_FILTER"] and 'ENTITY_CD' in pl_df.columns:
-394	        print(f"  [INFO] ENTITY_CD filter disabled (APPLY_ENTITY_FILTER=False)")
-  [INFO] ENTITY_CD filter disabled (APPLY_ENTITY_FILTER=False)
-395	    return pl_df
-396	        print(f"  [OK] Loaded MNITB Saving: {len(mnitb_saving):,} rows")
-  [OK] Loaded MNITB Saving: 6,676,454 rows
-397	        print(f"  Loading MNITB Current (day-stamped)...")
-  Loading MNITB Current (day-stamped)...
-398	        mnitb_current = load_mnitb_with_cache(
-399	            get_input_path("MNITB_CURRENT", date_vars),
-400	            format_path_with_date(PARQUET_CACHE["MNITB_CURRENT"], date_vars),
-401	            columns_to_keep=['ACCTNO', 'CUSTCODE', 'ENTITY_CD']
-  [OK] Loading from Parquet cache: /host_pq/mis/parquet/citx/intg_dp_acct_CURRENT_d23.parquet
-  [INFO] ENTITY_CD filter disabled (APPLY_ENTITY_FILTER=False)
-402	        print(f"  [OK] Loaded MNITB Current: {len(mnitb_current):,} rows")
-  [OK] Loaded MNITB Current: 1,117,731 rows
-403	    try:
-404	        dcid_path = get_input_path("DCID", date_vars)
-405	        dcid = load_sas_file_fast(dcid_path, columns_to_keep=['TICKETNO', 'CUSTCODE'])
-  Note: pyreadstat doesn't support column selection, loading full file then filtering...
-406	                existing = [c for c in columns_to_keep if c in pl_df.columns]
-407	                if existing:
-408	                    return pl_df.select(existing)
-409	        print(f"  [OK] Loaded DCID: {len(dcid):,} rows")
-  [OK] Loaded DCID: 121 rows
-410	    print("\n" + "=" * 80)
+4. CIS equity (parquet)...
+321	    cis_records = process_cis_equity(rep_date)
+322	    y, m, d = rep_date['year'], rep_date['month'], rep_date['day_of_month']
+323	        f"{CIS_PARQUET_ROOT}year={y}/month={m:02d}/day={d:02d}/CIS_CUST_DAILY.parquet",
+324	        f"{CIS_PARQUET_ROOT}year={y}/month={m}/day={d}/CIS_CUST_DAILY.parquet",
+325	    candidates = [
+326	    cis_file = next((c for c in candidates if os.path.exists(c)), None)
+327	    if not require(cis_file is not None,
+328	                   f"CIS parquet not found. Tried: {candidates}"):
+329	    print(f"  Using CIS file: {cis_file}")
+  Using CIS file: /host_pq/cis/parquet/year=2026/month=12/day=22/CIS_CUST_DAILY.parquet
+330	    lf = pl.scan_parquet(cis_file, hive_partitioning=False)
+331	    try:
+332	        names = lf.collect_schema().names()
+333	    ren = {c: c.lower() for c in names if c != c.lower()}
+334	    if ren:
+335	        lf = lf.rename(ren)
+336	    low = [c.lower() for c in names]
+337	    need = ['acctcode', 'prisec', 'acctno', 'custno', 'aliaskey', 'alias', 'custname', 'newic']
+338	    cols = [c for c in need if c in low]
+339	    if not require('acctcode' in cols and 'prisec' in cols,
+340	                   f"CIS parquet lacks acctcode/prisec. Columns: {low}"):
+341	    has_newic = 'newic' in cols
+342	    df = (lf.select(cols)
+343	            .filter((pl.col('acctcode').cast(pl.Utf8).str.strip_chars() == 'EQC') &
+344	                    (pl.col('prisec').cast(pl.Float64, strict=False) == 901))
+345	    except SystemExit:
+346	    except Exception:
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIBDLCRM.py", line 1162, in <module>
+    sys.exit(main(args.date))
+  File "/sas/pythonITD/mis/Job/EIBDLCRM.py", line 1088, in main
+    cis_records = process_cis_equity(rep_date)
+  File "/sas/pythonITD/mis/Job/EIBDLCRM.py", line 476, in process_cis_equity
+    df = (lf.select(cols)
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
+    return wrap_df(ldf.collect(callback))
+pyo3_runtime.PanicException: mid > len
 
-================================================================================
-411	    print("\nProcessing DPST...")
-
-Processing DPST...
-412	    dpst = dpfl.with_columns([pl.col("ACCINT").cast(pl.Float64)])
-413	    dpst = dpst.join(dcid, on="TICKETNO", how="left")
-414	    if 'CUSTCODE_right' in dpst.columns:
-415	        dpst = dpst.with_columns([
-416	            pl.coalesce([pl.col("CUSTCODE_right"), pl.col("CUSTCODE")]).alias("CUSTCODE")
-417	        ]).drop("CUSTCODE_right")
-418	    if 'CUSTCODE' in dpst.columns:
-419	        dpst = dpst.with_columns([pl.col("CUSTCODE").cast(pl.Int64, strict=False)])
-420	    print(f"  DPST after merge: {len(dpst):,} rows")
-  DPST after merge: 91,993 rows
-421	    print("\nProcessing EQ data...")
-
-Processing EQ data...
-422	    eq = eqfl
-423	    for c in ["ACCINTRM", "ACCINTAMT", "TOTINTAMT", "PREMPAID", "PREMREC"]:
-424	        if c in eq.columns:
-425	            eq = eq.with_columns(
-426	                pl.when(pl.col(c) < 0).then(pl.col(c) * -1).otherwise(pl.col(c)).alias(c)
-427	    eq = eq.filter((pl.col("STARTDT") <= str(today)) & (pl.col("MATDT") >= str(today)))
-428	    print(f"  EQ after date filter: {len(eq):,} rows")
-  EQ after date filter: 202 rows
-429	    eqc = eq.filter(pl.col("TYPE") == "C").select(EQC_KEEP_COLS)
-430	    eqi = eq.filter(pl.col("TYPE") != "C").select(EQI_KEEP_COLS)
-431	    print(f"  EQC: {len(eqc):,} rows, EQI: {len(eqi):,} rows")
-  EQC: 101 rows, EQI: 101 rows
-432	    print("\nProcessing Customer Leg...")
-
-Processing Customer Leg...
-433	    eqdci = dpst.join(eqc, on="TICKETNO", how="inner")
-434	    eqdci = eqdci.filter(pl.col("CUSTCODE") >= REPORT_CONFIG["MIN_CUSTCODE"])
-435	    print(f"  EQDCI after join: {len(eqdci):,} rows")
-  EQDCI after join: 4 rows
-436	    def _prep_cra_like(df, source_name):
-437	    dp_cra_src = _prep_cra_like(cra, "CRA")
-438	        if df.width == 0:
-439	        df = df.filter(pl.col("INV_STATUS").is_in(REPORT_CONFIG["VALID_STATUSES"]))
-440	        if len(df) == 0:
-441	        df = df.with_columns([
-442	            pl.col("CUSTICKETNO").cast(pl.Utf8).str.split("/").list.get(1).alias("PRODUCT")
-443	        if "INVCURR" not in df.columns:
-444	            df = df.with_columns(pl.lit(REPORT_CONFIG["MYR_CURRENCY"]).alias("INVCURR"))
-445	        df = df.with_columns([
-446	            pl.lit("Outstanding").alias("STATUSIND"),
-447	            pl.lit(0.0).alias("PREMPAID"),
-448	            pl.lit(None).cast(pl.Utf8).alias("TYPE"),
-449	        return df
-450	    dp_cfa_src = _prep_cra_like(cfa, "CFA")
-451	            df = df.with_columns(
-452	                pl.col("INVCURR").fill_null(REPORT_CONFIG["MYR_CURRENCY"]).alias("INVCURR")
-453	    dp_cra = safe_concat([dp_cra_src, dp_cfa_src])
-454	    real_frames = [f for f in frames if f.width > 0]
-455	    if not real_frames:
-456	    if len(real_frames) == 1:
-457	    aligned_frames = []
-458	    for f in real_frames:
-459	        if 'CUSTCODE' in f.columns:
-460	            f = f.with_columns([pl.col('CUSTCODE').cast(pl.Int64, strict=False)])
-461	        aligned_frames.append(f)
-462	    return pl.concat(aligned_frames, how="diagonal_relaxed")
-463	    if "CUSTICKETNO" in dp_cra.columns and len(dp_cra) > 0:
-464	        before = len(dp_cra)
-465	        dp_cra = dp_cra.unique(subset=["CUSTICKETNO"], keep="last", maintain_order=True)
-466	        print(f"  Deduplicated CRA+CFA: {before:,} -> {len(dp_cra):,} rows")
-  Deduplicated CRA+CFA: 1,830 -> 1,830 rows
-467	    if dp_cra.width == 0:
-468	    print(f"  Combined CRA+CFA: {len(dp_cra):,} rows")
-  Combined CRA+CFA: 1,830 rows
-469	    depo = pl.concat([mnitb_saving, mnitb_current], how="diagonal_relaxed")
-470	    depo = depo.rename({"ACCTNO": "INVCURAC"})
-471	    depo = depo.with_columns(_norm_acct("INVCURAC").alias("INVCURAC"))
-472	    print(f"  DEPO combined: {len(depo):,} rows")
-  DEPO combined: 7,794,185 rows
-473	    if dp_cra.width > 0 and depo.width > 0 and len(dp_cra) > 0:
-474	        depo_slim = depo.select([
-475	            pl.col("INVCURAC"),
-476	            pl.col("CUSTCODE").alias("CUSTCODE_DEPO"),
-477	        ]).unique(subset=["INVCURAC"], keep="first")
-478	        dp_cra = dp_cra.join(depo_slim, on="INVCURAC", how="left")
-479	        dp_cra = dp_cra.with_columns(
-480	            pl.col("CUSTCODE_DEPO").cast(pl.Int64, strict=False).alias("CUSTCODE")
-481	        ).drop(["CUSTCODE_DEPO"])
-482	        if "CUSTCODE_DB2" in dp_cra.columns:
-483	            dp_cra = dp_cra.drop("CUSTCODE_DB2")
-484	        dp_cra = dp_cra.filter(pl.col("CUSTCODE") >= REPORT_CONFIG["MIN_CUSTCODE"])
-485	        print(f"  CRA+CFA after DEPO LEFT join: {len(dp_cra):,} rows")
-  CRA+CFA after DEPO LEFT join: 43 rows
-486	    if cra_eq.width > 0:
-487	        if 'TYPE' not in cra_eq.columns:
-488	            cra_eq = cra_eq.with_columns(pl.lit(None).cast(pl.Utf8).alias('TYPE'))
-489	        if 'CUSTCODE_DB2' not in cra_eq.columns:
-490	            cra_eq = cra_eq.with_columns(pl.lit(None).cast(pl.Int64).alias('CUSTCODE_DB2'))
-491	        print(f"  Adding CRA_EQ ({len(cra_eq):,} rows) to customer leg")
-  Adding CRA_EQ (1 rows) to customer leg
-492	    eqdci = safe_concat([dp_cra, eqdci, cra_eq])
-493	    print(f"  Combined EQDCI: {len(eqdci):,} rows")
-  Combined EQDCI: 48 rows
-494	    eqdci = eqdci.with_columns([pl.col("ACCINT").round(2)])
-495	    eqrt = eqrt.rename({"CURRENCY": "INVCURR", "SPOTRATE": "SPOTRT"})
-496	    eqdci = eqdci.join(eqrt.select(['INVCURR', 'SPOTRT']), on="INVCURR", how="left")
-497	    eqdci = eqdci.with_columns([
-498	        pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-499	          .then(pl.col("ACCINT").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-500	          .otherwise(pl.col("ACCINT").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-501	          .alias("ACCINTX"),
-502	        pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-503	          .then(pl.col("PREMPAID").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-504	          .otherwise(pl.col("PREMPAID").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-505	          .alias("PREMPAI")
-506	    eqdci = eqdci.with_columns([
-507	        (pl.col("ACCINTX") * pl.col("SPOTRT")).alias("ACCINTRM"),
-508	        (pl.col("PREMPAI") * pl.col("SPOTRT")).alias("PREMPAIDRM")
-509	    cusmyr = eqdci.filter(pl.col("INVCURR") == REPORT_CONFIG["MYR_CURRENCY"])
-510	    cusfcy = eqdci.filter(pl.col("INVCURR") != REPORT_CONFIG["MYR_CURRENCY"])
-511	    print(f"  Customer MYR: {len(cusmyr):,} rows, FCY: {len(cusfcy):,} rows")
-  Customer MYR: 40 rows, FCY: 8 rows
-512	    def add_src_order(df):
-513	    cusmyr = add_src_order(cusmyr)
-514	        if df.width == 0:
-515	        if 'ALTCURAC' in df.columns:
-516	            return df.with_columns(
-517	                pl.when(pl.col('ALTCURAC').is_not_null()
-518	                        & (pl.col('ALTCURAC').cast(pl.Utf8).str.strip_chars() != ''))
-519	                  .then(pl.lit(1))
-520	                  .otherwise(pl.lit(0))
-521	                  .alias('_SRC_ORDER')
-522	    cusfcy = add_src_order(cusfcy)
-523	    if len(cusmyr) > 0 and 'INVCURAC' in cusmyr.columns:
-524	        cusmyr = cusmyr.sort(['_SRC_ORDER', 'INVCURAC'], nulls_last=True)
-525	    if len(cusfcy) > 0 and 'INVCURAC' in cusfcy.columns:
-526	        cusfcy = cusfcy.sort(['_SRC_ORDER', 'INVCURAC'], nulls_last=True)
-527	    print("\nProcessing Interbank Leg...")
-
-Processing Interbank Leg...
-528	    ibnmyr = pl.DataFrame()
-529	    ibnfcy = pl.DataFrame()
-530	    if len(eqi) > 0:
-531	        eqdci_ib = eqi.with_columns(
-532	            pl.col("FISSCODE").cast(pl.Int64, strict=False).alias("FISSCODE_NUM")
-533	        ).filter(pl.col("FISSCODE_NUM") >= 80)
-534	        eqdci_ib = eqdci_ib.join(eqrt.select(['INVCURR', 'SPOTRT']), on="INVCURR", how="left")
-535	        eqdci_ib = eqdci_ib.with_columns([
-536	            pl.when(pl.col("INVCURR") == REPORT_CONFIG["JPY_CURRENCY"])
-537	              .then(pl.col("PREMREC").round(REPORT_CONFIG["DECIMAL_PLACES_JPY"]))
-538	              .otherwise(pl.col("PREMREC").round(REPORT_CONFIG["DECIMAL_PLACES_OTHER"]))
-539	              .alias("PREMREX")
-540	        eqdci_ib = eqdci_ib.with_columns([
-541	            (pl.col("PREMREX") * pl.col("SPOTRT")).alias("PREMRECRM")
-542	        ibnmyr = eqdci_ib.filter(pl.col("INVCURR") == REPORT_CONFIG["MYR_CURRENCY"])
-543	        ibnfcy = eqdci_ib.filter(pl.col("INVCURR") != REPORT_CONFIG["MYR_CURRENCY"])
-544	        print(f"  Interbank MYR: {len(ibnmyr):,} rows, FCY: {len(ibnfcy):,} rows")
-  Interbank MYR: 0 rows, FCY: 0 rows
-545	    text_path = get_output_path("TEXT", date_vars)
-546	    return format_path_with_date(OUTPUT_PATHS[file_key], date_vars)
-547	    ensure_directory(text_path)
-548	    print(f"\nWriting DCITXT output to {text_path}...")
-
-Writing DCITXT output to /host_pq/mis/output/report/DCI_NR_23.txt...
-549	    timestamp = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-550	        "Obs CUSTICKETNO                    TICKETNO CUSTNAME                    "
-551	    CUS_HDR = (
-552	        "Obs CUSTICKETNO TICKETNO CUSTNAME                      CUSTRES CUSTLOC"
-553	    IBN_HDR = (
-554	    with open(text_path, "w") as f:
-555	        page = 1
-556	        f.write(f"{' '*52}PUBLIC BANK BERHAD{' '*60}{timestamp}   {page}\n")
-557	        f.write(f"{' '*82}DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT {RDATE}\n")
-558	        f.write(CUS_HDR)
-559	        for obs, row in enumerate(cusmyr.iter_rows(named=True), 1):
-560	            write_cus_row(f, obs, row)
-561	    custcode = to_int(row.get('CUSTCODE', 0)) or 0
-562	    if val is None:
-563	    try:
-564	        return int(float(val))
-565	    invamt = to_float(row.get('INVAMT'))
-566	    if val is None:
-567	    try:
-568	        return float(val)
-569	    altamt = to_float(row.get('ALTAMT'))      # preserve None -> blank
-570	        return None
-571	    tenor = to_int(row.get('TENOR', 0)) or 0
-572	    spotrt = to_float(row.get('SPOTRT', 0)) or 0.0
-573	    dcirt = to_float(row.get('DCIRT', 0)) or 0.0
-574	    accint = to_float(row.get('ACCINT', 0)) or 0.0
-575	    accintrm = to_float(row.get('ACCINTRM', 0)) or 0.0
-576	    prempaid = to_float(row.get('PREMPAID', 0)) or 0.0
-577	    prempaidrm = to_float(row.get('PREMPAIDRM', 0)) or 0.0
-578	    f_obj.write(
-579	        f"{obs:>3} "
-580	        f"{str(row.get('CUSTICKETNO','') or ''):<30} "
-581	        f"{str(row.get('TICKETNO','') or ''):<7} "
-582	        f"{str(row.get('CUSTNAME','') or ''):<27} "
-583	        f"{custcode:>5} "
-584	        f"{str(row.get('BRANCH','') or ''):<3} "
-585	        f"{str(row.get('INVCURAC','') or ''):<11} "
-586	        f"{str(row.get('ALTCURAC','') or ''):<11} "
-587	        f"{str(row.get('INVCURR','') or ''):<3} "
-588	        f"{str(row.get('ALTCURR','') or ''):<3} "
-589	        f"{fmt_sas_num(invamt, 10, 2)} "
-590	    if num is None:
-591	    try:
-592	        n = float(num)
-593	    from decimal import Decimal, ROUND_HALF_UP
-594	    for d in range(decimals, -1, -1):
-595	        q = Decimal(10) ** -d
-596	        r = Decimal(repr(n)).quantize(q, rounding=ROUND_HALF_UP)
-597	        s = format(r, "f")
-598	        if len(s) <= width:
-599	            return f"{s:>{width}}" if right else f"{s:<{width}}"
-600	        f"{fmt_sas_num(altamt, 10, 2)} "
-601	        return " " * width
-602	        f"{tenor:>5} "
-603	        f"{spotrt:>11.7f} "
-604	        f"{dcirt:>8.5f} "
-605	        f"{str(row.get('STATUSIND','') or ''):<15} "
-606	        f"{format_ddmmyy8(row.get('STARTDT','')):>8} "
-607	    if not date_str:
-608	    s = str(date_str).strip()
-609	    if not s:
-610	    if len(s) == 8 and s[2] == '/' and s[5] == '/':
-611	    s = s.replace('/', '-')
-612	    parts = s.split('-')
-613	    if len(parts) == 3 and all(p.strip().isdigit() for p in parts):
-614	        yyyy, mm, dd = parts
-615	        yy = yyyy[-2:] if len(yyyy) == 4 else yyyy.zfill(2)
-616	        return f"{dd.zfill(2)}/{mm.zfill(2)}/{yy}"
-617	        f"{format_ddmmyy8(row.get('MATDT','')):>8} "
-618	        f"{fmt_sas_num(accint, 10, 2)} "
-619	        f"{fmt_sas_num(accintrm, 10, 2)} "
-620	        f"{fmt_sas_num(prempaid, 10, 2)} "
-621	        f"{fmt_sas_num(prempaidrm, 10, 2)}\n"
-622	        if len(cusmyr) > 0:
-623	            f.write(f"{' '*77}{'='*10} {'='*10} {'='*10} {'='*10}\n")
-624	            f.write(f"{' '*77}"
-625	                    f"{cusmyr['ACCINT'].sum():>10.2f} "
-626	                    f"{cusmyr['ACCINTRM'].sum():>10.2f} "
-627	                    f"{cusmyr['PREMPAID'].sum():>10.2f} "
-628	                    f"{cusmyr['PREMPAIDRM'].sum():>10.2f}\n")
-629	        if len(cusfcy) > 0:
-630	            page += 1
-631	            ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
-632	            f.write(f"\n{' '*52}PUBLIC BANK BERHAD{' '*60}{ts}   {page}\n")
-633	            f.write(f"{' '*82}DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR FCY AS AT {RDATE}\n")
-634	            f.write(CUS_HDR)
-635	            for obs, row in enumerate(cusfcy.iter_rows(named=True), 1):
-636	                write_cus_row(f, obs, row)
-637	            if len(cusfcy) > 0:
-638	                f.write(f"{' '*77}{'='*10} {'='*10} {'='*10} {'='*10}\n")
-639	                f.write(f"{' '*77}"
-640	                        f"{cusfcy['ACCINT'].sum():>10.2f} "
-641	                        f"{cusfcy['ACCINTRM'].sum():>10.2f} "
-642	                        f"{cusfcy['PREMPAID'].sum():>10.2f} "
-643	                        f"{cusfcy['PREMPAIDRM'].sum():>10.2f}\n")
-644	        if len(ibnmyr) > 0:
-645	        if len(ibnfcy) > 0:
-646	    print(f"  [OK] DCITXT written to {text_path}")
-  [OK] DCITXT written to /host_pq/mis/output/report/DCI_NR_23.txt
-647	    print("\nBuilding DCI final output...")
-
-Building DCI final output...
-648	    dcimyr = pl.DataFrame()
-649	    if cusmyr.width > 0 or ibnmyr.width > 0:
-650	        frames = []
-651	        if cusmyr.width > 0:
-652	            frames.append(cusmyr)
-653	        if ibnmyr.width > 0:
-654	            frames.append(ibnmyr)
-655	        dcimyr = safe_concat(frames)
-656	        print(f"  Combined data: {len(dcimyr)} rows")
-  Combined data: 40 rows
-657	    dci_final = pl.DataFrame()
-658	    if len(dcimyr) > 0:
-659	        dcimyr = dcimyr.with_columns([
-660	            pl.when(pl.col("TYPE") == "C")
-661	              .then(pl.col("PREMPAID") if "PREMPAID" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
-662	              .otherwise(pl.col("PREMREC") if "PREMREC" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
-663	              .alias("PREMIUM"),
-664	            pl.lit(today).alias("REPTDATS")
-665	        def calc_elday(d):
-666	        dcimyr = dcimyr.with_columns([
-667	            pl.col("REPTDATS").map_elements(calc_elday, return_dtype=pl.Utf8).alias("ELDAY")
-668	            dd = d.day
-669	            mm = d.month
-670	            yy = d.year
-671	            elday = ELDAY_MAPPING.get(dd, 'DAYX')
-672	            if mm in (4, 6, 9, 11) and dd == 30:
-673	            if mm == 2:
-674	            return elday
-675	        records = []
-676	        for row in dcimyr.iter_rows(named=True):
-677	            accintrm = row.get("ACCINTRM")
-678	            if accintrm not in (None, 0):
-679	                records.append({
-680	                    "BNMCODE": BNM_CODES["ACCINTRM"],
-681	                    "ELDAY": row["ELDAY"],
-682	                    "REPTDATS": row["REPTDATS"],
-683	                    "AMOUNT": accintrm
-684	            premium = row.get("PREMIUM")
-685	            if premium not in (None, 0):
-686	                records.append({
-687	                    "BNMCODE": BNM_CODES["PREMIUM"],
-688	                    "ELDAY": row["ELDAY"],
-689	                    "REPTDATS": row["REPTDATS"],
-690	                    "AMOUNT": premium
-691	        if records:
-692	            dci_final = pl.DataFrame(records).group_by(["BNMCODE", "ELDAY", "REPTDATS"]).agg(
-693	                pl.sum("AMOUNT").alias("AMOUNT")
-694	            ).sort(["BNMCODE", "ELDAY", "REPTDATS"])
-695	            print(f"  DCI final: {len(dci_final):,} records")
-  DCI final: 2 records
-696	    print("\nWriting output files...")
-
-Writing output files...
-697	    sas_path = get_output_path("SAS", date_vars)
-698	    if len(dci_final) > 0:
-699	        print(f"\nWriting SAS dataset to {sas_path}...")
-
-Writing SAS dataset to /host_pq/mis/output/report/dci124.sas7bdat...
-700	        write_sas_file(dci_final, sas_path)
-701	    try:
-702	        import pyreadstat
-703	        if hasattr(pyreadstat, 'write_sas7bdat'):
-704	    try:
-705	        import saspy
-706	        print("  Connecting to SAS session...")
-  Connecting to SAS session...
-707	        sas = saspy.SASsession()
-Using SAS Config named: default
-SAS Connection established. Subprocess id is 3897943
-
-708	        df_pd = df.to_pandas()
-709	        filename = os.path.basename(file_path)
-710	        dataset_name = filename.replace('.sas7bdat', '')
-711	        output_dir = os.path.dirname(file_path)
-712	        ensure_directory(file_path)
-713	        print(f"  Writing dataset to WORK library: {dataset_name}...")
-  Writing dataset to WORK library: dci124...
-714	        sas.df2sd(df_pd, table=dataset_name, libref='work')
-715	        print(f"  Creating permanent library at: {output_dir}")
-  Creating permanent library at: /host_pq/mis/output/report
-716	        sas.submit(f'''
-717	            libname outlib "{output_dir}";
-718	                select {dataset_name};
-719	        if os.path.exists(file_path):
-720	            print(f"  [OK] SAS dataset written: {file_path}")
-  [OK] SAS dataset written: /host_pq/mis/output/report/dci124.sas7bdat
-721	            return True
-722	    print("\n" + "=" * 80)
-
-================================================================================
-723	    if ENABLE_SFTP:
-724	        print("SFTP upload disabled (ENABLE_SFTP=False) - skipping DRR upload.")
-SFTP upload disabled (ENABLE_SFTP=False) - skipping DRR upload.
-725	        print(f"  Local DCITXT is at: {text_path}")
-  Local DCITXT is at: /host_pq/mis/output/report/DCI_NR_23.txt
-726	    print("\n" + "=" * 80)
-
-================================================================================
-727	    print(f"EIBDCITX completed successfully for {RDATE}!")
-EIBDCITX completed successfully for 23/12/26!
-728	    print("=" * 80)
-================================================================================
-SAS Connection terminated. Subprocess id was 3897943
-
-Total time elapsed : 00:00:40
-Program end : 2026/12/24 18:29:46
+Total time elapsed : 00:00:23
+Program end : 2026/12/23 18:19:26
