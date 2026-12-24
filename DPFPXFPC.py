@@ -1,174 +1,182 @@
-================================================================================
-CFA: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223
-================================================================================
-  size = 74,095 bytes
-  looks like text? False
-  plausible record lengths (len, num_records):
-        73  ->  1,015 records
-       145  ->  511 records
-       203  ->  365 records
-       365  ->  203 records
-       511  ->  145 records
-      1015  ->  73 records
+# inspect_flatfiles.py
+# Run: python inspect_flatfiles.py
+# Paste the full output back.
 
-  --- first 1024 bytes (hex + ASCII) ---
-000000  F0 F4 F2 C2 D4 D4 C2 D4 D4 61 C3 D9 C1 F0 F0 F4  .........a......
-000016  61 F0 F0 F0 F0 F5 F5 40 40 40 40 40 40 40 40 40  a......@@@@@@@@@
-000032  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000048  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000064  40 40 03 59 86 00 80 7C C7 D6 C8 40 E2 C5 D6 D2  @@.Y...|...@....
-000080  40 C5 D4 40 40 40 40 40 40 40 40 40 40 40 40 40  @..@@@@@@@@@@@@@
-000096  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000112  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000128  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000144  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000160  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000176  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000192  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000208  40 40 40 40 F6 F8 F0 F5 F1 F2 F0 F7 F5 F5 F8 F6  @@@@............
-000224  40 40 40 40 40 40 40 40 C1 D5 C7 40 D1 C9 C1 D5  @@@@@@@@...@....
-000240  40 E8 D6 D5 C7 40 40 40 40 40 40 40 40 40 40 40  @....@@@@@@@@@@@
-000256  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000272  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000288  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000304  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000320  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000336  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000352  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000368  40 40 40 40 F9 F5 F0 F2 F0 F7 F0 F7 F5 F3 F2 F5  @@@@............
-000384  40 40 40 40 40 40 40 40 C3 D9 C1 F0 F0 F4 40 40  @@@@@@@@......@@
-000400  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000416  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000432  40 40 40 40 40 40 40 40 40 40 00 00 00 25 00 00  @@@@@@@@@@...%..
-000448  0C F2 F0 F2 F5 60 F1 F1 60 F2 F1 F2 F0 F3 F0 60  .....`..`......`
-000464  F1 F1 60 F2 F1 00 00 00 00 00 00 0C 00 00 05 00  ..`.............
-000480  00 00 0C D8 40 00 5C C1 C3 E3 E2 00 0C 00 00 00  ....@.\.........
-000496  10 76 38 88 8C 00 00 00 00 98 26 3C 00 00 00 00  .v8.......&<....
-000512  03 47 2C 00 00 00 00 03 47 2C 00 00 00 00 98 26  .G,.....G,.....&
-000528  3C F2 F0 F2 F6 60 F1 F1 60 F2 F3 F2 F0 F2 F7 60  <....`..`......`
-000544  F0 F2 60 F2 F2 F2 F0 F2 F5 60 F1 F1 60 F1 F7 C2  ..`......`..`...
-000560  D4 D4 C2 E2 E3 D2 40 C2 D4 D4 C2 C2 E2 D4 40 00  ......@.......@.
-000576  00 00 00 00 00 00 00 F0 F0 F0 F1 60 F0 F1 60 F0  ...........`..`.
-000592  F1 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  .@@@@@@@@@@@@@@@
-000608  40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60 F0 F1  @@@@@@@@@....`..
-000624  60 F0 F1 40 40 40 40 40 40 40 40 40 40 40 40 40  `..@@@@@@@@@@@@@
-000640  40 40 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  @@@@@@@@@@@....`
-000656  F0 F1 60 F0 F1 00 00 00 00 00 00 0C 00 00 00 00  ..`.............
-000672  00 00 0C 40 40 40 40 40 40 40 40 40 40 40 40 40  ...@@@@@@@@@@@@@
-000688  40 40 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  @@@@@@@@@@@....`
-000704  F0 F1 60 F0 F1 00 00 00 00 00 00 0C 40 40 40 40  ..`.........@@@@
-000720  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000736  40 40 40 40 F0 F0 F0 F1 60 F0 F1 60 F0 F1 40 40  @@@@....`..`..@@
-000752  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000768  40 40 40 40 40 40 F0 F0 F0 F1 60 F0 F1 60 F0 F1  @@@@@@....`..`..
-000784  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000800  40 40 40 40 40 40 40 40 F4 F7 F1 F1 F2 F5 F0 F0  @@@@@@@@........
-000816  F0 F0 F9 40 40 40 40 40 40 40 40 40 F5 F6 F9 F1  ...@@@@@@@@@....
-000832  F5 40 40 40 40 40 F7 F8 F0 F0 F0 F0 F2 F3 F4 F3  .@@@@@..........
-000848  F0 F6 F2 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1  ...@@@@@@@@@....
-000864  F6 F4 F5 F1 F3 F2 F6 40 40 40 40 40 40 40 40 40  .......@@@@@@@@@
-000880  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000896  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000912  40 40 40 00 0C C3 D9 C1 00 0C 00 0C 00 0C 00 0C  @@@.............
-000928  00 00 04 2C 00 00 00 0C 07 01 3C 00 00 1C 03 59  ...,......<....Y
-000944  86 00 80 7C F0 F0 F0 F1 60 F0 F1 60 F0 F1 F0 F0  ...|....`..`....
-000960  F0 F1 60 F0 F1 60 F0 F1 60 F0 F0 4B F0 F0 4B F0  ..`..`..`..K..K.
-000976  F0 4B F0 F0 F0 F0 F0 F0 00 00 00 00 00 00 0C 40  .K.............@
-000992  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-001008  40 40 40 40 40 40 40 F0 F4 F2 C2 D4 D4 C2 D4 D4  @@@@@@@.........
+from pathlib import Path
 
-  --- EBCDIC (cp037) decode of first 73-byte record ---
-042BMMBMM/CRA004/000055                                           ßfØ@G
+FILES = {
+    "CRA": {
+        "path": "/sasdata/rawdata/deposit/DPCRATXT_20261223",
+        "record_length": 942,    # from your existing CRA_LAYOUT
+    },
+    "CFA": {
+        "path": "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223",
+        "record_length": 1024,   # detected: record 2 starts at 0x0400
+    },
+    "FNT": {
+        "path": "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFARNT_20261223",
+        "record_length": 956,    # detected: 1912 / 2 = 956
+    },
+}
 
-  --- marker scan on first record ---
 
-  --- marker scan on second record ---
+def hex_ascii_dump(data: bytes, start: int = 0, length: int = 2048):
+    end = min(len(data), start + length)
+    chunk = data[start:end]
+    lines = []
+    for off in range(0, len(chunk), 16):
+        row = chunk[off:off + 16]
+        hexs = " ".join(f"{b:02X}" for b in row)
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        lines.append(f"{start + off:06d}  {hexs:<47}  {asc}")
+    return "\n".join(lines)
 
-================================================================================
-FNT: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFARNT_20261223
-================================================================================
-  size = 1,912 bytes
-  looks like text? False
-  plausible record lengths (len, num_records):
-       239  ->  8 records
-       478  ->  4 records
-       956  ->  2 records
-      1912  ->  1 records
 
-  --- first 1024 bytes (hex + ASCII) ---
-000000  C3 D9 C1 F0 F0 F4 40 40 40 40 40 40 40 40 40 40  ......@@@@@@@@@@
-000016  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000032  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000048  40 40 F2 F0 F2 F5 60 F1 F1 60 F1 F7 F2 F0 F2 F5  @@....`..`......
-000064  60 F1 F1 60 F1 F9 F2 F0 F2 F5 60 F1 F1 60 F2 F1  `..`......`..`..
-000080  F2 F0 F3 F0 60 F1 F1 60 F2 F1 00 5C 40 00 00 05  ....`..`...\@...
-000096  00 00 00 0C C3 D4 E2 F1 F0 E8 40 40 40 40 40 40  ..........@@@@@@
-000112  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000128  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000144  40 40 40 40 40 40 00 00 04 35 00 00 0C 00 00 01  @@@@@@...5......
-000160  50 00 00 0C D8 F2 F0 F2 F5 60 F1 F1 60 F1 F4 C2  P........`..`...
-000176  F7 F6 F1 D3 E6 E2 40 F2 F0 F2 F6 60 F1 F1 60 F2  ......@....`..`.
-000192  F0 C8 D6 C5 C2 E6 C3 E2 40 F0 F0 F0 F1 60 F0 F1  ........@....`..
-000208  60 F0 F1 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  `..@@@@@@@@....`
-000224  F0 F1 60 F0 F1 40 40 40 40 40 40 40 40 F2 F0 F2  ..`..@@@@@@@@...
-000240  F5 60 F1 F1 60 F2 F1 F2 F0 F2 F6 60 F0 F2 60 F2  .`..`......`..`.
-000256  F2 F2 F0 F2 F6 60 F0 F2 60 F2 F3 09 4C 09 4C F2  .....`..`...L.L.
-000272  F0 F2 F6 60 F0 F2 60 F2 F3 F2 F0 F2 F6 60 F0 F5  ...`..`......`..
-000288  60 F2 F0 F2 F0 F2 F6 60 F0 F5 60 F2 F1 08 7C 08  `......`..`...|.
-000304  7C F2 F0 F2 F6 60 F0 F5 60 F2 F1 F2 F0 F2 F6 60  |....`..`......`
-000320  F0 F8 60 F2 F0 F2 F0 F2 F6 60 F0 F8 60 F2 F1 09  ..`......`..`...
-000336  2C 09 2C F2 F0 F2 F6 60 F0 F8 60 F2 F1 F2 F0 F2  ,.,....`..`.....
-000352  F6 60 F1 F1 60 F2 F2 F2 F0 F2 F6 60 F1 F1 60 F2  .`..`......`..`.
-000368  F3 09 4C 01 0C F2 F0 F2 F6 60 F1 F1 60 F2 F3 F2  ..L......`..`...
-000384  F0 F2 F7 60 F0 F2 60 F2 F1 F2 F0 F2 F7 60 F0 F2  ...`..`......`..
-000400  60 F2 F2 09 1C 00 0C F2 F0 F2 F7 60 F0 F2 60 F2  `..........`..`.
-000416  F2 F2 F0 F2 F7 60 F0 F5 60 F2 F0 F2 F0 F2 F7 60  .....`..`......`
-000432  F0 F5 60 F2 F1 08 8C 00 0C F2 F0 F2 F7 60 F0 F5  ..`..........`..
-000448  60 F2 F1 F2 F0 F2 F7 60 F0 F8 60 F2 F2 F2 F0 F2  `......`..`.....
-000464  F7 60 F0 F8 60 F2 F3 09 4C 00 0C F2 F0 F2 F7 60  .`..`...L......`
-000480  F0 F8 60 F2 F3 F2 F0 F2 F7 60 F1 F1 60 F2 F1 F2  ..`......`..`...
-000496  F0 F2 F7 60 F1 F1 60 F2 F2 09 1C 00 0C F2 F0 F2  ...`..`.........
-000512  F7 60 F1 F1 60 F2 F2 F2 F0 F2 F8 60 F0 F2 60 F2  .`..`......`..`.
-000528  F1 F2 F0 F2 F8 60 F0 F2 60 F2 F2 09 2C 00 0C F2  .....`..`...,...
-000544  F0 F2 F8 60 F0 F2 60 F2 F2 F2 F0 F2 F8 60 F0 F5  ...`..`......`..
-000560  60 F2 F1 F2 F0 F2 F8 60 F0 F5 60 F2 F2 09 0C 00  `......`..`.....
-000576  0C F2 F0 F2 F8 60 F0 F5 60 F2 F2 F2 F0 F2 F8 60  .....`..`......`
-000592  F0 F8 60 F2 F0 F2 F0 F2 F8 60 F0 F8 60 F2 F1 09  ..`......`..`...
-000608  1C 00 0C F2 F0 F2 F8 60 F0 F8 60 F2 F1 F2 F0 F2  .......`..`.....
-000624  F8 60 F1 F1 60 F2 F0 F2 F0 F2 F8 60 F1 F1 60 F2  .`..`......`..`.
-000640  F1 09 2C 00 0C F2 F0 F2 F8 60 F1 F1 60 F2 F1 F2  ..,......`..`...
-000656  F0 F2 F9 60 F0 F2 60 F2 F0 F2 F0 F2 F9 60 F0 F2  ...`..`......`..
-000672  60 F2 F1 09 2C 00 0C F2 F0 F2 F9 60 F0 F2 60 F2  `...,......`..`.
-000688  F1 F2 F0 F2 F9 60 F0 F5 60 F2 F0 F2 F0 F2 F9 60  .....`..`......`
-000704  F0 F5 60 F2 F1 08 9C 00 0C F2 F0 F2 F9 60 F0 F5  ..`..........`..
-000720  60 F2 F1 F2 F0 F2 F9 60 F0 F8 60 F2 F0 F2 F0 F2  `......`..`.....
-000736  F9 60 F0 F8 60 F2 F1 09 2C 00 0C F2 F0 F2 F9 60  .`..`...,......`
-000752  F0 F8 60 F2 F1 F2 F0 F2 F9 60 F1 F1 60 F2 F0 F2  ..`......`..`...
-000768  F0 F2 F9 60 F1 F1 60 F2 F1 09 2C 00 0C F2 F0 F2  ...`..`...,.....
-000784  F9 60 F1 F1 60 F2 F1 F2 F0 F3 F0 60 F0 F2 60 F2  .`..`......`..`.
-000800  F0 F2 F0 F3 F0 60 F0 F2 60 F2 F1 09 2C 00 0C F2  .....`..`...,...
-000816  F0 F3 F0 60 F0 F2 60 F2 F1 F2 F0 F3 F0 60 F0 F5  ...`..`......`..
-000832  60 F2 F0 F2 F0 F3 F0 60 F0 F5 60 F2 F1 08 9C 00  `......`..`.....
-000848  0C F2 F0 F3 F0 60 F0 F5 60 F2 F1 F2 F0 F3 F0 60  .....`..`......`
-000864  F0 F8 60 F2 F0 F2 F0 F3 F0 60 F0 F8 60 F2 F1 09  ..`......`..`...
-000880  2C 00 0C F2 F0 F3 F0 60 F0 F8 60 F2 F1 F2 F0 F3  ,......`..`.....
-000896  F0 60 F1 F1 60 F2 F0 F2 F0 F3 F0 60 F1 F1 60 F2  .`..`......`..`.
-000912  F1 09 2C 00 0C F2 F0 F2 F7 60 F0 F2 60 F2 F2 E8  ..,......`..`...
-000928  D7 D9 C9 D5 C3 C9 D7 C1 D3 40 D7 D9 D6 E3 C5 C3  .........@......
-000944  E3 C5 C4 40 E4 E2 C4 40 E2 D6 C6 D9 40 C3 D4 E2  ...@...@....@...
-000960  C3 D9 C1 40 40 40 40 40 40 40 40 40 40 40 40 40  ...@@@@@@@@@@@@@
-000976  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-000992  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
-001008  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+def ebcdic_with_offsets(rec: bytes):
+    s = rec.decode("cp037", errors="replace")
+    lines = []
+    for i in range(0, len(s), 32):
+        seg = s[i:i + 32]
+        vis = "".join(c if 32 <= ord(c) < 127 else "." for c in seg)
+        lines.append(f"{i:04d}  {vis}")
+    return "\n".join(lines)
 
-  --- EBCDIC (cp037) decode of first 239-byte record ---
-CRA004                                            2025-11-172025-11-192025-11-212030-11-21* 
-                                                                                                CMS10Y                                            
-                                                                                                                                                  &
-                                                                                                                                                   Q2025-11-14B761LWS 2026-11-20HOEBWCS 0001-01-01        0001-01-01        20
 
-  --- marker scan on first record ---
-  cp037 date-like at char 50: '2025-11-17'
+def find_runs_of_spaces(rec: bytes, min_run: int = 2):
+    runs = []
+    i = 0
+    while i < len(rec):
+        if rec[i] == 0x40:
+            j = i
+            while j < len(rec) and rec[j] == 0x40:
+                j += 1
+            if j - i >= min_run:
+                runs.append((i, j - 1, j - i))
+            i = j
+        else:
+            i += 1
+    return runs
 
-  --- marker scan on second record ---
-  cp037 date-like at char 0: '25-11-2120'
+
+def find_packed_decimal_runs(rec: bytes, min_len: int = 3):
+    runs = []
+    i = 0
+    while i < len(rec):
+        j = i
+        ok = True
+        while j < len(rec):
+            b = rec[j]
+            hi = (b >> 4) & 0x0F
+            lo = b & 0x0F
+            if hi > 9 or (lo > 9 and lo not in (0x0C, 0x0D, 0x0F)):
+                ok = False
+                break
+            if lo in (0x0C, 0x0D, 0x0F):
+                j += 1
+                break
+            j += 1
+        if ok and j - i >= min_len:
+            runs.append((i, j - 1, j - i))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def find_ebcdic_dates(rec: bytes):
+    """Find EBCDIC date-like substrings (yyyy-mm-dd or dd/mm/yy)."""
+    s = rec.decode("cp037", errors="replace")
+    hits = []
+    for i in range(len(s) - 8):
+        seg = s[i:i + 10]
+        if seg.count("-") == 2 or seg.count("/") == 2:
+            sep = "-" if "-" in seg else "/"
+            parts = seg.split(sep)
+            if (len(parts) == 3
+                    and all(p.strip().isdigit() and len(p.strip()) in (2, 4) for p in parts)):
+                hits.append((i, seg))
+    return hits
+
+
+def inspect(label: str, cfg: dict):
+    print("=" * 80)
+    print(f"{label}: {cfg['path']}")
+    print("=" * 80)
+
+    p = Path(cfg["path"])
+    if not p.exists():
+        alt = Path(str(p) + ".txt")
+        if alt.exists():
+            p = alt
+        else:
+            print(f"  ✗ File not found: {cfg['path']}")
+            return
+
+    raw = p.read_bytes()
+    size = len(raw)
+    rec_len = cfg["record_length"]
+    n_records = size // rec_len
+    remainder = size % rec_len
+    print(f"  size = {size:,} bytes")
+    print(f"  record_length = {rec_len}")
+    print(f"  num_records (floor) = {n_records}")
+    print(f"  remainder = {remainder} bytes")
+    print()
+
+    # --- first full record hex dump ---
+    print(f"  --- FIRST RECORD ({rec_len} bytes): hex + ASCII ---")
+    print(hex_ascii_dump(raw, 0, rec_len))
+    print()
+
+    # --- EBCDIC decode with char offsets ---
+    rec0 = raw[:rec_len]
+    print(f"  --- FIRST RECORD: EBCDIC (cp037) decode with char offsets ---")
+    print(ebcdic_with_offsets(rec0))
+    print()
+
+    # --- space runs ---
+    print(f"  --- space runs (0x40) in first record ---")
+    for start, end, length in find_runs_of_spaces(rec0, min_run=2):
+        print(f"    offset {start:4d}..{end:4d}  len={length}")
+    print()
+
+    # --- packed decimal runs ---
+    print(f"  --- packed-decimal-like runs in first record ---")
+    for start, end, length in find_packed_decimal_runs(rec0, min_len=3):
+        chunk = rec0[start:end + 1]
+        digits = []
+        for b in chunk[:-1]:
+            digits.append((b >> 4) & 0x0F)
+            digits.append(b & 0x0F)
+        last = chunk[-1]
+        digits.append((last >> 4) & 0x0F)
+        sign = last & 0x0F
+        digit_str = "".join(str(d) for d in digits)
+        print(f"    offset {start:4d}..{end:4d}  len={length}  digits={digit_str}  sign=0x{sign:X}")
+    print()
+
+    # --- EBCDIC date-like fields ---
+    print(f"  --- EBCDIC date-like fields in first record ---")
+    for off, seg in find_ebcdic_dates(rec0):
+        print(f"    offset {off:4d}: {seg!r}")
+    print()
+
+    # --- second record EBCDIC decode (if exists) ---
+    if size >= rec_len * 2:
+        rec1 = raw[rec_len:rec_len * 2]
+        print(f"  --- SECOND RECORD: EBCDIC decode with char offsets ---")
+        print(ebcdic_with_offsets(rec1))
+        print()
+
+    # --- trailer (if remainder) ---
+    if remainder > 0:
+        print(f"  --- TRAILER ({remainder} bytes) hex + ASCII ---")
+        print(hex_ascii_dump(raw, size - remainder, remainder))
+        print()
+
+    print()
+
+
+if __name__ == "__main__":
+    for label, cfg in FILES.items():
+        inspect(label, cfg)
