@@ -1,337 +1,177 @@
+# inspect_flatfiles.py
+# Run this on the server where the CFA/FNT files live:
+#   python inspect_flatfiles.py
+#
+# It will print:
+#   - file size
+#   - detected record length (if size divides evenly by a plausible length)
+#   - hex + ASCII dump of the first record (or first 1KB)
+#   - EBCDIC (cp037) decode attempt
+#   - auto-detected offsets of INV_STATUS values and date-like fields
+#
+# Paste the full output back.
 
-new flatfiles:
-'CFA': "/sasdata/rawdata/deposit/DPCFATXT_{yyyy}{mm}{dd}";
-'FNT':"/sasdata/rawdata/deposit/DPCFARNT_{yyyy}{mm}{dd}"; 
+from pathlib import Path
+import os
 
+FILES = {
+    "CFA": "/sasdata/rawdata/deposit/DPCFATXT_261222",
+    "FNT": "/sasdata/rawdata/deposit/DPCFARNT_261222",
+}
 
-below sas original code: please add the CFA and FNT:
+# CRA record length for reference
+CRA_RECORD_LENGTH = 942
 
-OPTIONS SORTDEV=3390 YEARCUTOFF=1950 LS=256 MISSING='';
+# Known INV_STATUS values from the SAS code
+VALID_STATUSES = ["ACT", "CEP", "CEU", "CCU", "CMU"]
 
-DATA REPTDATE;
-  SET MNITB.REPTDATE;
-  SELECT;
-     WHEN  (01<=DAY(REPTDATE)<=08) DO; WK = '1'; END;
-     WHEN  (09<=DAY(REPTDATE)<=15) DO; WK = '2'; END;
-     WHEN  (16<=DAY(REPTDATE)<=22) DO; WK = '3'; END;
-     OTHERWISE DO; WK='4'; END;
-  END;
-  CALL SYMPUT('WK',PUT(WK,$1.));
-  CALL SYMPUT('INDATES', REPTDATE);
-  CALL SYMPUT('RDATE', PUT(REPTDATE, DDMMYY8.));
-  CALL SYMPUT('REPTDAY', PUT(DAY(REPTDATE), Z2.));
-  CALL SYMPUT('REPTMON', PUT(MONTH(REPTDATE), Z2.));
-  CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR2.));
-RUN;
-
-%LET EQCVAR=(KEEP=TICKETNO CUSTICKETNO BRANCH INVCURR ALTCURR
-                  INVAMT ALTAMT TENOR STATUSIND DCIRT STARTDT
-                  MATDT PREMPAID TYPE);
-
-%LET EQIVAR=(KEEP=TICKETNO CUSTNAME CUSTRES CUSTLOC FISSCODE
-                  CUSTICKETNO BRANCH INVCURR ALTCURR EQCUSTYP
-                  INVAMT ALTAMT TENOR STATUSIND STARTDT
-                  MATDT PREMREC TYPE);
-
-DATA DPST;
-   INFILE DPFL FIRSTOBS=2;
-   INPUT @0001 TICKETNO    $7.  /* CUSTOMER CONTRACT NO        */
-         @0008 CUSTNAME   $26.  /* CUSTOMER NAME               */
-         @0034 NEWIC      $20.  /* NEW IC NUMBER               */
-         @0054 CUSTCODE     5.  /* CUSTOMER CODE               */
-         @0059 INVCURAC    11.  /* INVESTMENT CURRENCY ACCOUNT */
-         @0070 ALTCURAC    11.  /* ALTERNATE CURRENCY ACCOUNT  */
-         @0081 ACCINT      15.6 /* ACCRUAL INTEREST            */
-         ;
-RUN;
-PROC SORT DATA=DPST; BY TICKETNO; RUN;
-PROC SORT DATA=DCI.DCID&REPTMON&REPTDAY
- OUT=DCID(KEEP=TICKETNO CUSTCODE); BY TICKETNO; RUN;
-
-DATA DPST;
-  MERGE DPST (IN=A)
-        DCID;
-        BY TICKETNO;
-        IF A;
-RUN;
-
-PROC SORT DATA=DPST; BY TICKETNO; RUN;
-
-DATA EQC EQI;
-   INFILE EQFL DELIMITER = '|' MISSOVER DSD FIRSTOBS=2;
-   INPUT CUSTICKETNO : $13.  /* CUSTOMER DEAL               */
-         TICKETNO    : $13.  /* I/BANK DEAL / TICKET NUMBER */
-         BRANCH      : $3.  /* BRANCH                      */
-         CUSTNAME    : $35.  /* CUSTOMER NAME               */
-         DEALID      : $10.  /* DEALER ID                   */
-         FISSCODE    :  $2.  /* FISS CUSTOMER TYPE          */
-         CUSTRES     :  $2.  /* RESIDENCE COUNTRY           */
-         CUSTMNE     :  $6.  /* CUSTOMER MNEMONIC           */
-         CUSTLOC     :  $3.  /* CUSTOMER LOCATION           */
-         EQCUSTYP    :  $3.  /* EQ CUSTOMER TYPE            */
-         PRODUCT     :  $3.  /* PRODUCT                     */
-         INVCURR     :  $3.  /* INVESTMENT CURRENCY         */
-         ALTCURR     :  $3.  /* ALTERNATE CURRENCY          */
-         INVAMT      : 15.2  /* INVESTMENT AMOUNT           */
-         INVAMTRM    : 15.2  /* INVESTMENT AMOUNT MYR       */
-         ALTAMT      : 15.2  /* ALTERNATE AMOUNT            */
-         TRADEDT     : YYMMDD10. /* TRADE DATE              */
-         STARTDT     : YYMMDD10. /* START DATE              */
-         FIXINGDT    : YYMMDD10. /* FIXING DATE             */
-         MATDT       : YYMMDD10. /* MATURITY DATE           */
-         STOPDT      : YYMMDD10. /* CANCELED/PREMATURE DATE */
-         TENOR       :   5.  /* TENOR (DAY)                 */
-         STRIKERT    : 11.7  /* STRIKE RATE                 */
-         SPOTRT      : 11.7  /* SPOT RATE                   */
-         DCIRT       : 11.4  /* DCI RATE                    */
-         ACCINTAMT   : 15.2  /* DCI DAILY INTEREST          */
-         TOTINTAMT   : 15.2  /* DCI INTEREST ACCRUED        */
-         ACCINTRM    : 15.2  /* ACCRUAL INTEREST (MYR)      */
-         MMRT        : 11.4  /* MONEY MARKET DEPOSIT RATE   */
-         RSPOTRT     : 11.7  /* REPORTING DATE'S SPOT RATE  */
-         PREMREC     : 15.2  /* PREMIUM RECEIVE FROM I/BANK */
-         PREMPAID    : 15.2  /* PREMIUM PAID TO CUSTOMER    */
-         PROFIT      : 15.2  /* PROFIT EARNED (BY THE BANK) */
-         PROFITMYR   : 15.2  /* PROFIT EARNED IN MYR        */
-         UNWINDCOST  : 15.2  /* UNWINDING COST              */
-         STATUSIND   : $20. /* REMARKS (FOR DCI TRAN.) */
-         STATUS      :  $1.  /* TRANSACTION STATUS          */
-         TYPE        :  $1.  /* TRANSACTION TYPE            */
-         ;
-
-   IF ACCINTRM  < 0 THEN ACCINTRM  = ACCINTRM  * (-1);
-   IF ACCINTAMT < 0 THEN ACCINTAMT = ACCINTAMT * (-1);
-   IF TOTINTAMT < 0 THEN TOTINTAMT = TOTINTAMT * (-1);
-   IF PREMPAID  < 0 THEN PREMPAID  = PREMPAID  * (-1);
-   IF PREMREC   < 0 THEN PREMREC   = PREMREC   * (-1);
-
-   IF STARTDT <= &INDATES <= MATDT;
+# Plausible record lengths to try (add more if needed)
+PLAUSIBLE_LENGTHS = [
+    942, 900, 800, 600, 500, 400, 300, 250, 200, 150, 120, 100, 80, 60, 50,
+]
 
 
-   IF TYPE = 'C' THEN OUTPUT EQC;
-                 ELSE OUTPUT EQI;
-RUN;
-PROC SORT DATA=EQC &EQCVAR; BY TICKETNO; RUN;
-PROC SORT DATA=EQI &EQIVAR; BY TICKETNO; RUN;
+def hex_ascii_dump(data: bytes, start: int = 0, length: int = 1024):
+    end = min(len(data), start + length)
+    chunk = data[start:end]
+    lines = []
+    for off in range(0, len(chunk), 16):
+        row = chunk[off:off + 16]
+        hexs = " ".join(f"{b:02X}" for b in row)
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        lines.append(f"{start + off:06d}  {hexs:<47}  {asc}")
+    return "\n".join(lines)
 
- /*** CUSTOMER LEG ***/
-DATA EQDCI;
-   MERGE DPST(IN=A) EQC(IN=B);
-   BY TICKETNO;
-   IF A AND B;
-   IF CUSTCODE >= 80;
-RUN;
 
- /*** CALLABLE RANGE ACCRUAL (CRA) ***/
-DATA DPCRA;
-   INFILE CRA;
-   INPUT @001 BRANCH            $3.
-         @007 CUSTICKETNO      $60.
-         @067 INVCURAC         PD6.
-         @073 CUSTNAME        $140.
-         @443 INVAMT           PD7.2
-         @450 STARTDT     YYMMDD10.
-         @460 MATDT       YYMMDD10.
-         @477 DCIRT            PD7.7
-         @486 TENOR            PD2.
-         @488 INV_STATUS        $3.
-         @494 ACCINT           PD8.6
-         @839 CUSTCODE_DB2       2.
-         ;
-   IF INV_STATUS IN ('ACT','CEP','CEU','CCU','CMU');
-   STATUSIND = 'Outstanding';
-   INVCURR   = 'MYR';
-   PREMPAID  = 0;
-RUN;
-PROC SORT DATA=DPCRA; BY INVCURAC; RUN;
+def detect_record_length(size: int):
+    """Return list of (rec_len, num_records) where size % rec_len == 0."""
+    candidates = []
+    for L in PLAUSIBLE_LENGTHS:
+        if size % L == 0:
+            candidates.append((L, size // L))
+    # also try any divisor between 40 and 2000 if none matched
+    if not candidates:
+        for L in range(40, 2001):
+            if size % L == 0 and size // L >= 1:
+                candidates.append((L, size // L))
+    return candidates
 
-DATA DEPO(RENAME=(ACCTNO=INVCURAC));
-   SET MNITB.SAVING (KEEP=ACCTNO CUSTCODE)
-       MNITB.CURRENT(KEEP=ACCTNO CUSTCODE);
-RUN;
-PROC SORT DATA=DEPO; BY INVCURAC; RUN;
 
-DATA DPCRA;
-   MERGE DPCRA(IN=A) DEPO;
-   BY INVCURAC;
-   IF A;
-   IF CUSTCODE >= 80;
-RUN;
+def find_markers(rec: bytes):
+    """Try to locate INV_STATUS tags and date-like strings in a record."""
+    findings = []
 
-DATA EQDCI;
-   SET DPCRA EQDCI;
-   ACCINT    = ROUND(ACCINT,.01);
-RUN;
-PROC SORT DATA=EQDCI; BY INVCURR; RUN;
+    # 1) INV_STATUS markers (ASCII or EBCDIC)
+    for tag in VALID_STATUSES:
+        # ASCII
+        idx = rec.find(tag.encode("ascii"))
+        if idx != -1:
+            findings.append(f"  ASCII  {tag!r} at offset {idx}")
+        # EBCDIC
+        try:
+            eb = tag.encode("cp037")
+            idx = rec.find(eb)
+            if idx != -1:
+                findings.append(f"  EBCDIC {tag!r} at offset {idx}")
+        except Exception:
+            pass
 
-PROC SORT DATA=EQRT.EQRATE&REPTYEAR&REPTMON&REPTDAY
-          OUT =EQRATE(RENAME=(CURRENCY=INVCURR SPOTRATE=SPOTRT));
-   BY CURRENCY;
-RUN;
+    # 2) Date-like fields (dd/mm/yy, dd-mm-yy, yyyy-mm-dd) in EBCDIC or ASCII
+    for enc in ("cp037", "ascii"):
+        try:
+            s = rec.decode(enc, errors="replace")
+        except Exception:
+            continue
+        # scan for xx/xx/xx or xx-xx-xx patterns
+        for i in range(len(s) - 8):
+            seg = s[i:i + 10]
+            if (seg.count("/") == 2 or seg.count("-") == 2):
+                parts = seg.replace("-", "/").split("/")
+                if len(parts) == 3 and all(p.strip().isdigit() and len(p.strip()) in (2, 4) for p in parts):
+                    findings.append(f"  {enc} date-like at char {i}: {seg!r}")
+                    break
 
-DATA EQDCI;
-   MERGE EQDCI(IN=A) EQRATE(KEEP=INVCURR SPOTRT);
-   BY INVCURR;
-   IF A;
-   IF INVCURR = 'JPY' THEN DO;
-      ACCINTX = ROUND(ACCINT,1.00);
-      PREMPAI = ROUND(PREMPAID,1.00);
-   END;
-   ELSE DO;
-      ACCINTX = ROUND(ACCINT,0.01);
-      PREMPAI = ROUND(PREMPAID,0.01);
-   END;
-   ACCINTRM   = ACCINTX * SPOTRT;
-   PREMPAIDRM = PREMPAI * SPOTRT;
-   DROP ACCINTX PREMPAI;
-RUN;
+    return findings
 
-DATA CUSMYR CUSFCY;
-   SET EQDCI;
-   IF INVCURR = 'MYR' THEN OUTPUT CUSMYR;
-                      ELSE OUTPUT CUSFCY;
-RUN;
 
-PROC PRINTTO PRINT=DCITXT NEW;
-%MACRO PRNRPT(DSN,TYPE,PROD);
-   PROC PRINT DATA=&DSN;
-      TITLE1 'PUBLIC BANK BERHAD';
-      TITLE2 "DAILY EXTRACTION OF &PROD CUSTOMER FOR "
-             "&TYPE" ' AS AT ' "&RDATE";
-      FORMAT CUSTICKETNO $30. TICKETNO $7.;
-      FORMAT CUSTNAME $27.;
-      FORMAT CUSTCODE 5.;
-      FORMAT BRANCH INVCURR ALTCURR $3.;
-      FORMAT INVCURAC ALTCURAC 11.;
-      FORMAT INVAMT ALTAMT ACCINT ACCINTRM PREMPAID PREMPAIDRM 10.2;
-      FORMAT TENOR 3.;
-      FORMAT SPOTRT 11.7;
-      FORMAT DCIRT 8.5;
-      FORMAT STATUSIND $15.;
-      FORMAT STARTDT MATDT DDMMYY8.;
-      VAR CUSTICKETNO TICKETNO CUSTNAME CUSTCODE BRANCH
-          INVCURAC ALTCURAC INVCURR ALTCURR INVAMT ALTAMT
-          TENOR SPOTRT DCIRT STATUSIND STARTDT MATDT
-          ACCINT ACCINTRM PREMPAID PREMPAIDRM;
-      SUM ACCINT ACCINTRM PREMPAID PREMPAIDRM;
-   RUN;
-%MEND;
-%PRNRPT(CUSMYR,MYR,DCI/CRA);
-%PRNRPT(CUSFCY,FCY,DCI);
+def inspect(path: str, label: str):
+    print("=" * 80)
+    print(f"{label}: {path}")
+    print("=" * 80)
 
- /*** COUNTERPARTY LEG (INTERBANK) ***/
-DATA EQDCI;
-   SET EQI;
-   IF FISSCODE >= 80;
-RUN;
-PROC SORT DATA=EQDCI; BY INVCURR; RUN;
+    p = Path(path)
+    if not p.exists():
+        # try .txt suffix
+        alt = Path(str(p) + ".txt")
+        if alt.exists():
+            p = alt
+            print(f"(using {p})")
+        else:
+            print(f"  ✗ File not found: {path}")
+            print(f"  ✗ Also tried: {alt}")
+            return
 
-DATA EQDCI;
-   MERGE EQDCI(IN=A) EQRATE(KEEP=INVCURR SPOTRT);
-   BY INVCURR;
-   IF A;
-   IF INVCURR = 'JPY' THEN DO;
-      PREMREX = ROUND(PREMREC,1.00);
-   END;
-   ELSE DO;
-      PREMREX = ROUND(PREMREC,0.01);
-   END;
-   PREMRECRM  = PREMREX * SPOTRT;
-   DROP PREMREX;
-RUN;
+    raw = p.read_bytes()
+    size = len(raw)
+    print(f"  size = {size:,} bytes")
 
-DATA IBNMYR IBNFCY;
-   SET EQDCI;
-   IF INVCURR = 'MYR' THEN OUTPUT IBNMYR;
-                      ELSE OUTPUT IBNFCY;
-RUN;
+    # is it text?
+    sample = raw[:2048]
+    printable = sum(1 for b in sample if 32 <= b < 127 or b in (9, 10, 13))
+    is_text = (len(sample) > 0 and printable / len(sample) > 0.85)
+    print(f"  looks like text? {is_text}")
 
-%MACRO PRNRPT(DSN,TYPE);
-   PROC PRINT DATA=&DSN;
-      TITLE1 'PUBLIC BANK BERHAD';
-      TITLE2 'DAILY EXTRACTION OF DCI INTERBANK FOR '
-             "&TYPE" ' AS AT ' "&RDATE";
-      FORMAT CUSTICKETNO TICKETNO $7.;
-      FORMAT CUSTNAME $30.;
-      FORMAT CUSTRES FISSCODE $2.;
-      FORMAT CUSTLOC EQCUSTYP BRANCH INVCURR ALTCURR $3.;
-      FORMAT INVAMT ALTAMT PREMREC PREMRECRM 10.2;
-      FORMAT TENOR 3.;
-      FORMAT SPOTRT 11.7;
-      FORMAT STATUSIND $15.;
-      FORMAT STARTDT MATDT DDMMYY8.;
-      VAR CUSTICKETNO TICKETNO CUSTNAME CUSTRES CUSTLOC
-          FISSCODE EQCUSTYP BRANCH INVCURR ALTCURR INVAMT ALTAMT
-          TENOR SPOTRT STATUSIND STARTDT MATDT PREMREC PREMRECRM;
-      SUM PREMREC PREMRECRM;
-   RUN;
-%MEND;
-%PRNRPT(IBNMYR,MYR);
-%PRNRPT(IBNFCY,FCY);
+    # record length detection
+    cands = detect_record_length(size)
+    print(f"  plausible record lengths (len, num_records):")
+    for L, N in cands[:10]:
+        print(f"    {L:>6}  ->  {N:,} records")
+    if not cands:
+        print("    (none — size is prime or has no divisor in 40..2000)")
 
-DATA DCIMYR;
-   SET CUSMYR IBNMYR;
-   IF TYPE = 'C' THEN PREMIUM = PREMPAID;
-                 ELSE PREMIUM = PREMREC;
-RUN;
+    # first bytes hex+ascii
+    print(f"\n  --- first 1024 bytes (hex + ASCII) ---")
+    print(hex_ascii_dump(raw, 0, 1024))
 
-DATA DCI;
-   SET DCIMYR;
-   REPTDATS=&INDATES;
-   IF DAY(REPTDATS) IN (1,09,16,23)  THEN ELDAY='DAYA'; ELSE
-   IF DAY(REPTDATS) IN (2,10,17,24)  THEN ELDAY='DAYB'; ELSE
-   IF DAY(REPTDATS) IN (3,11,18,25)  THEN ELDAY='DAYC'; ELSE
-   IF DAY(REPTDATS) IN (4,12,19,26)  THEN ELDAY='DAYD'; ELSE
-   IF DAY(REPTDATS) IN (5,13,20,27)  THEN ELDAY='DAYE'; ELSE
-   IF DAY(REPTDATS) IN (6,14,21,28)  THEN ELDAY='DAYF'; ELSE
-   IF DAY(REPTDATS) IN (7,29)        THEN ELDAY='DAYG'; ELSE
-   IF DAY(REPTDATS) IN (30)          THEN ELDAY='DAYH'; ELSE
-   IF DAY(REPTDATS) IN (8,15,22,31)  THEN ELDAY='DAYI';
+    # if text, show first lines
+    if is_text:
+        print(f"\n  --- first 5 lines (text) ---")
+        try:
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text = raw.decode("latin-1", errors="replace")
+        for i, line in enumerate(text.splitlines()[:5]):
+            print(f"  {i+1}: {line!r}")
 
-   IF MONTH(REPTDATS) IN (4,6,9,11)  THEN DO;
-      IF DAY(REPTDATS)=30            THEN ELDAY='DAYI';
-   END;
+    # EBCDIC decode of first record
+    if cands:
+        rec_len = cands[0][0]
+        rec = raw[:rec_len]
+        print(f"\n  --- EBCDIC (cp037) decode of first {rec_len}-byte record ---")
+        print(rec.decode("cp037", errors="replace"))
 
-   YY=YEAR(REPTDATS);
-   IF MONTH(REPTDATS) EQ 2           THEN DO;
-      IF DAY(REPTDATS)=28            THEN ELDAY='DAYI';
-      IF MOD(YY,4)=0 THEN DO;
-         IF DAY(REPTDATS)=28         THEN ELDAY='DAYF'; ELSE
-         IF DAY(REPTDATS)=29         THEN ELDAY='DAYI';
-      END;
-   END;
+        print(f"\n  --- marker scan on first record ---")
+        for f in find_markers(rec):
+            print(f)
+    else:
+        # no clean record length; scan first 942 bytes anyway
+        rec = raw[:CRA_RECORD_LENGTH]
+        print(f"\n  --- marker scan on first 942 bytes ---")
+        for f in find_markers(rec):
+            print(f)
 
-   IF ACCINTRM NOT IN (.,0) THEN DO;
-      BNMCODE='4911095000000Y'; AMOUNT=ACCINTRM;
-      OUTPUT;
-   END;
+    # also do a marker scan on the second record if we have a record length
+    if cands:
+        rec_len = cands[0][0]
+        if size >= rec_len * 2:
+            rec2 = raw[rec_len:rec_len * 2]
+            print(f"\n  --- marker scan on second record ---")
+            for f in find_markers(rec2):
+                print(f)
 
-   IF PREMIUM NOT IN (.,0) THEN DO;
-      BNMCODE='4929996000000Y'; AMOUNT=PREMIUM;
-      OUTPUT;
-   END;
-RUN;
+    print()
 
-PROC SUMMARY DATA=DCI NWAY;
-CLASS  BNMCODE ELDAY REPTDATS;
-VAR    AMOUNT;
-OUTPUT OUT=DCI (DROP=_TYPE_ _FREQ_) SUM=;
 
-%MACRO DELDUP;
-   %IF "&REPTDAY" EQ "01" OR
-       "&REPTDAY" EQ "09" OR
-       "&REPTDAY" EQ "16" OR
-       "&REPTDAY" EQ "23" %THEN %DO;
-      PROC DATASETS LIB=BNMK NOLIST;
-         DELETE DCI&REPTMON&WK;
-      RUN;
-   %END;
-   %ELSE %DO;
-      DATA BNMK.DCI&REPTMON&WK;
-         SET BNMK.DCI&REPTMON&WK;
-         IF REPTDATS = &INDATES THEN DELETE;
-      RUN;
-   %END;
-%MEND;
-%DELDUP;
-PROC APPEND DATA=DCI BASE=BNMK.DCI&REPTMON&WK; RUN;
+if __name__ == "__main__":
+    for label, path in FILES.items():
+        inspect(path, label)
