@@ -1,18 +1,7 @@
-import polars as pl
-import pyreadstat
-
-# CRA
-cra, _ = pyreadstat.read_sas7bdat("/sasdata/rawdata/deposit/DPCRATXT_20261223")
-print("CRA rows:", len(cra))
-print("CRA INV_STATUS:", cra["INV_STATUS"].value_counts())
-
-# DEPO
-depo_s, _ = pyreadstat.read_sas7bdat("/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat",
-                                      columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
-depo_c, _ = pyreadstat.read_sas7bdat("/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat",
-                                      columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
-print("DEPO saving rows:", len(depo_s), "current rows:", len(depo_c))
-print("DEPO ACCTNO dtype:", depo_s["ACCTNO"].dtype)
-print("DEPO ACCTNO sample:", depo_s["ACCTNO"].head(5).tolist())
-print("DEPO ENTITY_CD nulls:", depo_s["ENTITY_CD"].isna().sum())
-print("DEPO ENTITY_CD values:", depo_s["ENTITY_CD"].value_counts().head(10))
+  File "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBDCITX.py", line 5, in <module>
+    cra, _ = pyreadstat.read_sas7bdat("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCRATXT_20261223")
+  File "pyreadstat/pyreadstat.pyx", line 129, in pyreadstat.pyreadstat.read_sas7bdat
+  File "pyreadstat/_readstat_parser.pyx", line 1166, in pyreadstat._readstat_parser.run_conversion
+  File "pyreadstat/_readstat_parser.pyx", line 908, in pyreadstat._readstat_parser.run_readstat_parser
+  File "pyreadstat/_readstat_parser.pyx", line 830, in pyreadstat._readstat_parser.check_exit_status
+pyreadstat._readstat_parser.ReadstatError: Invalid file, or file has unsupported features
