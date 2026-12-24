@@ -1,123 +1,59 @@
-# =============================================================================
-# CIS EQUITY (hive-partitioned parquet) -> CISEQ
-# =============================================================================
-def process_cis_equity(rep_date):
-    """
-    Reads CIS_CUST_DAILY.parquet and returns equity account records.
+                                                    PUBLIC BANK BERHAD                                                            18:43 Thursday, December 24, 2026   1
+                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT 23/12/26
+Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
+  1 TJJ/CRA008/000047                      KOH CHIN MENG                  95 110 3244592306              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
+  2 TJJ/CRA008/000046                      LUM PAK YUEN                   95 110 3250550305              MYR      500000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30    1909.59    1909.59       0.00       0.00
+  3 SUA/CRA001/000001                      NG EK CHEONG                   95 287 4353940104              MYR      100000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
+  4 SSH/CRA005/000005                      LADDA SAE-YUAN                 96 230 4562117718              MYR      100000.00       0.00     3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
+  5 TWU/FXRA001/000002                     INDRA KURNIAWAN KONG           96 044 4649545832              MYR      100000.00       0.00     6   1.0000000  4.30000 Outstanding     18/08/26 18/02/27     424.11     424.11       0.00       0.00
+  6 SMY/CRA006/000019                      YANG CHAO-WEN                  96 022 4686513215              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
+  7 BSR/CRA001/000001                      LEOW KIM LENG WENDY            96 129 5021907425              MYR      100000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
+  8 PTS/CRA003/000015                      LI YULING                      95 126 5042180833              MYR      450000.00       0.00     5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30    3728.22    3728.22       0.00       0.00
+  9 MKA/CRA001/000009                      WONG SIEW HWA                  95 269 5047240203              MYR      100000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
+ 10 KLC/CRA001/000016                      CHOU DACHANG                   96 168 5047518128              MYR      400000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     134.14     134.14       0.00       0.00
+ 11 KLC/CRA001/000017                      GUO YUE                        96 168 5051139819              MYR      300000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     100.60     100.60       0.00       0.00
+ 12 TJJ/CRA007/000041                      SIM GUAY KEK JASMINE           95 110 5051621229              MYR      100000.00       0.00     4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30     713.42     713.42       0.00       0.00
+ 13 KLC/CRA001/000046                      SHUANGYAN QIAN                 96 168 5054699212              MYR      300000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     100.60     100.60       0.00       0.00
+ 14 KLC/CRA003/000072                      SHUANGYAN QIAN                 96 168 5054699212              MYR      200000.00       0.00     5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30    1656.99    1656.99       0.00       0.00
+ 15 JRC/CRA005/000008                      JIN, WEI                       96 003 5069443023              MYR      100000.00       0.00     3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
+ 16 JYK/CRA005/000098                      KHOO KIM KEE                   95 009 5076602735              MYR      100000.00       0.00     3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
+ 17 JYK/CRA006/000110                      KHOO KIM KEE                   95 009 5076602735              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
+ 18 JYK/CRA007/000115                      KHOO KIM KEE                   95 009 5076602735              MYR      200000.00       0.00     4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30    1426.85    1426.85       0.00       0.00
+ 19 KKM/FXRA002/000020                     HADI SUGIARTO PRAJOGO          96 294 5083201113              MYR      500000.00       0.00     6   1.0000000  4.30000 Outstanding     24/09/26 24/03/27    5360.27    5360.27       0.00       0.00
+ 20 KLC/CRA001/000018                      CHOU, SA-LI @ SALLY CHOU       96 168 5087103233              MYR     2000000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30     670.68     670.68       0.00       0.00
+ 21 JRC/CRA005/000009                      SHEN JIA                       96 003 5088021518              MYR      100000.00       0.00     3   1.0000000  4.06000 Outstanding     28/01/26 29/01/29     634.03     634.03       0.00       0.00
+ 22 JRC/CRA006/000012                      HU YANHUI                      96 003 5096094209              MYR      100000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
+ 23 KKU/CRA003/000019                      CHEN YAN                       96 033 5105402200              MYR      100000.00       0.00     5   1.0000000  4.20000 Outstanding     10/10/25 10/10/30     828.49     828.49       0.00       0.00
+ 24 PSG/CRA001/000026                      LIEW HUN SANG                  95 146 5106947033              MYR      150000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      50.30      50.30       0.00       0.00
+ 25 PSG/CRA007/000038                      LIEW HUN SANG                  95 146 5106947033              MYR      100000.00       0.00     4   1.0000000  4.20000 Outstanding     23/04/26 23/04/30     713.42     713.42       0.00       0.00
+ 26 JRC/CRA006/000011                      LIU JIANMIN                    96 003 5113353120              MYR      100000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
+ 27 PTS/CRA006/000025                      AGNES KUA HUN CHOO             95 126 5119986028              MYR      100000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     112.33     112.33       0.00       0.00
+ 28 TNM/CRA008/000001                      DENG JIANFENG                  96 197 5121299507              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
+ 29 MLB/CRA006/000006                      FOONG CHEE SING                95 080 5121486835              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     224.66     224.66       0.00       0.00
+ 30 BPI/CRA008/000049                      LI HAIQING                     96 270 6342159803              MYR      100000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     381.92     381.92       0.00       0.00
+ 31 MKA/CRA001/000002                      YOO AEKYOUNG                   95 269 6362746314              MYR      100000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
+ 32 MKA/CRA006/000016                      YOO AEKYOUNG                   95 269 6362746314              MYR      750000.00       0.00     4   1.0000000  4.10000 Outstanding     13/03/26 13/03/30     842.47     842.47       0.00       0.00
+ 33 JYK/CRA008/000143                      LOOI WAN LIMM                  95 009 6399781123              MYR      100000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     381.92     381.92       0.00       0.00
+ 34 JYK/FXRA002/000162                     WANG, QUANYONG                 96 009 6458618718              MYR      150000.00       0.00     6   1.0000000  4.30000 Outstanding     24/09/26 24/03/27    1608.08    1608.08       0.00       0.00
+ 35 JYK/CRA008/000144                      TAN KWEE WAA                   95 009 6476816310              MYR      200000.00       0.00     4   1.0000000  4.10000 Outstanding     20/05/26 20/05/30     763.84     763.84       0.00       0.00
+ 36 SUA/CRA001/000003                      AGUSTINA                       96 287 6498056116              MYR      100000.00       0.00     5   1.0000000  4.08000 Outstanding     19/06/25 19/06/30      33.53      33.53       0.00       0.00
+ 37 Z35173                         Z35171  CHOU DACHANG                   96 168 5047518128  3595570032  MYR USD  200000.00   47812.57    15   1.0000000  3.50000 Outstanding     21/12/26 05/01/27      76.71      76.71      61.64      61.64
+ 38 Z35109                         Z35107  CAO FEI                        96 003 5070571512  3591239328  MYR AUD  100000.00   37202.38    11   1.0000000  9.50000 Outstanding     18/12/26 29/12/26     182.19     182.19     203.42     203.42
+ 39 Z34731                         Z34729  RAKHEE SINGH                   96 168 5073069010  3596280202  MYR USD  116000.00   27871.22    32   1.0000000  4.00000 Outstanding     10/12/26 11/01/27     190.68     190.68     127.12     127.12
+ 40 Z35154                         Z35152  SANG QIANQIAN                  96 269 5078628605  3590798517  MYR USD   50000.00   11961.72    15   1.0000000  3.20000 Outstanding     21/12/26 05/01/27      17.53      17.53       9.25       9.25
+                                                                             ========== ========== ========== ==========
+                                                                               27505.44   27505.44     401.43     401.43
 
-    Uses PyArrow to read + filter (bypasses a Polars Parquet panic
-    'mid > len' that occurs on this file with the installed Polars version).
-    Converted to a Polars DataFrame afterwards so the rest of the function
-    is unchanged.
-    """
-    import pyarrow.parquet as pq
-    import pyarrow.compute as pc
-
-    y, m, d = rep_date['year'], rep_date['month'], rep_date['day_of_month']
-    candidates = [
-        f"{CIS_PARQUET_ROOT}year={y}/month={m:02d}/day={d:02d}/CIS_CUST_DAILY.parquet",
-        f"{CIS_PARQUET_ROOT}year={y}/month={m}/day={d}/CIS_CUST_DAILY.parquet",
-    ]
-    cis_file = next((c for c in candidates if os.path.exists(c)), None)
-    if not require(cis_file is not None,
-                   f"CIS parquet not found. Tried: {candidates}"):
-        return []
-    print(f"  Using CIS file: {cis_file}")
-
-    # --- Inspect schema with PyArrow (cheap, no data read) -----------------
-    pf = pq.ParquetFile(cis_file)
-    arrow_schema = pf.schema_arrow
-    raw_names = [f.name for f in arrow_schema]
-    # lowercase name -> original name
-    lower_to_orig = {n.lower(): n for n in raw_names}
-    low = [n.lower() for n in raw_names]
-
-    need = ['acctcode', 'prisec', 'acctno', 'custno',
-            'aliaskey', 'alias', 'custname', 'newic']
-    # requested columns: use original-case names so pyarrow finds them
-    requested = [lower_to_orig[c] for c in need if c in lower_to_orig]
-
-    if not require('acctcode' in lower_to_orig and 'prisec' in lower_to_orig,
-                   f"CIS parquet lacks acctcode/prisec. Columns: {low}"):
-        return []
-
-    has_newic = 'newic' in lower_to_orig
-
-    # --- Read + filter with PyArrow (streams row groups, low memory) -------
-    # We read in row-group batches to avoid loading all 33M rows at once.
-    # Build the filter expressions once.
-    acct_col = lower_to_orig['acctcode']
-    pris_col = lower_to_orig['prisec']
-
-    kept_tables = []
-    total_read = 0
-    total_kept = 0
-    for batch in pf.iter_batches(columns=requested, batch_size=500_000):
-        total_read += batch.num_rows
-
-        # acctcode (string) stripped == 'EQC'
-        acct_arr = batch.column(acct_col)
-        # ensure string-ish -> cast to utf8 safely
-        try:
-            acct_utf8 = pc.cast(acct_arr, 'utf8')
-        except Exception:
-            acct_utf8 = acct_arr
-        eqc_mask = pc.equal(
-            pc.utf8_trim_whitespace(acct_utf8),
-            'EQC'
-        )
-
-        # prisec numeric == 901 (handle string/float/int)
-        pris_arr = batch.column(pris_col)
-        try:
-            pris_num = pc.cast(pris_arr, 'float64')
-        except Exception:
-            pris_num = pris_arr
-        pris_mask = pc.equal(pris_num, pc.scalar(901, type=pris_num.type))
-
-        mask = pc.and_(eqc_mask, pris_mask)
-
-        filtered = batch.filter(mask)
-        n_keep = filtered.num_rows
-        total_kept += n_keep
-        if n_keep:
-            kept_tables.append(filtered)
-
-    print(f"    CIS rows scanned: {total_read:,}  ->  kept (EQC/901): {total_kept:,}")
-
-    if not kept_tables:
-        print("    CIS equity rows after filter: 0")
-        return []
-
-    # Concatenate kept batches, then convert to Polars
-    import pyarrow as pa
-    table = pa.concat_tables(kept_tables)
-    df = pl.from_arrow(table)
-
-    # Normalise to lowercase column names (match original behaviour)
-    ren = {c: c.lower() for c in df.columns if c != c.lower()}
-    if ren:
-        df = df.rename(ren)
-
-    # Ensure the expected columns exist (default nulls) so downstream code is safe
-    for c in need:
-        if c not in df.columns:
-            df = df.with_columns(pl.lit(None).alias(c))
-
-    print(f"    CIS equity rows after filter: {len(df):,}")
-
-    # --- Build records (same as original) ----------------------------------
-    records = []
-    for row in df.iter_rows(named=True):
-        newic = row.get('newic') if has_newic else ''
-        if not newic or str(newic)[:5] == '99999':
-            icno = f"{_txt(row.get('aliaskey'))}{_key(row.get('custno'))}".replace(' ', '')
-        else:
-            icno = f"{_txt(row.get('aliaskey'))}{_txt(row.get('alias'))}".replace(' ', '')
-        records.append({
-            'acctno':  _key(row.get('acctno')),
-            'cisno':   row.get('custno'),
-            'cisname': row.get('custname'),
-            'icno':    icno,
-        })
-    return records
+                                                    PUBLIC BANK BERHAD                                                            18:43 Thursday, December 24, 2026   2
+                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR FCY AS AT 23/12/26
+Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
+  1 KLC/CRA004/000106                      SAYAKA UEMURA                  96 168 3593992027              USD      305000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30    1313.19    5475.02       0.00       0.00
+  2 KLI/CRA004/000003                      CAI LI                         96 061 3594093907              USD       25000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
+  3 BDA/CRA004/000010                      HSIAO CHIH CHE                 96 066 3594932310              USD       35000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     150.69     628.26       0.00       0.00
+  4 KLC/CRA004/000109                      CHEN HUI                       96 168 3595661023              USD       25000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
+  5 KLC/CRA004/000113                      CHEN HUI                       96 168 3595661023              USD       25000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
+  6 JRC/CRA004/000006                      JIN, WEI                       96 003 3595972828              USD       25000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30     107.64     448.78       0.00       0.00
+  7 KKM/CRA004/000012                      SELVIA CHANDRA                 96 294 3599041111              USD      505000.00       0.00     5   4.1692500  5.00000 Outstanding     21/11/25 21/11/30    2174.31    9065.24       0.00       0.00
+  8                                X16     ANZ BANKING GROUP LTD MEL      84                             USD     17531696.3             1826   4.1692500  4.06110 Outstanding     21/11/25 21/11/30  -14888.93  -62075.67       0.00       0.00
+                                                                             ========== ========== ========== ==========
+                                                                              -10820.18  -45112.04       0.00       0.00
