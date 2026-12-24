@@ -1,7 +1,7 @@
 import paramiko
 
 DRR_HOST_DESC       = "Data Report Repository (DRR)"
-DRR_REMOTE_DIR      = "WMTB-SA&S/DEP - SAS/MOVEMENT"
+DRR_REMOTE_DIR      = "FD-BNM REPORTING/PBB/BNM RPTG"
 
 SFTP_CONTROL_FILE   = Path('/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat')
 
