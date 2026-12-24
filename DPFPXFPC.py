@@ -1,177 +1,174 @@
-# inspect_flatfiles.py
-# Run this on the server where the CFA/FNT files live:
-#   python inspect_flatfiles.py
-#
-# It will print:
-#   - file size
-#   - detected record length (if size divides evenly by a plausible length)
-#   - hex + ASCII dump of the first record (or first 1KB)
-#   - EBCDIC (cp037) decode attempt
-#   - auto-detected offsets of INV_STATUS values and date-like fields
-#
-# Paste the full output back.
+================================================================================
+CFA: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223
+================================================================================
+  size = 74,095 bytes
+  looks like text? False
+  plausible record lengths (len, num_records):
+        73  ->  1,015 records
+       145  ->  511 records
+       203  ->  365 records
+       365  ->  203 records
+       511  ->  145 records
+      1015  ->  73 records
 
-from pathlib import Path
-import os
+  --- first 1024 bytes (hex + ASCII) ---
+000000  F0 F4 F2 C2 D4 D4 C2 D4 D4 61 C3 D9 C1 F0 F0 F4  .........a......
+000016  61 F0 F0 F0 F0 F5 F5 40 40 40 40 40 40 40 40 40  a......@@@@@@@@@
+000032  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000048  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000064  40 40 03 59 86 00 80 7C C7 D6 C8 40 E2 C5 D6 D2  @@.Y...|...@....
+000080  40 C5 D4 40 40 40 40 40 40 40 40 40 40 40 40 40  @..@@@@@@@@@@@@@
+000096  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000112  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000128  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000144  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000160  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000176  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000192  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000208  40 40 40 40 F6 F8 F0 F5 F1 F2 F0 F7 F5 F5 F8 F6  @@@@............
+000224  40 40 40 40 40 40 40 40 C1 D5 C7 40 D1 C9 C1 D5  @@@@@@@@...@....
+000240  40 E8 D6 D5 C7 40 40 40 40 40 40 40 40 40 40 40  @....@@@@@@@@@@@
+000256  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000272  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000288  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000304  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000320  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000336  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000352  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000368  40 40 40 40 F9 F5 F0 F2 F0 F7 F0 F7 F5 F3 F2 F5  @@@@............
+000384  40 40 40 40 40 40 40 40 C3 D9 C1 F0 F0 F4 40 40  @@@@@@@@......@@
+000400  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000416  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000432  40 40 40 40 40 40 40 40 40 40 00 00 00 25 00 00  @@@@@@@@@@...%..
+000448  0C F2 F0 F2 F5 60 F1 F1 60 F2 F1 F2 F0 F3 F0 60  .....`..`......`
+000464  F1 F1 60 F2 F1 00 00 00 00 00 00 0C 00 00 05 00  ..`.............
+000480  00 00 0C D8 40 00 5C C1 C3 E3 E2 00 0C 00 00 00  ....@.\.........
+000496  10 76 38 88 8C 00 00 00 00 98 26 3C 00 00 00 00  .v8.......&<....
+000512  03 47 2C 00 00 00 00 03 47 2C 00 00 00 00 98 26  .G,.....G,.....&
+000528  3C F2 F0 F2 F6 60 F1 F1 60 F2 F3 F2 F0 F2 F7 60  <....`..`......`
+000544  F0 F2 60 F2 F2 F2 F0 F2 F5 60 F1 F1 60 F1 F7 C2  ..`......`..`...
+000560  D4 D4 C2 E2 E3 D2 40 C2 D4 D4 C2 C2 E2 D4 40 00  ......@.......@.
+000576  00 00 00 00 00 00 00 F0 F0 F0 F1 60 F0 F1 60 F0  ...........`..`.
+000592  F1 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  .@@@@@@@@@@@@@@@
+000608  40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60 F0 F1  @@@@@@@@@....`..
+000624  60 F0 F1 40 40 40 40 40 40 40 40 40 40 40 40 40  `..@@@@@@@@@@@@@
+000640  40 40 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  @@@@@@@@@@@....`
+000656  F0 F1 60 F0 F1 00 00 00 00 00 00 0C 00 00 00 00  ..`.............
+000672  00 00 0C 40 40 40 40 40 40 40 40 40 40 40 40 40  ...@@@@@@@@@@@@@
+000688  40 40 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  @@@@@@@@@@@....`
+000704  F0 F1 60 F0 F1 00 00 00 00 00 00 0C 40 40 40 40  ..`.........@@@@
+000720  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000736  40 40 40 40 F0 F0 F0 F1 60 F0 F1 60 F0 F1 40 40  @@@@....`..`..@@
+000752  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000768  40 40 40 40 40 40 F0 F0 F0 F1 60 F0 F1 60 F0 F1  @@@@@@....`..`..
+000784  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000800  40 40 40 40 40 40 40 40 F4 F7 F1 F1 F2 F5 F0 F0  @@@@@@@@........
+000816  F0 F0 F9 40 40 40 40 40 40 40 40 40 F5 F6 F9 F1  ...@@@@@@@@@....
+000832  F5 40 40 40 40 40 F7 F8 F0 F0 F0 F0 F2 F3 F4 F3  .@@@@@..........
+000848  F0 F6 F2 40 40 40 40 40 40 40 40 40 F0 F0 F0 F1  ...@@@@@@@@@....
+000864  F6 F4 F5 F1 F3 F2 F6 40 40 40 40 40 40 40 40 40  .......@@@@@@@@@
+000880  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000896  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000912  40 40 40 00 0C C3 D9 C1 00 0C 00 0C 00 0C 00 0C  @@@.............
+000928  00 00 04 2C 00 00 00 0C 07 01 3C 00 00 1C 03 59  ...,......<....Y
+000944  86 00 80 7C F0 F0 F0 F1 60 F0 F1 60 F0 F1 F0 F0  ...|....`..`....
+000960  F0 F1 60 F0 F1 60 F0 F1 60 F0 F0 4B F0 F0 4B F0  ..`..`..`..K..K.
+000976  F0 4B F0 F0 F0 F0 F0 F0 00 00 00 00 00 00 0C 40  .K.............@
+000992  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+001008  40 40 40 40 40 40 40 F0 F4 F2 C2 D4 D4 C2 D4 D4  @@@@@@@.........
 
-FILES = {
-    "CFA": "/sasdata/rawdata/deposit/DPCFATXT_261222",
-    "FNT": "/sasdata/rawdata/deposit/DPCFARNT_261222",
-}
+  --- EBCDIC (cp037) decode of first 73-byte record ---
+042BMMBMM/CRA004/000055                                           ßfØ@G
 
-# CRA record length for reference
-CRA_RECORD_LENGTH = 942
+  --- marker scan on first record ---
 
-# Known INV_STATUS values from the SAS code
-VALID_STATUSES = ["ACT", "CEP", "CEU", "CCU", "CMU"]
+  --- marker scan on second record ---
 
-# Plausible record lengths to try (add more if needed)
-PLAUSIBLE_LENGTHS = [
-    942, 900, 800, 600, 500, 400, 300, 250, 200, 150, 120, 100, 80, 60, 50,
-]
+================================================================================
+FNT: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFARNT_20261223
+================================================================================
+  size = 1,912 bytes
+  looks like text? False
+  plausible record lengths (len, num_records):
+       239  ->  8 records
+       478  ->  4 records
+       956  ->  2 records
+      1912  ->  1 records
 
+  --- first 1024 bytes (hex + ASCII) ---
+000000  C3 D9 C1 F0 F0 F4 40 40 40 40 40 40 40 40 40 40  ......@@@@@@@@@@
+000016  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000032  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000048  40 40 F2 F0 F2 F5 60 F1 F1 60 F1 F7 F2 F0 F2 F5  @@....`..`......
+000064  60 F1 F1 60 F1 F9 F2 F0 F2 F5 60 F1 F1 60 F2 F1  `..`......`..`..
+000080  F2 F0 F3 F0 60 F1 F1 60 F2 F1 00 5C 40 00 00 05  ....`..`...\@...
+000096  00 00 00 0C C3 D4 E2 F1 F0 E8 40 40 40 40 40 40  ..........@@@@@@
+000112  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000128  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000144  40 40 40 40 40 40 00 00 04 35 00 00 0C 00 00 01  @@@@@@...5......
+000160  50 00 00 0C D8 F2 F0 F2 F5 60 F1 F1 60 F1 F4 C2  P........`..`...
+000176  F7 F6 F1 D3 E6 E2 40 F2 F0 F2 F6 60 F1 F1 60 F2  ......@....`..`.
+000192  F0 C8 D6 C5 C2 E6 C3 E2 40 F0 F0 F0 F1 60 F0 F1  ........@....`..
+000208  60 F0 F1 40 40 40 40 40 40 40 40 F0 F0 F0 F1 60  `..@@@@@@@@....`
+000224  F0 F1 60 F0 F1 40 40 40 40 40 40 40 40 F2 F0 F2  ..`..@@@@@@@@...
+000240  F5 60 F1 F1 60 F2 F1 F2 F0 F2 F6 60 F0 F2 60 F2  .`..`......`..`.
+000256  F2 F2 F0 F2 F6 60 F0 F2 60 F2 F3 09 4C 09 4C F2  .....`..`...L.L.
+000272  F0 F2 F6 60 F0 F2 60 F2 F3 F2 F0 F2 F6 60 F0 F5  ...`..`......`..
+000288  60 F2 F0 F2 F0 F2 F6 60 F0 F5 60 F2 F1 08 7C 08  `......`..`...|.
+000304  7C F2 F0 F2 F6 60 F0 F5 60 F2 F1 F2 F0 F2 F6 60  |....`..`......`
+000320  F0 F8 60 F2 F0 F2 F0 F2 F6 60 F0 F8 60 F2 F1 09  ..`......`..`...
+000336  2C 09 2C F2 F0 F2 F6 60 F0 F8 60 F2 F1 F2 F0 F2  ,.,....`..`.....
+000352  F6 60 F1 F1 60 F2 F2 F2 F0 F2 F6 60 F1 F1 60 F2  .`..`......`..`.
+000368  F3 09 4C 01 0C F2 F0 F2 F6 60 F1 F1 60 F2 F3 F2  ..L......`..`...
+000384  F0 F2 F7 60 F0 F2 60 F2 F1 F2 F0 F2 F7 60 F0 F2  ...`..`......`..
+000400  60 F2 F2 09 1C 00 0C F2 F0 F2 F7 60 F0 F2 60 F2  `..........`..`.
+000416  F2 F2 F0 F2 F7 60 F0 F5 60 F2 F0 F2 F0 F2 F7 60  .....`..`......`
+000432  F0 F5 60 F2 F1 08 8C 00 0C F2 F0 F2 F7 60 F0 F5  ..`..........`..
+000448  60 F2 F1 F2 F0 F2 F7 60 F0 F8 60 F2 F2 F2 F0 F2  `......`..`.....
+000464  F7 60 F0 F8 60 F2 F3 09 4C 00 0C F2 F0 F2 F7 60  .`..`...L......`
+000480  F0 F8 60 F2 F3 F2 F0 F2 F7 60 F1 F1 60 F2 F1 F2  ..`......`..`...
+000496  F0 F2 F7 60 F1 F1 60 F2 F2 09 1C 00 0C F2 F0 F2  ...`..`.........
+000512  F7 60 F1 F1 60 F2 F2 F2 F0 F2 F8 60 F0 F2 60 F2  .`..`......`..`.
+000528  F1 F2 F0 F2 F8 60 F0 F2 60 F2 F2 09 2C 00 0C F2  .....`..`...,...
+000544  F0 F2 F8 60 F0 F2 60 F2 F2 F2 F0 F2 F8 60 F0 F5  ...`..`......`..
+000560  60 F2 F1 F2 F0 F2 F8 60 F0 F5 60 F2 F2 09 0C 00  `......`..`.....
+000576  0C F2 F0 F2 F8 60 F0 F5 60 F2 F2 F2 F0 F2 F8 60  .....`..`......`
+000592  F0 F8 60 F2 F0 F2 F0 F2 F8 60 F0 F8 60 F2 F1 09  ..`......`..`...
+000608  1C 00 0C F2 F0 F2 F8 60 F0 F8 60 F2 F1 F2 F0 F2  .......`..`.....
+000624  F8 60 F1 F1 60 F2 F0 F2 F0 F2 F8 60 F1 F1 60 F2  .`..`......`..`.
+000640  F1 09 2C 00 0C F2 F0 F2 F8 60 F1 F1 60 F2 F1 F2  ..,......`..`...
+000656  F0 F2 F9 60 F0 F2 60 F2 F0 F2 F0 F2 F9 60 F0 F2  ...`..`......`..
+000672  60 F2 F1 09 2C 00 0C F2 F0 F2 F9 60 F0 F2 60 F2  `...,......`..`.
+000688  F1 F2 F0 F2 F9 60 F0 F5 60 F2 F0 F2 F0 F2 F9 60  .....`..`......`
+000704  F0 F5 60 F2 F1 08 9C 00 0C F2 F0 F2 F9 60 F0 F5  ..`..........`..
+000720  60 F2 F1 F2 F0 F2 F9 60 F0 F8 60 F2 F0 F2 F0 F2  `......`..`.....
+000736  F9 60 F0 F8 60 F2 F1 09 2C 00 0C F2 F0 F2 F9 60  .`..`...,......`
+000752  F0 F8 60 F2 F1 F2 F0 F2 F9 60 F1 F1 60 F2 F0 F2  ..`......`..`...
+000768  F0 F2 F9 60 F1 F1 60 F2 F1 09 2C 00 0C F2 F0 F2  ...`..`...,.....
+000784  F9 60 F1 F1 60 F2 F1 F2 F0 F3 F0 60 F0 F2 60 F2  .`..`......`..`.
+000800  F0 F2 F0 F3 F0 60 F0 F2 60 F2 F1 09 2C 00 0C F2  .....`..`...,...
+000816  F0 F3 F0 60 F0 F2 60 F2 F1 F2 F0 F3 F0 60 F0 F5  ...`..`......`..
+000832  60 F2 F0 F2 F0 F3 F0 60 F0 F5 60 F2 F1 08 9C 00  `......`..`.....
+000848  0C F2 F0 F3 F0 60 F0 F5 60 F2 F1 F2 F0 F3 F0 60  .....`..`......`
+000864  F0 F8 60 F2 F0 F2 F0 F3 F0 60 F0 F8 60 F2 F1 09  ..`......`..`...
+000880  2C 00 0C F2 F0 F3 F0 60 F0 F8 60 F2 F1 F2 F0 F3  ,......`..`.....
+000896  F0 60 F1 F1 60 F2 F0 F2 F0 F3 F0 60 F1 F1 60 F2  .`..`......`..`.
+000912  F1 09 2C 00 0C F2 F0 F2 F7 60 F0 F2 60 F2 F2 E8  ..,......`..`...
+000928  D7 D9 C9 D5 C3 C9 D7 C1 D3 40 D7 D9 D6 E3 C5 C3  .........@......
+000944  E3 C5 C4 40 E4 E2 C4 40 E2 D6 C6 D9 40 C3 D4 E2  ...@...@....@...
+000960  C3 D9 C1 40 40 40 40 40 40 40 40 40 40 40 40 40  ...@@@@@@@@@@@@@
+000976  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+000992  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
+001008  40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40  @@@@@@@@@@@@@@@@
 
-def hex_ascii_dump(data: bytes, start: int = 0, length: int = 1024):
-    end = min(len(data), start + length)
-    chunk = data[start:end]
-    lines = []
-    for off in range(0, len(chunk), 16):
-        row = chunk[off:off + 16]
-        hexs = " ".join(f"{b:02X}" for b in row)
-        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
-        lines.append(f"{start + off:06d}  {hexs:<47}  {asc}")
-    return "\n".join(lines)
+  --- EBCDIC (cp037) decode of first 239-byte record ---
+CRA004                                            2025-11-172025-11-192025-11-212030-11-21* 
+                                                                                                CMS10Y                                            
+                                                                                                                                                  &
+                                                                                                                                                   Q2025-11-14B761LWS 2026-11-20HOEBWCS 0001-01-01        0001-01-01        20
 
+  --- marker scan on first record ---
+  cp037 date-like at char 50: '2025-11-17'
 
-def detect_record_length(size: int):
-    """Return list of (rec_len, num_records) where size % rec_len == 0."""
-    candidates = []
-    for L in PLAUSIBLE_LENGTHS:
-        if size % L == 0:
-            candidates.append((L, size // L))
-    # also try any divisor between 40 and 2000 if none matched
-    if not candidates:
-        for L in range(40, 2001):
-            if size % L == 0 and size // L >= 1:
-                candidates.append((L, size // L))
-    return candidates
-
-
-def find_markers(rec: bytes):
-    """Try to locate INV_STATUS tags and date-like strings in a record."""
-    findings = []
-
-    # 1) INV_STATUS markers (ASCII or EBCDIC)
-    for tag in VALID_STATUSES:
-        # ASCII
-        idx = rec.find(tag.encode("ascii"))
-        if idx != -1:
-            findings.append(f"  ASCII  {tag!r} at offset {idx}")
-        # EBCDIC
-        try:
-            eb = tag.encode("cp037")
-            idx = rec.find(eb)
-            if idx != -1:
-                findings.append(f"  EBCDIC {tag!r} at offset {idx}")
-        except Exception:
-            pass
-
-    # 2) Date-like fields (dd/mm/yy, dd-mm-yy, yyyy-mm-dd) in EBCDIC or ASCII
-    for enc in ("cp037", "ascii"):
-        try:
-            s = rec.decode(enc, errors="replace")
-        except Exception:
-            continue
-        # scan for xx/xx/xx or xx-xx-xx patterns
-        for i in range(len(s) - 8):
-            seg = s[i:i + 10]
-            if (seg.count("/") == 2 or seg.count("-") == 2):
-                parts = seg.replace("-", "/").split("/")
-                if len(parts) == 3 and all(p.strip().isdigit() and len(p.strip()) in (2, 4) for p in parts):
-                    findings.append(f"  {enc} date-like at char {i}: {seg!r}")
-                    break
-
-    return findings
-
-
-def inspect(path: str, label: str):
-    print("=" * 80)
-    print(f"{label}: {path}")
-    print("=" * 80)
-
-    p = Path(path)
-    if not p.exists():
-        # try .txt suffix
-        alt = Path(str(p) + ".txt")
-        if alt.exists():
-            p = alt
-            print(f"(using {p})")
-        else:
-            print(f"  ✗ File not found: {path}")
-            print(f"  ✗ Also tried: {alt}")
-            return
-
-    raw = p.read_bytes()
-    size = len(raw)
-    print(f"  size = {size:,} bytes")
-
-    # is it text?
-    sample = raw[:2048]
-    printable = sum(1 for b in sample if 32 <= b < 127 or b in (9, 10, 13))
-    is_text = (len(sample) > 0 and printable / len(sample) > 0.85)
-    print(f"  looks like text? {is_text}")
-
-    # record length detection
-    cands = detect_record_length(size)
-    print(f"  plausible record lengths (len, num_records):")
-    for L, N in cands[:10]:
-        print(f"    {L:>6}  ->  {N:,} records")
-    if not cands:
-        print("    (none — size is prime or has no divisor in 40..2000)")
-
-    # first bytes hex+ascii
-    print(f"\n  --- first 1024 bytes (hex + ASCII) ---")
-    print(hex_ascii_dump(raw, 0, 1024))
-
-    # if text, show first lines
-    if is_text:
-        print(f"\n  --- first 5 lines (text) ---")
-        try:
-            text = raw.decode("utf-8", errors="replace")
-        except Exception:
-            text = raw.decode("latin-1", errors="replace")
-        for i, line in enumerate(text.splitlines()[:5]):
-            print(f"  {i+1}: {line!r}")
-
-    # EBCDIC decode of first record
-    if cands:
-        rec_len = cands[0][0]
-        rec = raw[:rec_len]
-        print(f"\n  --- EBCDIC (cp037) decode of first {rec_len}-byte record ---")
-        print(rec.decode("cp037", errors="replace"))
-
-        print(f"\n  --- marker scan on first record ---")
-        for f in find_markers(rec):
-            print(f)
-    else:
-        # no clean record length; scan first 942 bytes anyway
-        rec = raw[:CRA_RECORD_LENGTH]
-        print(f"\n  --- marker scan on first 942 bytes ---")
-        for f in find_markers(rec):
-            print(f)
-
-    # also do a marker scan on the second record if we have a record length
-    if cands:
-        rec_len = cands[0][0]
-        if size >= rec_len * 2:
-            rec2 = raw[rec_len:rec_len * 2]
-            print(f"\n  --- marker scan on second record ---")
-            for f in find_markers(rec2):
-                print(f)
-
-    print()
-
-
-if __name__ == "__main__":
-    for label, path in FILES.items():
-        inspect(path, label)
+  --- marker scan on second record ---
+  cp037 date-like at char 0: '25-11-2120'
