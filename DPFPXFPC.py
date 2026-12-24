@@ -1,6 +1,7 @@
-# eibdcitx.py - COMPLETE PRODUCTION VERSION (FIXED v6)
+# eibdcitx.py - COMPLETE PRODUCTION VERSION (FIXED v7)
 # CRA + CFA + CRA_EQ population (deduped), SFTP upload to DRR (gated by ENABLE_SFTP)
 # v6: column widths = max(declared, len(header)) -> no truncation, perfect alignment
+# v7: REPTDATS written as SAS numeric date (days since 1960-01-01)
 import polars as pl
 from datetime import date, datetime, timedelta
 import pyreadstat
@@ -124,9 +125,6 @@ FNT_RECORD_LENGTH = 1912
 # ===================================================================
 # OUTPUT COLUMN LAYOUTS  (single source of truth for header + rows)
 # ===================================================================
-# Each entry: (header_text, min_width, align) where align is '<' or '>'.
-# Effective width = max(min_width, len(header_text)) so the header name
-# never truncates and header/data rows always align.
 CUS_COLUMNS_DECLARED = [
     ("Obs",          3, '>'),
     ("CUSTICKETNO", 30, '<'),
@@ -194,7 +192,6 @@ def _offset_before(columns, index):
 CUS_HDR = _build_header(CUS_COLUMNS)
 IBN_HDR = _build_header(IBN_COLUMNS)
 
-# Sanity: header width must equal data width
 _cus_data_width = sum(w for _, w, _ in CUS_COLUMNS) + len(CUS_COLUMNS) - 1
 _ibn_data_width = sum(w for _, w, _ in IBN_COLUMNS) + len(IBN_COLUMNS) - 1
 assert len(CUS_HDR.rstrip("\n")) == _cus_data_width, \
@@ -333,7 +330,6 @@ def get_output_path(file_key, date_vars):
     return format_path_with_date(OUTPUT_PATHS[file_key], date_vars)
 
 def _norm_acct(col: str):
-    """Normalize an account number to zero-padded 10-char string."""
     return (
         pl.col(col)
         .cast(pl.Utf8)
@@ -388,8 +384,29 @@ def _sas_date_to_iso(x):
     except Exception:
         return None
 
+def _iso_to_sas_date(d):
+    """Convert a Python date or ISO 'yyyy-mm-dd' string to SAS numeric date
+    (days since 1960-01-01)."""
+    if d is None:
+        return None
+    if isinstance(d, datetime):
+        d = d.date()
+    if isinstance(d, date):
+        return (d - date(1960, 1, 1)).days
+    if isinstance(d, str):
+        s = d.strip()
+        if not s:
+            return None
+        # Accept 'yyyy-mm-dd' or 'dd/mm/yyyy' or 'dd/mm/yy'
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y"):
+            try:
+                dt = datetime.strptime(s, fmt).date()
+                return (dt - date(1960, 1, 1)).days
+            except ValueError:
+                continue
+    return None
+
 def load_cra_ebcdic_file(file_path, record_length=CRA_RECORD_LENGTH, layout=CRA_LAYOUT):
-    """Load CRA (1017-byte) or CFA (1015-byte) EBCDIC/packed-decimal file."""
     with open(file_path, 'rb') as f:
         raw = f.read()
     total_len = len(raw)
@@ -441,8 +458,6 @@ def load_cra_ebcdic_file(file_path, record_length=CRA_RECORD_LENGTH, layout=CRA_
     return df
 
 def load_fnt_file(file_path):
-    """Load FNT (1912-byte fixed record EBCDIC).
-    SAS: INPUT @0001 TRANCHE $EBCDIC50. @1910 INVCURR $EBCDIC3."""
     if not os.path.exists(file_path):
         return pl.DataFrame(schema={'TRANCHE': pl.Utf8, 'INVCURR': pl.Utf8})
     with open(file_path, 'rb') as f:
@@ -671,10 +686,6 @@ def to_int(val):
         return None
 
 def fmt_sas_num(num, width=10, decimals=2, right=True):
-    """Format a number the way SAS FORMAT width.decimals does.
-    - SAS uses round-half-away-from-zero (ROUND_HALF_UP).
-    - When value + decimals doesn't fit in width, SAS reduces decimals.
-    - None -> blank string of `width` chars (OPTIONS MISSING='')."""
     if num is None:
         return " " * width
     try:
@@ -745,7 +756,6 @@ def write_sas_file(df, file_path):
 # ===================================================================
 
 def write_cus_row(f_obj, obs, row):
-    """Write one customer row using resolved CUS_COLUMNS widths."""
     widths = {name: width for name, width, _ in CUS_COLUMNS}
 
     custcode    = to_int(row.get('CUSTCODE', 0)) or 0
@@ -787,7 +797,6 @@ def write_cus_row(f_obj, obs, row):
 
 
 def write_ibn_row(f_obj, obs, row):
-    """Write one interbank row using resolved IBN_COLUMNS widths."""
     widths = {name: width for name, width, _ in IBN_COLUMNS}
 
     invamt      = to_float(row.get('INVAMT'))
@@ -823,7 +832,6 @@ def write_ibn_row(f_obj, obs, row):
 
 
 def _build_sum_block(df, columns, sum_col_specs):
-    """Build aligned sum block. sum_col_specs = list of (col_name, align)."""
     widths = {name: width for name, width, _ in columns}
 
     first_col_name = sum_col_specs[0][0]
@@ -924,7 +932,6 @@ def main():
     except Exception as e:
         print(f"  [ERR] Error loading EQFL: {e}"); return
 
-    # ---- CRA (1017-byte EBCDIC) ----
     try:
         cra_path = get_input_path("CRA", date_vars)
         if not os.path.exists(cra_path):
@@ -938,7 +945,6 @@ def main():
     except Exception as e:
         print(f"  [ERR] Error loading CRA: {e}"); return
 
-    # ---- CFA (1015-byte EBCDIC) + FNT join ----
     try:
         cfa_path = get_input_path("CFA", date_vars)
         if not os.path.exists(cfa_path):
@@ -964,7 +970,6 @@ def main():
         print(f"  [WARN] Error loading CFA: {e} - skipping")
         cfa = pl.DataFrame()
 
-    # ---- CRA_EQ (EQRT.CRA{yy}{mm}{dd}) - supplies RMCRA/FXCRA rows ----
     try:
         cra_eq_path = get_input_path("CRA_EQ", date_vars)
         if os.path.exists(cra_eq_path):
@@ -982,14 +987,12 @@ def main():
             }
             cra_eq = cra_eq.rename({k: v for k, v in rename_map.items() if k in cra_eq.columns})
 
-            # CUSTCODE = INPUT(CUSTFISS, 2.)
             if 'CUSTFISS' in cra_eq.columns:
                 cra_eq = cra_eq.with_columns(
                     pl.col('CUSTFISS').cast(pl.Utf8).str.strip_chars().str.slice(0, 2)
                       .cast(pl.Int64, strict=False).alias('CUSTCODE')
                 )
 
-            # SAS numeric dates: days since 1960-01-01.
             today_sas = (today - date(1960, 1, 1)).days
 
             for col in ('STARTDT', 'MATDT'):
@@ -1018,7 +1021,6 @@ def main():
                 )
             print(f"  [OK] CRA_EQ after date+custcode filter: {before:,} -> {len(cra_eq):,}")
 
-            # Convert surviving rows' SAS numeric dates back to ISO strings
             for col in ('STARTDT', 'MATDT'):
                 if col in cra_eq.columns and cra_eq[col].dtype in (pl.Float64, pl.Int32, pl.Int64):
                     cra_eq = cra_eq.with_columns(
@@ -1280,7 +1282,6 @@ def main():
     with open(text_path, "w") as f:
         page = 1
 
-        # ---- Page 1: MYR customer ----
         f.write(f"{' '*52}PUBLIC BANK BERHAD{' '*60}{timestamp}   {page}\n")
         f.write(f"{' '*82}DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT {RDATE}\n")
         f.write(CUS_HDR)
@@ -1289,7 +1290,6 @@ def main():
         if len(cusmyr) > 0:
             f.write(_build_sum_block(cusmyr, CUS_COLUMNS, CUS_SUM_SPECS))
 
-        # ---- Page 2: FCY customer ----
         if len(cusfcy) > 0:
             page += 1
             ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
@@ -1301,7 +1301,6 @@ def main():
             if len(cusfcy) > 0:
                 f.write(_build_sum_block(cusfcy, CUS_COLUMNS, CUS_SUM_SPECS))
 
-        # ---- Page 3: MYR interbank ----
         if len(ibnmyr) > 0:
             page += 1
             ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
@@ -1313,7 +1312,6 @@ def main():
             if len(ibnmyr) > 0:
                 f.write(_build_sum_block(ibnmyr, IBN_COLUMNS, IBN_SUM_SPECS))
 
-        # ---- Page 4: FCY interbank ----
         if len(ibnfcy) > 0:
             page += 1
             ts = datetime.now().strftime("%H:%M %A, %B %d, %Y")
@@ -1346,12 +1344,17 @@ def main():
 
     dci_final = pl.DataFrame()
     if len(dcimyr) > 0:
+        # FIX v7: REPTDATS is SAS numeric date (days since 1960-01-01), not Python date.
+        # SAS: REPTDATS=&INDATES;  where &INDATES is a SAS date value.
+        today_sas = (today - date(1960, 1, 1)).days
+        print(f"  REPTDATS (SAS date) = {today_sas} (for {today.isoformat()})")
+
         dcimyr = dcimyr.with_columns([
             pl.when(pl.col("TYPE") == "C")
               .then(pl.col("PREMPAID") if "PREMPAID" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
               .otherwise(pl.col("PREMREC") if "PREMREC" in dcimyr.columns else pl.lit(None).cast(pl.Float64))
               .alias("PREMIUM"),
-            pl.lit(today).alias("REPTDATS")
+            pl.lit(today_sas).cast(pl.Int32).alias("REPTDATS"),   # SAS numeric date
         ])
 
         def calc_elday(d):
@@ -1370,8 +1373,13 @@ def main():
                     elday = 'DAYI'
             return elday
 
+        # ELDAY is derived from the Python `today` (not from REPTDATS),
+        # so it's independent of the SAS-date change.
         dcimyr = dcimyr.with_columns([
-            pl.col("REPTDATS").map_elements(calc_elday, return_dtype=pl.Utf8).alias("ELDAY")
+            pl.col("REPTDATS").map_elements(
+                lambda _: calc_elday(today),
+                return_dtype=pl.Utf8
+            ).alias("ELDAY")
         ])
 
         records = []
@@ -1398,6 +1406,8 @@ def main():
                 pl.sum("AMOUNT").alias("AMOUNT")
             ).sort(["BNMCODE", "ELDAY", "REPTDATS"])
             print(f"  DCI final: {len(dci_final):,} records")
+            print(f"  DCI final REPTDATS dtype: {dci_final['REPTDATS'].dtype}, "
+                  f"value: {dci_final['REPTDATS'].head(1).to_list() if len(dci_final) else 'n/a'}")
 
     # -------------------------------------------------------------------
     # Write outputs
