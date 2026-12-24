@@ -1,10 +1,12 @@
-# eibdcitx.py - COMPLETE PRODUCTION VERSION
+# eibdcitx.py - COMPLETE PRODUCTION VERSION (with SFTP to DRR)
 import polars as pl
 from datetime import date, datetime, timedelta
 import pyreadstat
 import os
 import codecs
 from pathlib import Path
+import posixpath
+import paramiko
 
 # ===================================================================
 # PATH CONFIGURATION
@@ -27,8 +29,15 @@ PARQUET_CACHE = {
 
 OUTPUT_PATHS = {
     "SAS": "/exdwh/host/kapiti/sasdata_dly/dci{mon}{wk}.sas7bdat",
-    "TEXT": "/dwh/ftp/drr/DCI_NR_{dd}.txt", 
+    "TEXT": "/dwh/ftp/drr/DCI_NR_{dd}.txt",
 }
+
+# ===================================================================
+# SFTP CONFIGURATION (DRR)
+# ===================================================================
+DRR_HOST_DESC       = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR      = "FD-BNM REPORTING/PBB/BNM RPTG"
+SFTP_CONTROL_FILE   = Path('/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat')
 
 EQC_KEEP_COLS = ['TICKETNO','CUSTICKETNO','BRANCH','INVCURR','ALTCURR',
                  'INVAMT','ALTAMT','TENOR','STATUSIND','DCIRT','STARTDT',
@@ -84,6 +93,129 @@ CRA_LAYOUT = [
 ]
 
 CRA_RECORD_LENGTH = 942
+
+# ===================================================================
+# SFTP UPLOAD (DRR)
+# ===================================================================
+
+def get_sftp_info(host_desc: str):
+    """Return (SFTP_ID, SFTP_PW, HOST_IP, HOST_KEY) for the row matching HOST_DESC."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl, _meta = pyreadstat.read_sas7bdat(str(SFTP_CONTROL_FILE))
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError(
+            "SFTP control file is missing columns: " + ", ".join(missing_columns)
+        )
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}"
+        )
+
+    row = rows.iloc[0]
+
+    def clean(value):
+        return str(value).strip() if pl.Series([value]).is_not_null().any() and value is not None and value == value else ""
+
+    # Use pandas-friendly null check (works with NaN/None/pd.NA)
+    import pandas as pd
+    def clean2(value):
+        return str(value).strip() if pd.notna(value) else ""
+
+    sftp_id  = clean2(row["SFTP_ID"])
+    sftp_pw  = clean2(row["SFTP_PW"])
+    host_ip  = clean2(row["HOST_IP"])
+    host_key = clean2(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (
+            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
+        ) if not value
+    ]
+    if empty_values:
+        raise RuntimeError(
+            f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}"
+        )
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
+def sftp_upload(host_desc: str, remote_dir: str, local_file: Path,
+                remote_name: str) -> None:
+    """Upload one file to the SFTP server identified by HOST_DESC.
+
+    Uses text-mode sftp.open(remote_name, 'w') instead of sftp.put() so the
+    server negotiates line endings, mirroring the SAS FTP 'mode=text' step.
+    """
+    if not local_file.exists():
+        raise FileNotFoundError(f"Local report missing: {local_file}")
+
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(host_desc)
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to {host_desc} ({host_ip}) as {sftp_id} ...")
+    try:
+        ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    except Exception as exc:
+        raise ConnectionError(
+            f"Could not connect to {host_desc} ({host_ip}): {exc}"
+        ) from exc
+
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            try:
+                sftp.chdir(remote_dir)
+            except IOError as exc:
+                raise FileNotFoundError(
+                    f"Remote folder '{remote_dir}' not found on {host_desc}"
+                ) from exc
+
+            print(f"  SFTP upload (text mode): {local_file.name} -> "
+                  f"{posixpath.join(remote_dir, remote_name)}")
+
+            with open(local_file, 'r', newline='') as src:
+                content = src.read()
+            with sftp.open(remote_name, 'w') as dst:
+                dst.write(content)
+
+            remote_size = sftp.stat(remote_name).st_size
+            local_size  = local_file.stat().st_size
+            if remote_size != local_size:
+                print(f"  NOTE: size differs for {remote_name} "
+                      f"(local={local_size}, remote={remote_size}) - "
+                      f"expected if the server translated newlines.")
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+
+
+def sftp_to_drr(file_pairs: list) -> None:
+    """JCL step: FTP TO SAS DATAWAREHOUSE (DRR).
+
+    Each element is a (local_path, remote_name) tuple.
+    """
+    print("\nUploading to DRR via SFTP...")
+    for local_file, remote_name in file_pairs:
+        sftp_upload(
+            DRR_HOST_DESC,
+            DRR_REMOTE_DIR,
+            Path(local_file),
+            remote_name,
+        )
+    print("  DRR upload complete.")
+
 
 # ===================================================================
 # HELPER FUNCTIONS
@@ -385,7 +517,6 @@ def write_sas_file(df, file_path):
     # Method 1: Try pyreadstat (version 1.1.0+ supports writing)
     try:
         import pyreadstat
-        # Check if write_sas7bdat exists in pyreadstat
         if hasattr(pyreadstat, 'write_sas7bdat'):
             print("  Writing SAS dataset using pyreadstat...")
             df_pd = df.to_pandas()
@@ -395,26 +526,23 @@ def write_sas_file(df, file_path):
                 return True
     except (ImportError, AttributeError, Exception) as e:
         print(f"  Note: pyreadstat write not available")
-    
+
     # Method 2: Try saspy with proper libref handling
     try:
         import saspy
         print("  Connecting to SAS session...")
         sas = saspy.SASsession()
-        
+
         df_pd = df.to_pandas()
         filename = os.path.basename(file_path)
         dataset_name = filename.replace('.sas7bdat', '')
         output_dir = os.path.dirname(file_path)
-        
-        # Ensure output directory exists
+
         ensure_directory(file_path)
-        
-        # Write to WORK library first (this always works)
+
         print(f"  Writing dataset to WORK library: {dataset_name}...")
         sas.df2sd(df_pd, table=dataset_name, libref='work')
-        
-        # Now create the permanent library and copy from WORK
+
         print(f"  Creating permanent library at: {output_dir}")
         sas.submit(f'''
             libname outlib "{output_dir}";
@@ -422,20 +550,19 @@ def write_sas_file(df, file_path):
                 select {dataset_name};
             run;
         ''')
-        
-        # Verify the file was created
+
         if os.path.exists(file_path):
             print(f"  ✓ SAS dataset written: {file_path}")
             return True
         else:
             print(f"  Warning: SAS dataset may not have been written to {file_path}")
             return False
-            
+
     except ImportError:
         print("  ⚠ saspy not available.")
     except Exception as e:
         print(f"  ✗ saspy error: {e}")
-    
+
     # Method 3: Fallback to CSV
     csv_path = file_path.replace('.sas7bdat', '.csv')
     df.write_csv(csv_path)
@@ -450,7 +577,6 @@ def write_sas_file(df, file_path):
 
 def write_cus_row(f_obj, obs, row):
     """Write a customer row with safe type conversion"""
-    # Get values with safe conversion
     custcode = to_int(row.get('CUSTCODE', 0)) or 0
     invamt = to_float(row.get('INVAMT', 0)) or 0.0
     altamt = to_float(row.get('ALTAMT', 0)) or 0.0
@@ -461,7 +587,7 @@ def write_cus_row(f_obj, obs, row):
     accintrm = to_float(row.get('ACCINTRM', 0)) or 0.0
     prempaid = to_float(row.get('PREMPAID', 0)) or 0.0
     prempaidrm = to_float(row.get('PREMPAIDRM', 0)) or 0.0
-    
+
     f_obj.write(
         f"{obs:>4} "
         f"{str(row.get('CUSTICKETNO','') or ''):<26} "
@@ -495,7 +621,7 @@ def write_ibn_row(f_obj, obs, row):
     spotrt = to_float(row.get('SPOTRT', 0)) or 0.0
     premrec = to_float(row.get('PREMREC', 0)) or 0.0
     premreccrm = to_float(row.get('PREMRECRM', 0)) or 0.0
-    
+
     f_obj.write(
         f"{obs:>4} "
         f"{str(row.get('CUSTICKETNO','') or ''):<20} "
@@ -620,7 +746,7 @@ def main():
             columns_to_keep=['ACCTNO', 'CUSTCODE']
         )
         print(f"  ✓ Loaded MNITB Saving: {len(mnitb_saving):,} rows")
-        
+
         print(f"  Loading MNITB Current...")
         mnitb_current = load_mnitb_with_cache(
             get_input_path("MNITB_CURRENT", date_vars),
@@ -925,9 +1051,25 @@ def main():
         print(f"\nWriting SAS dataset to {sas_path}...")
         write_sas_file(dci_final, sas_path)
 
+    # -------------------------------------------------------------------
+    # SFTP UPLOAD TO DRR (integrated)
+    # -------------------------------------------------------------------
+    print("\n" + "=" * 80)
+    print("Uploading DCITXT to DRR via SFTP...")
+
+    if os.path.exists(text_path):
+        try:
+            sftp_to_drr([(text_path, os.path.basename(text_path))])
+        except Exception as e:
+            print(f"  ✗ SFTP upload failed: {e}")
+            raise
+    else:
+        print(f"  ⚠ DCITXT file not found, skipping SFTP upload: {text_path}")
+
     print("\n" + "=" * 80)
     print(f"EIBDCITX completed successfully for {RDATE}!")
     print("=" * 80)
+
 
 if __name__ == "__main__":
     main()
