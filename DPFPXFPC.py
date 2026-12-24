@@ -1,185 +1,29 @@
-# diag_cra_cfa_depo.py
-# Standalone - no imports from EIBDCITX.py
-# Run: python3 diag_cra_cfa_depo.py
-# Paste the output back.
+================================================================================
+CRA: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCRATXT_20261223
+================================================================================
+  Warning: size 1830600 not multiple of 942 (remainder 294)
+  rows: 1943
+  columns: ['BRANCH', 'CUSTICKETNO', 'INVCURAC', 'CUSTNAME', 'INVAMT', 'STARTDT', 'MATDT', 'DCIRT', 'TENOR', 'INV_STATUS', 'ACCINT', 'CUSTCODE_DB2', 'CUSTCODE']
+  INVCURAC dtype: String
+  INVCURAC sample: ['3124483820', '40404040404', None, None, None]
+  INV_STATUS counts: [{'INV_STATUS': '68K', 'count': 1}, {'INV_STATUS': '\x03', 'count': 1}, {'INV_STATUS': '\x00\x8c\x86', 'count': 1}, {'INV_STATUS': '017', 'count': 1}, {'INV_STATUS': '\x81æ\x00', 'count': 1}, {'INV_STATUS': '40K', 'count': 1}, {'INV_STATUS': '-07', 'count': 1}, {'INV_STATUS': '\x86Ç<', 'count': 1}, {'INV_STATUS': 'CRA', 'count': 5}, {'INV_STATUS': '00\x00', 'count': 6}, {'INV_STATUS': '-04', 'count': 3}, {'INV_STATUS': '926', 'count': 1}, {'INV_STATUS': '320', 'count': 3}, {'INV_STATUS': '126', 'count': 1}, {'INV_STATUS': '\x00\x02\x03', 'count': 1}, {'INV_STATUS': '565', 'count': 1}, {'INV_STATUS': '6-1', 'count': 6}, {'INV_STATUS': 'ACT', 'count': 6}, {'INV_STATUS': '\x10\x02ð', 'count': 1}, {'INV_STATUS': 'CR', 'count': 10}, {'INV_STATUS': '109', 'count': 1}, {'INV_STATUS': '\x01<\x00', 'count': 1}, {'INV_STATUS': '82', 'count': 1}, {'INV_STATUS': '2 T', 'count': 1}, {'INV_STATUS': '10-', 'count': 1}, {'INV_STATUS': '27-', 'count': 6}, {'INV_STATUS': 'YEA', 'count': 1}, {'INV_STATUS': 'Y B', 'count': 1}, {'INV_STATUS': '\x9c\x90\x00', 'count': 1}, {'INV_STATUS': '578', 'count': 1}, {'INV_STATUS': '2', 'count': 7}, {'INV_STATUS': '20', 'count': 6}, {'INV_STATUS': '800', 'count': 1}, {'INV_STATUS': '\x7f\x80è', 'count': 1}, {'INV_STATUS': '98', 'count': 1}, {'INV_STATUS': '01-', 'count': 24}, {'INV_STATUS': '\x11\x83\x88', 'count': 1}, {'INV_STATUS': '-19', 'count': 2}, {'INV_STATUS': '420', 'count': 1}, {'INV_STATUS': 'MMB', 'count': 2}, {'INV_STATUS': '112', 'count': 1}, {'INV_STATUS': '\x01êì', 'count': 1}, {'INV_STATUS': '\x10\x86Á', 'count': 1}, {'INV_STATUS': '\x01\x00b', 'count': 1}, {'INV_STATUS': '\x84%\x00', 'count': 1}, {'INV_STATUS': '-01', 'count': 46}, {'INV_STATUS': '-06', 'count': 3}, {'INV_STATUS': '6', 'count': 3}, {'INV_STATUS': 'MGO', 'count': 1}, {'INV_STATUS': '32', 'count': 1}, {'INV_STATUS': '75', 'count': 1}, {'INV_STATUS': '487', 'count': 1}, {'INV_STATUS': '003', 'count': 2}, {'INV_STATUS': '&\x00\x00', 'count': 1}, {'INV_STATUS': '\x00\x00\x02', 'count': 4}, {'INV_STATUS': '232', 'count': 1}, {'INV_STATUS': 'S\x00', 'count': 6}, {'INV_STATUS': '\x00\x00\x10', 'count': 2}, {'INV_STATUS': '1-0', 'count': 28}, {'INV_STATUS': 'ð\x00\x00', 'count': 1}, {'INV_STATUS': '006', 'count': 1}, {'INV_STATUS': '060', 'count': 1}, {'INV_STATUS': '\x00\x00\x7f', 'count': 1}, {'INV_STATUS': '832', 'count': 1}, {'INV_STATUS': '806', 'count': 1}, {'INV_STATUS': '451', 'count': 1}, {'INV_STATUS': '8', 'count': 1}, {'INV_STATUS': 'H', 'count': 1}, {'INV_STATUS': 'SA/', 'count': 1}, {'INV_STATUS': '19', 'count': 1}, {'INV_STATUS': 'MEI', 'count': 1}, {'INV_STATUS': '020', 'count': 1}, {'INV_STATUS': '007', 'count': 1}, {'INV_STATUS': '\x00\x14\x00', 'count': 1}, {'INV_STATUS': '4', 'count': 4}, {'INV_STATUS': '011', 'count': 1}, {'INV_STATUS': 'BUB', 'count': 1}, {'INV_STATUS': '/%\x00', 'count': 1}, {'INV_STATUS': 'UM', 'count': 1}, {'INV_STATUS': '084', 'count': 1}, {'INV_STATUS': '008', 'count': 3}, {'INV_STATUS': 'RIB', 'count': 1}, {'INV_STATUS': 'AH', 'count': 2}, {'INV_STATUS': '\x00<', 'count': 2}, {'INV_STATUS': '\x90ð0', 'count': 1}, {'INV_STATUS': 'ENG', 'count': 1}, {'INV_STATUS': 'M\x00%', 'count': 1}, {'INV_STATUS': '566', 'count': 1}, {'INV_STATUS': 'É\x94\x84', 'count': 1}, {'INV_STATUS': 'BCW', 'count': 1}, {'INV_STATUS': '00', 'count': 15}, {'INV_STATUS': '057', 'count': 1}, {'INV_STATUS': '025', 'count': 2}, {'INV_STATUS': 'RTH', 'count': 1}, {'INV_STATUS': '\x00\x1c\x03', 'count': 2}, {'INV_STATUS': 'HAN', 'count': 1}, {'INV_STATUS': 'IGN', 'count': 1}, {'INV_STATUS': '120', 'count': 2}, {'INV_STATUS': '\x03\x95\x94', 'count': 1}, {'INV_STATUS': '242', 'count': 2}, {'INV_STATUS': '-29', 'count': 1}, {'INV_STATUS': '520', 'count': 1}, {'INV_STATUS': 'MO/', 'count': 1}, {'INV_STATUS': '000', 'count': 27}, {'INV_STATUS': '50M', 'count': 2}, {'INV_STATUS': '780', 'count': 6}, {'INV_STATUS': '082', 'count': 2}, {'INV_STATUS': '\x9c', 'count': 2}, {'INV_STATUS': '\x00\x00\x00', 'count': 148}, {'INV_STATUS': '\x11\x8cY', 'count': 1}, {'INV_STATUS': 'LAU', 'count': 1}, {'INV_STATUS': '65', 'count': 1}, {'INV_STATUS': '001', 'count': 28}, {'INV_STATUS': '\x10ï*', 'count': 1}, {'INV_STATUS': '484', 'count': 1}, {'INV_STATUS': '-03', 'count': 1}, {'INV_STATUS': '\x00\x00\x9c', 'count': 1}, {'INV_STATUS': 'LC/', 'count': 1}, {'INV_STATUS': '9', 'count': 1}, {'INV_STATUS': '701', 'count': 1}, {'INV_STATUS': 'a\x04', 'count': 1}, {'INV_STATUS': '56', 'count': 1}, {'INV_STATUS': '604', 'count': 1}, {'INV_STATUS': '\x9cÍ\x18', 'count': 1}, {'INV_STATUS': 'NYE', 'count': 1}, {'INV_STATUS': '027', 'count': 1}, {'INV_STATUS': '26-', 'count': 4}, {'INV_STATUS': '\x91*\x00', 'count': 1}, {'INV_STATUS': 'PGP', 'count': 1}, {'INV_STATUS': '\x08ÎÉ', 'count': 1}, {'INV_STATUS': '\x90@T', 'count': 1}, {'INV_STATUS': '426', 'count': 1}, {'INV_STATUS': 'L S', 'count': 1}, {'INV_STATUS': 'X T', 'count': 1}, {'INV_STATUS': '050', 'count': 1}, {'INV_STATUS': '029', 'count': 1}, {'INV_STATUS': '-05', 'count': 2}, {'INV_STATUS': 'Øb\x8c', 'count': 1}, {'INV_STATUS': 'Ëp\x8c', 'count': 1}, {'INV_STATUS': 'FX0', 'count': 1}, {'INV_STATUS': 'ÉæT', 'count': 1}, {'INV_STATUS': 'BBA', 'count': 1}, {'INV_STATUS': 'CHO', 'count': 1}, {'INV_STATUS': 'K L', 'count': 1}, {'INV_STATUS': '-21', 'count': 1}, {'INV_STATUS': '063', 'count': 1}, {'INV_STATUS': 'MIN', 'count': 1}, {'INV_STATUS': '\x00\x0cQ', 'count': 6}, {'INV_STATUS': 'àÊ\x13', 'count': 1}, {'INV_STATUS': 'Øð\x00', 'count': 1}, {'INV_STATUS': '\x12\x80i', 'count': 1}, {'INV_STATUS': '7', 'count': 2}, {'INV_STATUS': 'KLK', 'count': 1}, {'INV_STATUS': 'KA/', 'count': 1}, {'INV_STATUS': '5', 'count': 9}, {'INV_STATUS': 'L P', 'count': 1}, {'INV_STATUS': '\x87ð\x00', 'count': 1}, {'INV_STATUS': '\x00\x00\x86', 'count': 4}, {'INV_STATUS': '01', 'count': 12}, {'INV_STATUS': 'Ãpâ', 'count': 1}, {'INV_STATUS': '\x00CR', 'count': 1}, {'INV_STATUS': '\x02\x8c\x00', 'count': 1}, {'INV_STATUS': '\x02\x0c\x00', 'count': 1}, {'INV_STATUS': '\x81È\x81', 'count': 1}, {'INV_STATUS': '\x00\x0c\x00', 'count': 6}, {'INV_STATUS': '\x00\x00\x01', 'count': 3}, {'INV_STATUS': '64', 'count': 1}, {'INV_STATUS': '390', 'count': 1}, {'INV_STATUS': '\x9c\x80\x00', 'count': 2}, {'INV_STATUS': '301', 'count': 1}, {'INV_STATUS': 'TSE', 'count': 1}, {'INV_STATUS': '\x00*', 'count': 2}, {'INV_STATUS': '\x00\x00\x9d', 'count': 1}, {'INV_STATUS': '09-', 'count': 1}, {'INV_STATUS': '252', 'count': 1}, {'INV_STATUS': '522', 'count': 1}, {'INV_STATUS': 'SPT', 'count': 1}, {'INV_STATUS': '0.0', 'count': 17}, {'INV_STATUS': '899', 'count': 1}, {'INV_STATUS': 'BSM', 'count': 1}, {'INV_STATUS': '\x00\x00\x03', 'count': 1}, {'INV_STATUS': 'OH', 'count': 2}, {'INV_STATUS': 'FYK', 'count': 1}, {'INV_STATUS': 'Ø\x19ð', 'count': 1}, {'INV_STATUS': '002', 'count': 4}, {'INV_STATUS': '400', 'count': 1}, {'INV_STATUS': 'ONG', 'count': 3}, {'INV_STATUS': 'JRC', 'count': 1}, {'INV_STATUS': 'ON', 'count': 1}, {'INV_STATUS': '3', 'count': 4}, {'INV_STATUS': '\x9d`*', 'count': 3}, {'INV_STATUS': '906', 'count': 1}, {'INV_STATUS': '\x00\x00\x8d', 'count': 1}, {'INV_STATUS': '510', 'count': 1}, {'INV_STATUS': '-08', 'count': 1}, {'INV_STATUS': '/00', 'count': 6}, {'INV_STATUS': 'PUE', 'count': 1}, {'INV_STATUS': '202', 'count': 7}, {'INV_STATUS': '208', 'count': 1}, {'INV_STATUS': 'Ê\x1c\x00', 'count': 1}, {'INV_STATUS': '-23', 'count': 1}, {'INV_STATUS': '02', 'count': 1}, {'INV_STATUS': '374', 'count': 1}, {'INV_STATUS': '\x86', 'count': 1}, {'INV_STATUS': '09J', 'count': 1}, {'INV_STATUS': '460', 'count': 1}, {'INV_STATUS': '61', 'count': 1}, {'INV_STATUS': 'bdl', 'count': 1}, {'INV_STATUS': '*\x00\x00', 'count': 1}, {'INV_STATUS': 'Áð\x00', 'count': 1}, {'INV_STATUS': '-15', 'count': 1}, {'INV_STATUS': '85', 'count': 2}, {'INV_STATUS': 'BTW', 'count': 1}, {'INV_STATUS': '2-2', 'count': 2}, {'INV_STATUS': '625', 'count': 1}, {'INV_STATUS': 'AN', 'count': 2}, {'INV_STATUS': 'Â%0', 'count': 1}, {'INV_STATUS': '\x00\x00\x89', 'count': 1}, {'INV_STATUS': 'TSP', 'count': 1}, {'INV_STATUS': '<\x00\x00', 'count': 2}, {'INV_STATUS': 'NE', 'count': 1}, {'INV_STATUS': '25-', 'count': 2}, {'INV_STATUS': 'HU', 'count': 1}, {'INV_STATUS': 'A00', 'count': 5}, {'INV_STATUS': '\x02\x11Ê', 'count': 1}, {'INV_STATUS': '330', 'count': 1}, {'INV_STATUS': 'bð0', 'count': 1}, {'INV_STATUS': '31S', 'count': 1}, {'INV_STATUS': '030', 'count': 3}, {'INV_STATUS': '\x00\x1c\x9c', 'count': 2}, {'INV_STATUS': '200', 'count': 1}, {'INV_STATUS': '506', 'count': 1}, {'INV_STATUS': '\x8dÄ\x01', 'count': 1}, {'INV_STATUS': 'â*0', 'count': 1}, {'INV_STATUS': 'DAB', 'count': 1}, {'INV_STATUS': '048', 'count': 1}, {'INV_STATUS': 'K K', 'count': 1}, {'INV_STATUS': 'â*T', 'count': 1}, {'INV_STATUS': 'APB', 'count': 1}, {'INV_STATUS': 'YKB', 'count': 1}, {'INV_STATUS': '\x00\x01', 'count': 1}, {'INV_STATUS': '013', 'count': 1}, {'INV_STATUS': '02-', 'count': 1}, {'INV_STATUS': 'é*0', 'count': 1}, {'INV_STATUS': '1', 'count': 11}, {'INV_STATUS': 'C S', 'count': 1}, {'INV_STATUS': '-13', 'count': 1}, {'INV_STATUS': 'FX', 'count': 1}, {'INV_STATUS': '\x7f\x0c\x00', 'count': 1}, {'INV_STATUS': '60', 'count': 1}, {'INV_STATUS': '588', 'count': 1}, {'INV_STATUS': 'A\x00', 'count': 4}, {'INV_STATUS': '%\x00\x00', 'count': 2}, {'INV_STATUS': '511', 'count': 1}, {'INV_STATUS': 'BZZ', 'count': 1}, {'INV_STATUS': '\x00\x00Ë', 'count': 1}, {'INV_STATUS': '-18', 'count': 1}, {'INV_STATUS': 'BND', 'count': 1}, {'INV_STATUS': '\x82\x19p', 'count': 1}, {'INV_STATUS': '817', 'count': 1}, {'INV_STATUS': '0-2', 'count': 1}, {'INV_STATUS': 'j@\x00', 'count': 1}, {'INV_STATUS': 'ë<\x00', 'count': 1}, {'INV_STATUS': 'EOW', 'count': 1}, {'INV_STATUS': '192', 'count': 4}, {'INV_STATUS': '\x00\x0c\x7f', 'count': 6}, {'INV_STATUS': '\x9c\x86\x00', 'count': 1}, {'INV_STATUS': '004', 'count': 2}, {'INV_STATUS': '026', 'count': 4}, {'INV_STATUS': '1-1', 'count': 1}, {'INV_STATUS': 'R\x00', 'count': 1}, {'INV_STATUS': 'æ\x00\x00', 'count': 2}, {'INV_STATUS': '-14', 'count': 1}, {'INV_STATUS': '310', 'count': 1}, {'INV_STATUS': '\x00\x00', 'count': 29}, {'INV_STATUS': 'KFF', 'count': 1}, {'INV_STATUS': '04-', 'count': 1}, {'INV_STATUS': '', 'count': 1037}, {'INV_STATUS': '\x00\x01\x01', 'count': 1}, {'INV_STATUS': 'Â\x0c0', 'count': 1}, {'INV_STATUS': 'âã%', 'count': 1}, {'INV_STATUS': 'MRT', 'count': 1}, {'INV_STATUS': '\x00\x14', 'count': 1}, {'INV_STATUS': '\x91mÏ', 'count': 1}, {'INV_STATUS': '071', 'count': 1}, {'INV_STATUS': 'BKK', 'count': 1}, {'INV_STATUS': '\x81\x8cS', 'count': 1}, {'INV_STATUS': 'SIE', 'count': 1}, {'INV_STATUS': '\x9c\x97\x00', 'count': 1}, {'INV_STATUS': 'I L', 'count': 1}, {'INV_STATUS': 'JYK', 'count': 1}, {'INV_STATUS': 'PTB', 'count': 1}, {'INV_STATUS': '69', 'count': 1}, {'INV_STATUS': '152', 'count': 1}, {'INV_STATUS': '077', 'count': 1}, {'INV_STATUS': 'YKJ', 'count': 1}, {'INV_STATUS': '102', 'count': 1}, {'INV_STATUS': '308', 'count': 1}, {'INV_STATUS': '0', 'count': 20}, {'INV_STATUS': 'MM/', 'count': 1}, {'INV_STATUS': '\x00\x00\x11', 'count': 1}, {'INV_STATUS': '611', 'count': 1}, {'INV_STATUS': '653', 'count': 1}, {'INV_STATUS': '-10', 'count': 2}, {'INV_STATUS': 'NGO', 'count': 1}, {'INV_STATUS': 'UA/', 'count': 1}, {'INV_STATUS': '\x8c\x00\x00', 'count': 2}, {'INV_STATUS': 'SA', 'count': 1}, {'INV_STATUS': '486', 'count': 1}, {'INV_STATUS': 'LHA', 'count': 1}, {'INV_STATUS': '2-1', 'count': 1}, {'INV_STATUS': 'î\x81\x87', 'count': 1}, {'INV_STATUS': '360', 'count': 1}, {'INV_STATUS': '03-', 'count': 3}, {'INV_STATUS': 'CH', 'count': 1}, {'INV_STATUS': 'KA', 'count': 1}, {'INV_STATUS': 'H S', 'count': 1}, {'INV_STATUS': '691', 'count': 1}, {'INV_STATUS': '\x97áì', 'count': 1}, {'INV_STATUS': 'CKK', 'count': 1}, {'INV_STATUS': '\x99pa', 'count': 1}, {'INV_STATUS': '42', 'count': 2}, {'INV_STATUS': '725', 'count': 1}, {'INV_STATUS': '06-', 'count': 2}, {'INV_STATUS': '\x00', 'count': 20}]
+  CUSTCODE nulls: 1582/1943
+  CUSTCODE sample: [78, None, None, None, 12]
 
-import polars as pl
-import pyreadstat
-import os
+================================================================================
+CFA: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_20261223
+================================================================================
+  Warning: size 74095 not multiple of 1024 (remainder 367)
+  rows: 72
+  INVCURAC sample: ['3598600807', None, '40404040404', '40404040404', '40404040404']
+  INV_STATUS counts: [{'INV_STATUS': 'KKM', 'count': 1}, {'INV_STATUS': '\x00\x00\x1b', 'count': 1}, {'INV_STATUS': '\x00\x00\x00', 'count': 3}, {'INV_STATUS': '\x00\x00', 'count': 2}, {'INV_STATUS': 'SPG', 'count': 1}, {'INV_STATUS': '025', 'count': 1}, {'INV_STATUS': '00\x00', 'count': 1}, {'INV_STATUS': 'E', 'count': 1}, {'INV_STATUS': '6-1', 'count': 1}, {'INV_STATUS': '0', 'count': 1}, {'INV_STATUS': '01', 'count': 1}, {'INV_STATUS': '\x03ßî', 'count': 1}, {'INV_STATUS': '001', 'count': 1}, {'INV_STATUS': '00', 'count': 1}, {'INV_STATUS': 'q\x17\x14', 'count': 1}, {'INV_STATUS': 'A\x00', 'count': 1}, {'INV_STATUS': 'VIA', 'count': 1}, {'INV_STATUS': '057', 'count': 1}, {'INV_STATUS': '\x10Î\x98', 'count': 1}, {'INV_STATUS': '01-', 'count': 1}, {'INV_STATUS': '739', 'count': 1}, {'INV_STATUS': '0.0', 'count': 1}, {'INV_STATUS': '27-', 'count': 1}, {'INV_STATUS': '', 'count': 33}, {'INV_STATUS': 'ACT', 'count': 1}, {'INV_STATUS': '780', 'count': 1}, {'INV_STATUS': '\x02\x14\x00', 'count': 1}, {'INV_STATUS': 'A00', 'count': 1}, {'INV_STATUS': '1-0', 'count': 2}, {'INV_STATUS': '-\x0c0', 'count': 1}, {'INV_STATUS': 'BHB', 'count': 1}, {'INV_STATUS': '32', 'count': 1}, {'INV_STATUS': '125', 'count': 1}, {'INV_STATUS': '-01', 'count': 3}]
+  CUSTCODE nulls: 64/72
 
-CRA_PATH = "/sasdata/rawdata/deposit/DPCRATXT_20261223"
-CFA_PATH = "/sasdata/rawdata/deposit/DPCFATXT_20261223"
-SAVING_PATH  = "/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat"
-CURRENT_PATH = "/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat"
-
-# ---- copied from eibdcitx.py ----
-CRA_LAYOUT = [
-    ('BRANCH',              0,   3, 'text',   0),
-    ('CUSTICKETNO',         6,  60, 'text',   0),
-    ('INVCURAC',           66,   6, 'pd',     0),
-    ('CUSTNAME',           72, 140, 'text',   0),
-    ('INVAMT',            442,   7, 'pd',     2),
-    ('STARTDT',           449,  10, 'date',   0),
-    ('MATDT',             459,  10, 'date',   0),
-    ('DCIRT',             476,   7, 'pd',     7),
-    ('TENOR',             485,   2, 'pd',     0),
-    ('INV_STATUS',        487,   3, 'text',   0),
-    ('ACCINT',            493,   8, 'pd',     6),
-    ('CUSTCODE_DB2',      838,   2, 'zoned',  0),
-]
-CRA_RECORD_LENGTH = 942
-CFA_RECORD_LENGTH = 1024
-
-def unpack_packed_decimal(raw_bytes, decimal_places=0):
-    if not raw_bytes:
-        return None
-    digits = []
-    for b in raw_bytes[:-1]:
-        digits.append((b >> 4) & 0x0F)
-        digits.append(b & 0x0F)
-    last_byte = raw_bytes[-1]
-    digits.append((last_byte >> 4) & 0x0F)
-    sign_nibble = last_byte & 0x0F
-    if any(d > 9 for d in digits):
-        return None
-    digit_str = ''.join(str(d) for d in digits)
-    value = int(digit_str) if digit_str else 0
-    if sign_nibble == 0xD:
-        value = -value
-    if decimal_places > 0:
-        value = value / (10 ** decimal_places)
-    return value
-
-def decode_ebcdic_text(raw_bytes):
-    try:
-        return raw_bytes.decode('cp037').strip()
-    except Exception:
-        return raw_bytes.decode('cp037', errors='replace').strip()
-
-def parse_ebcdic_yymmdd10(text):
-    text = text.strip()
-    if not text:
-        return None
-    text = text.replace('/', '-')
-    parts = text.split('-')
-    if len(parts) == 3 and all(p.isdigit() for p in parts):
-        yyyy, mm, dd = parts
-        return f"{yyyy}-{mm.zfill(2)}-{dd.zfill(2)}"
-    return text
-
-def load_cra_ebcdic_file(file_path, record_length=CRA_RECORD_LENGTH, layout=CRA_LAYOUT):
-    with open(file_path, 'rb') as f:
-        raw = f.read()
-    total_len = len(raw)
-    if total_len % record_length != 0:
-        print(f"  Warning: size {total_len} not multiple of {record_length} (remainder {total_len % record_length})")
-    num_records = total_len // record_length
-    data = []
-    for i in range(num_records):
-        rec = raw[i * record_length: (i + 1) * record_length]
-        if not rec.strip(b'\x00'):
-            continue
-        row = {}
-        for field_name, start, length, kind, decimals in layout:
-            chunk = rec[start:start + length]
-            if kind == 'text':
-                row[field_name] = decode_ebcdic_text(chunk)
-            elif kind == 'date':
-                row[field_name] = parse_ebcdic_yymmdd10(decode_ebcdic_text(chunk))
-            elif kind == 'pd':
-                row[field_name] = unpack_packed_decimal(chunk, decimals)
-            elif kind == 'zoned':
-                text = decode_ebcdic_text(chunk)
-                try:
-                    row[field_name] = int(text) if text.strip() else None
-                except ValueError:
-                    row[field_name] = None
-        data.append(row)
-    df = pl.DataFrame(data)
-    if 'INVCURAC' in df.columns:
-        df = df.with_columns(
-            pl.col('INVCURAC').cast(pl.Utf8).str.strip_chars().str.zfill(10).alias('INVCURAC')
-        )
-    if 'CUSTCODE_DB2' in df.columns:
-        df = df.with_columns(pl.col('CUSTCODE_DB2').cast(pl.Int64, strict=False).alias('CUSTCODE'))
-    return df
-
-# ---- 1. CRA ----
-print("=" * 80)
-print("CRA:", CRA_PATH)
-print("=" * 80)
-if not os.path.exists(CRA_PATH):
-    print("  NOT FOUND")
-else:
-    cra = load_cra_ebcdic_file(CRA_PATH, CRA_RECORD_LENGTH, CRA_LAYOUT)
-    print(f"  rows: {len(cra)}")
-    print(f"  columns: {cra.columns}")
-    print(f"  INVCURAC dtype: {cra['INVCURAC'].dtype}")
-    print(f"  INVCURAC sample: {cra['INVCURAC'].head(5).to_list()}")
-    print(f"  INV_STATUS counts: {cra['INV_STATUS'].value_counts().to_dicts()}")
-    print(f"  CUSTCODE nulls: {cra['CUSTCODE'].null_count()}/{len(cra)}")
-    print(f"  CUSTCODE sample: {cra['CUSTCODE'].head(5).to_list()}")
-
-# ---- 2. CFA ----
-print()
-print("=" * 80)
-print("CFA:", CFA_PATH)
-print("=" * 80)
-if not os.path.exists(CFA_PATH):
-    print("  NOT FOUND")
-else:
-    cfa = load_cra_ebcdic_file(CFA_PATH, CFA_RECORD_LENGTH, CRA_LAYOUT)
-    print(f"  rows: {len(cfa)}")
-    print(f"  INVCURAC sample: {cfa['INVCURAC'].head(5).to_list()}")
-    print(f"  INV_STATUS counts: {cfa['INV_STATUS'].value_counts().to_dicts()}")
-    print(f"  CUSTCODE nulls: {cfa['CUSTCODE'].null_count()}/{len(cfa)}")
-
-# ---- 3. DEPO ----
-print()
-print("=" * 80)
-print("DEPO")
-print("=" * 80)
-for label, path in [("SAVING", SAVING_PATH), ("CURRENT", CURRENT_PATH)]:
-    if not os.path.exists(path):
-        print(f"  {label}: NOT FOUND {path}")
-        continue
+================================================================================
+DEPO
+================================================================================
+Traceback (most recent call last):
+  File "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBDCITX.py", line 146, in <module>
     df, _ = pyreadstat.read_sas7bdat(path, columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
-    pl_df = pl.DataFrame(df)
-    print(f"  {label}: rows={len(pl_df)}")
-    print(f"    ACCTNO dtype: {pl_df['ACCTNO'].dtype}")
-    print(f"    ACCTNO sample: {pl_df['ACCTNO'].head(5).to_list()}")
-    print(f"    CUSTCODE dtype: {pl_df['CUSTCODE'].dtype}")
-    print(f"    CUSTCODE sample: {pl_df['CUSTCODE'].head(5).to_list()}")
-    print(f"    ENTITY_CD dtype: {pl_df['ENTITY_CD'].dtype}")
-    print(f"    ENTITY_CD nulls: {pl_df['ENTITY_CD'].null_count()}/{len(pl_df)}")
-    print(f"    ENTITY_CD counts: {pl_df['ENTITY_CD'].value_counts().head(10).to_dicts()}")
-
-# ---- 4. NORMALIZATION CHECK ----
-print()
-print("=" * 80)
-print("NORMALIZATION CHECK (CRA INVCURAC vs DEPO ACCTNO)")
-print("=" * 80)
-
-# Load both DEPO files, concat, normalize ACCTNO
-depo_all = []
-for path in [SAVING_PATH, CURRENT_PATH]:
-    if os.path.exists(path):
-        df, _ = pyreadstat.read_sas7bdat(path, columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
-        depo_all.append(pl.DataFrame(df))
-if depo_all:
-    depo = pl.concat(depo_all, how="diagonal_relaxed")
-    depo = depo.with_columns(
-        pl.col("ACCTNO").cast(pl.Utf8).str.strip_chars().str.zfill(10).alias("ACCTNO_NORM")
-    )
-    depo_norm_set = set(depo["ACCTNO_NORM"].drop_nulls().to_list())
-    depo_raw_set  = set(depo["ACCTNO"].cast(pl.Utf8).drop_nulls().to_list())
-
-    if os.path.exists(CRA_PATH):
-        cra_set = set(cra["INVCURAC"].drop_nulls().to_list())
-        print(f"  CRA unique INVCURAC: {len(cra_set)}")
-        print(f"  DEPO unique ACCTNO raw: {len(depo_raw_set)}")
-        print(f"  DEPO unique ACCTNO norm: {len(depo_norm_set)}")
-        print(f"  CRA raw sample: {list(cra_set)[:5]}")
-        print(f"  DEPO norm sample: {list(depo_norm_set)[:5]}")
-        print(f"  Overlap (CRA vs DEPO_NORM): {len(cra_set & depo_norm_set)}")
-        print(f"  Overlap sample: {list(cra_set & depo_norm_set)[:10]}")
+  File "pyreadstat/pyreadstat.pyx", line 42, in pyreadstat.pyreadstat.read_sas7bdat
+TypeError: read_sas7bdat() got an unexpected keyword argument 'columns'
