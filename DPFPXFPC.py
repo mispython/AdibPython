@@ -1,9 +1,18 @@
-                                                    PUBLIC BANK BERHAD                                                            11:59 Thursday, December 24, 2026   1
-                                                                                  DAILY EXTRACTION OF DCI/CRA CUSTOMER FOR MYR AS AT 23/12/26
- Obs CUSTICKETNO                    TICKETNO CUSTNAME                    CUSTCODE BRANCH    INVCURAC    ALTCURAC INVCURR ALTCURR     INVAMT     ALTAMT TENOR      SPOTRT    DCIRT STATUSIND        STARTDT    MATDT     ACCINT   ACCINTRM   PREMPAID PREMPAIDRM
-   1 Z35109                     Z35107     CAO FEI                              96 003      5070571512   3591239328   MYR      AUD         100000.00     37202.38     11    1.0000000  9.50000 Outstanding      18/12/26     29/12/26     182.19     182.19     203.42     203.42
-   2 Z35154                     Z35152     SANG QIANQIAN                        96 269      5078628605   3590798517   MYR      USD          50000.00     11961.72     15    1.0000000  3.20000 Outstanding      21/12/26     05/01/27      17.53      17.53       9.25       9.25
-   3 Z35173                     Z35171     CHOU DACHANG                         96 168      5047518128   3595570032   MYR      USD         200000.00     47812.57     15    1.0000000  3.50000 Outstanding      21/12/26     05/01/27      76.71      76.71      61.64      61.64
-   4 Z34731                     Z34729     RAKHEE SINGH                         96 168      5073069010   3596280202   MYR      USD         116000.00     27871.22     32    1.0000000  4.00000 Outstanding      10/12/26     11/01/27     190.68     190.68     127.12     127.12
-                                                                             ========== ========== ========== ==========
-                                                                                 467.11     467.11     401.43     401.43
+import polars as pl
+import pyreadstat
+
+# CRA
+cra, _ = pyreadstat.read_sas7bdat("/sasdata/rawdata/deposit/DPCRATXT_20261223")
+print("CRA rows:", len(cra))
+print("CRA INV_STATUS:", cra["INV_STATUS"].value_counts())
+
+# DEPO
+depo_s, _ = pyreadstat.read_sas7bdat("/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat",
+                                      columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
+depo_c, _ = pyreadstat.read_sas7bdat("/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat",
+                                      columns=["ACCTNO", "CUSTCODE", "ENTITY_CD"])
+print("DEPO saving rows:", len(depo_s), "current rows:", len(depo_c))
+print("DEPO ACCTNO dtype:", depo_s["ACCTNO"].dtype)
+print("DEPO ACCTNO sample:", depo_s["ACCTNO"].head(5).tolist())
+print("DEPO ENTITY_CD nulls:", depo_s["ENTITY_CD"].isna().sum())
+print("DEPO ENTITY_CD values:", depo_s["ENTITY_CD"].value_counts().head(10))
