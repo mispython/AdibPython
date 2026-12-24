@@ -1,4 +1,5 @@
-# eibdcitx.py - COMPLETE PRODUCTION VERSION (CRA + CFA, SFTP to DRR)
+# eibdcitx.py - COMPLETE PRODUCTION VERSION
+# CRA + CFA population, SFTP upload to DRR (gated by ENABLE_SFTP)
 import polars as pl
 from datetime import date, datetime, timedelta
 import pyreadstat
@@ -11,14 +12,13 @@ import paramiko
 # ===================================================================
 # PATH CONFIGURATION
 # ===================================================================
-# NOTE: CRA / CFA / FNT live under the EIBDCITX input dir.
-#       Verify with:  ls -l /sas/python/virt_edw/.../EIBDCITX/DPC*
+
 INPUT_PATHS = {
     "DPFL": "/host_pq/mis/input/textfile/dci/DPFL_BRH_{yyyy}{mm}{dd}.txt",
     "EQFL": "/sasdata/rawdata/eq/UTSASDCID_{yyyy}{mm}{dd}.txt",
-    "CRA":  "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCRATXT_{yyyy}{mm}{dd}",
-    "CFA":  "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFATXT_{yyyy}{mm}{dd}",
-    "FNT":  "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBDCITX/DPCFARNT_{yyyy}{mm}{dd}",
+    "CRA":  "/sasdata/rawdata/deposit/DPCRATXT_{yyyy}{mm}{dd}",
+    "CFA":  "/sasdata/rawdata/deposit/DPCFATXT_{yyyy}{mm}{dd}",
+    "FNT":  "/sasdata/rawdata/deposit/DPCFARNT_{yyyy}{mm}{dd}",
     "EQRATE": "/dwh/eq_d/eqrate{yy}{mm}{dd}.sas7bdat",
     "MNITB_SAVING": "/sas/deposit/dwh/integration/intg_dp_acct_saving.sas7bdat",
     "MNITB_CURRENT": "/sas/deposit/dwh/integration/intg_dp_acct_current.sas7bdat",
@@ -38,6 +38,8 @@ OUTPUT_PATHS = {
 # ===================================================================
 # SFTP CONFIGURATION (DRR)
 # ===================================================================
+ENABLE_SFTP = False          # <-- set True only when ready to send to DRR
+
 DRR_HOST_DESC       = "Data Report Repository (DRR)"
 DRR_REMOTE_DIR      = "FD-BNM REPORTING/PBB/BNM RPTG"
 SFTP_CONTROL_FILE   = Path('/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat')
@@ -752,7 +754,6 @@ def main():
     # FNT (DPCFARNT_*) is a product schedule/amortization reference file (956-byte
     # records). It does NOT contain CRA-population fields (no CUSTNAME/INVAMT/
     # INV_STATUS/CUSTCODE/INVCURAC), so it is NOT added to dp_cra.
-    # If you later need FNT for a calculation, load it here separately.
     print("  ℹ FNT (DPCFARNT_*) is a schedule reference file — not added to CRA population.")
 
     try:
@@ -1099,19 +1100,22 @@ def main():
         write_sas_file(dci_final, sas_path)
 
     # -------------------------------------------------------------------
-    # SFTP UPLOAD TO DRR
+    # SFTP UPLOAD TO DRR (gated by ENABLE_SFTP)
     # -------------------------------------------------------------------
     print("\n" + "=" * 80)
-    print("Uploading DCITXT to DRR via SFTP...")
-
-    if os.path.exists(text_path):
-        try:
-            sftp_to_drr([(text_path, os.path.basename(text_path))])
-        except Exception as e:
-            print(f"  ✗ SFTP upload failed: {e}")
-            raise
+    if ENABLE_SFTP:
+        print("Uploading DCITXT to DRR via SFTP...")
+        if os.path.exists(text_path):
+            try:
+                sftp_to_drr([(text_path, os.path.basename(text_path))])
+            except Exception as e:
+                print(f"  ✗ SFTP upload failed: {e}")
+                raise
+        else:
+            print(f"  ⚠ DCITXT file not found, skipping SFTP upload: {text_path}")
     else:
-        print(f"  ⚠ DCITXT file not found, skipping SFTP upload: {text_path}")
+        print("SFTP upload disabled (ENABLE_SFTP=False) — skipping DRR upload.")
+        print(f"  Local DCITXT is at: {text_path}")
 
     print("\n" + "=" * 80)
     print(f"EIBDCITX completed successfully for {RDATE}!")
