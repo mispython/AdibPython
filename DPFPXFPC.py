@@ -1,7 +1,17 @@
+
+
+
+libname dci '/dwh/dci';
+libname mnitb '/sas/deposit/dwh/integration';
+libname EQRT '/dwh/eq_d';
+LIBNAME BNMK '/exdwh/host/kapiti/sasdata_dly';
+LIBNAME CTL 	 '/sasdata/dwh/control';
+
+
 OPTIONS SORTDEV=3390 YEARCUTOFF=1950 LS=256 MISSING='';
 
 DATA REPTDATE;
-  SET MNITB.REPTDATE;
+  REPTDATE = &SAS_DT_SAS;
   SELECT;
      WHEN  (01<=DAY(REPTDATE)<=08) DO; WK = '1'; END;
      WHEN  (09<=DAY(REPTDATE)<=15) DO; WK = '2'; END;
@@ -14,7 +24,14 @@ DATA REPTDATE;
   CALL SYMPUT('REPTDAY', PUT(DAY(REPTDATE), Z2.));
   CALL SYMPUT('REPTMON', PUT(MONTH(REPTDATE), Z2.));
   CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR2.));
+  CALL SYMPUT('YEAR4',PUT(REPTDATE,YEAR4.));
 RUN;
+
+filename eqfl "/sasdata/rawdata/eq/UTSASDCID_&YEAR4&REPTMON&REPTDAY..txt";
+filename cra "/sasdata/rawdata/deposit/DPCRATXT_&YEAR4&REPTMON&REPTDAY";
+filename cfa "/sasdata/rawdata/deposit/DPCFATXT_&YEAR4&REPTMON&REPTDAY";
+filename fnt "/sasdata/rawdata/deposit/DPCFARNT_&YEAR4&REPTMON&REPTDAY"; 
+filename DPFL "/host_pq/mis/input/textfile/dci/DPFL_BRH_&YEAR4&REPTMON&REPTDAY..txt";
 
 %LET EQCVAR=(KEEP=TICKETNO CUSTICKETNO BRANCH INVCURR ALTCURR
                   INVAMT ALTAMT TENOR STATUSIND DCIRT STARTDT
@@ -37,7 +54,7 @@ DATA DPST;
          ;
 RUN;
 PROC SORT DATA=DPST; BY TICKETNO; RUN;
-PROC SORT DATA=DCI.DCID&REPTMON&REPTDAY
+PROC SORT DATA=DCI.DCID&reptyear&REPTMON&REPTDAY
  OUT=DCID(KEEP=TICKETNO CUSTCODE); BY TICKETNO; RUN;
 
 DATA DPST;
@@ -115,22 +132,105 @@ DATA EQDCI;
 RUN;
 
  /*** CALLABLE RANGE ACCRUAL (CRA) ***/
-DATA DPCRA;
-   INFILE CRA;
-   INPUT @001 BRANCH            $3.
-         @007 CUSTICKETNO      $60.
-         @067 INVCURAC         PD6.
-         @073 CUSTNAME        $140.
-         @443 INVAMT           PD7.2
-         @450 STARTDT     YYMMDD10.
-         @460 MATDT       YYMMDD10.
-         @477 DCIRT            PD7.7
-         @486 TENOR            PD2.
-         @488 INV_STATUS        $3.
-         @494 ACCINT           PD8.6
-         @839 CUSTCODE_DB2       2.
+DATA RMCRA(RENAME=(FACE_VALUE_FINAL_STRUC=INVAMT))
+     FXCRA(RENAME=(FACE_VALUE_FINAL_STRUC_MYR=INVAMT));
+
+   SET EQRT.CRA&REPTYEAR&REPTMON&REPTDAY(RENAME=(
+                            DEALREF=TICKETNO CURRENCY=INVCURR
+                            PAY_RATE_FUND=DCIRT
+                            VALUE_DT=STARTDT MATURE_DT=MATDT
+                            ORI_TENURE_DAY=TENOR INT_PAY_FUND=ACCINT));
+
+   CUSTCODE  = INPUT(CUSTFISS,2.);
+   STATUSIND = 'Outstanding';
+   PREMPAID  = 0;
+   ACCINT    = ACCINT*(-1);
+
+   IF STARTDT <= &INDATES < MATDT AND CUSTCODE => 80;
+
+   KEEP TICKETNO INVCURR DCIRT STARTDT MATDT TENOR CUSTCODE
+        STATUSIND ACCINT PREMPAID CUSTNAME
+        FACE_VALUE_FINAL_STRUC FACE_VALUE_FINAL_STRUC_MYR;
+
+        IF INVCURR EQ 'MYR' THEN OUTPUT RMCRA;
+   ELSE IF INVCURR NE 'MYR' THEN OUTPUT FXCRA;
+
+RUN;
+
+DATA CFA(DROP=CUSTCODE_DB2X STARTDTX MATDTX);
+   INFILE CFA 
+          lrecl = 1015
+          pad
+          firstobs = 1
+          RECFM=F; 
+   INPUT @001 BRANCH            $EBCDIC3.
+         @007 CUSTICKETNO      $EBCDIC60.
+         @067 INVCURAC         S370FPD6.
+         @073 CUSTNAME        $EBCDIC140.
+         @393 TRANCHE          $EBCDIC50.
+         @443 INVAMT           S370FPD7.2
+         @450 STARTDTX     $EBCDIC10.
+         @460 MATDTX       $EBCDIC10.
+         @477 DCIRT            S370FPD7.7
+         @486 TENOR            S370FPD2.
+         @488 INV_STATUS        $EBCDIC3.
+         @494 ACCINT           S370FPD8.6
+         @839 CUSTCODE_DB2X       $EBCDIC2.
          ;
-   IF INV_STATUS IN ('ACT','CEP','CEU','CCU','CMU');
+   CUSTCODE_DB2 = INPUT(CUSTCODE_DB2X, 2.);
+   STARTDT = INPUT(STARTDTX, YYMMDD10.);
+   MATDT = INPUT(MATDTX, YYMMDD10.);
+   IF INV_STATUS IN ('ACT','CEP','CEU','CCU','CMU',
+                     'FEP','FEU','FCU','FMU','FAC');
+   STATUSIND = 'Outstanding';
+   PREMPAID  = 0;
+RUN;
+PROC SORT DATA=CFA; BY TRANCHE; RUN;
+
+DATA FNT;
+   INFILE FNT
+          lrecl = 1912
+          pad
+          firstobs = 1
+          RECFM=F; 
+   INPUT @0001 TRANCHE       $EBCDIC50.
+         @1910 INVCURR        $EBCDIC3.
+         ;
+RUN;
+PROC SORT DATA=FNT; BY TRANCHE; RUN;
+
+DATA DPCFA;
+   MERGE CFA(IN=A) FNT;
+   BY TRANCHE;
+   IF A;
+   DROP TRANCHE;
+RUN;
+PROC SORT DATA=DPCFA; BY INVCURAC; RUN;
+
+DATA DPCRA(DROP=CUSTCODE_DB2X STARTDTX MATDTX);
+   INFILE CRA 
+          lrecl = 1017
+          pad
+          firstobs = 1
+          RECFM=F; 
+   INPUT @001 BRANCH            $EBCDIC3.
+         @007 CUSTICKETNO      $EBCDIC60.
+         @067 INVCURAC         S370FPD6.
+         @073 CUSTNAME        $EBCDIC140.
+         @443 INVAMT           S370FPD7.2
+         @450 STARTDTX     $EBCDIC10.
+         @460 MATDTX       $EBCDIC10.
+         @477 DCIRT            S370FPD7.7
+         @486 TENOR            S370FPD2.
+         @488 INV_STATUS        $EBCDIC3.
+         @494 ACCINT           S370FPD8.6
+         @839 CUSTCODE_DB2X       $EBCDIC2.
+         ;
+   CUSTCODE_DB2 = INPUT(CUSTCODE_DB2X, 2.);
+   STARTDT = INPUT(STARTDTX, YYMMDD10.);
+   MATDT = INPUT(MATDTX, YYMMDD10.);
+   IF INV_STATUS IN ('ACT','CEP','CEU','CCU','CMU',
+                     'FEP','FEU','FCU','FMU','FAC');
    STATUSIND = 'Outstanding';
    INVCURR   = 'MYR';
    PREMPAID  = 0;
@@ -138,8 +238,8 @@ RUN;
 PROC SORT DATA=DPCRA; BY INVCURAC; RUN;
 
 DATA DEPO(RENAME=(ACCTNO=INVCURAC));
-   SET MNITB.SAVING (KEEP=ACCTNO CUSTCODE)
-       MNITB.CURRENT(KEEP=ACCTNO CUSTCODE);
+   SET MNITB.intg_dp_acct_saving_d&reptday (KEEP=ACCTNO CUSTCODE)
+       MNITB.intg_dp_acct_CURRENT_d&reptday(KEEP=ACCTNO CUSTCODE);
 RUN;
 PROC SORT DATA=DEPO; BY INVCURAC; RUN;
 
@@ -150,8 +250,15 @@ DATA DPCRA;
    IF CUSTCODE >= 80;
 RUN;
 
+DATA DPCFA;
+   MERGE DPCFA(IN=A) DEPO;
+   BY INVCURAC;
+   IF A;
+   IF CUSTCODE >= 80;
+RUN;
+
 DATA EQDCI;
-   SET DPCRA EQDCI;
+   SET DPCRA DPCFA EQDCI RMCRA FXCRA;
    ACCINT    = ROUND(ACCINT,.01);
 RUN;
 PROC SORT DATA=EQDCI; BY INVCURR; RUN;
@@ -184,7 +291,8 @@ DATA CUSMYR CUSFCY;
                       ELSE OUTPUT CUSFCY;
 RUN;
 
-PROC PRINTTO PRINT=DCITXT NEW;
+PROC PRINTTO print="/dwh/ftp/drr/DCI_NR_&reptday..TXT" NEW;run;
+
 %MACRO PRNRPT(DSN,TYPE,PROD);
    PROC PRINT DATA=&DSN;
       TITLE1 'PUBLIC BANK BERHAD';
@@ -196,7 +304,7 @@ PROC PRINTTO PRINT=DCITXT NEW;
       FORMAT BRANCH INVCURR ALTCURR $3.;
       FORMAT INVCURAC ALTCURAC 11.;
       FORMAT INVAMT ALTAMT ACCINT ACCINTRM PREMPAID PREMPAIDRM 10.2;
-      FORMAT TENOR 3.;
+      FORMAT TENOR 5.;
       FORMAT SPOTRT 11.7;
       FORMAT DCIRT 8.5;
       FORMAT STATUSIND $15.;
@@ -209,7 +317,7 @@ PROC PRINTTO PRINT=DCITXT NEW;
    RUN;
 %MEND;
 %PRNRPT(CUSMYR,MYR,DCI/CRA);
-%PRNRPT(CUSFCY,FCY,DCI);
+%PRNRPT(CUSFCY,FCY,DCI/CRA);
 
  /*** COUNTERPARTY LEG (INTERBANK) ***/
 DATA EQDCI;
@@ -309,21 +417,47 @@ CLASS  BNMCODE ELDAY REPTDATS;
 VAR    AMOUNT;
 OUTPUT OUT=DCI (DROP=_TYPE_ _FREQ_) SUM=;
 
-%MACRO DELDUP;
-   %IF "&REPTDAY" EQ "01" OR
-       "&REPTDAY" EQ "09" OR
-       "&REPTDAY" EQ "16" OR
-       "&REPTDAY" EQ "23" %THEN %DO;
-      PROC DATASETS LIB=BNMK NOLIST;
-         DELETE DCI&REPTMON&WK;
-      RUN;
-   %END;
-   %ELSE %DO;
-      DATA BNMK.DCI&REPTMON&WK;
-         SET BNMK.DCI&REPTMON&WK;
-         IF REPTDATS = &INDATES THEN DELETE;
-      RUN;
-   %END;
-%MEND;
-%DELDUP;
-PROC APPEND DATA=DCI BASE=BNMK.DCI&REPTMON&WK; RUN;
+%MACRO DELDUP;                                              
+   %IF "&REPTDAY" EQ "01" OR                                
+       "&REPTDAY" EQ "09" OR                                
+       "&REPTDAY" EQ "16" OR                                
+       "&REPTDAY" EQ "23" %THEN %DO;                        
+      PROC DATASETS LIB=BNMK NOLIST;                        
+         DELETE DCI&REPTMON&WK;                             
+      RUN;                                                  
+   %END;                                                    
+   %ELSE %DO;                                               
+      DATA BNMK.DCI&REPTMON&WK;                             
+         SET BNMK.DCI&REPTMON&WK;                           
+         IF REPTDATS = &INDATES THEN DELETE;                
+      RUN;                                                  
+   %END;                                                    
+%MEND;                                                      
+%DELDUP;                                                    
+PROC APPEND DATA=DCI BASE=BNMK.DCI&REPTMON&WK; RUN;         
+
+proc printto;run;
+
+
+DATA _NULL_;
+	FILE "/sasdata/dwh/logs/putEIBDCITX.txt" TERMSTR=CRLF;
+	PUT @1 'cd "FD-BNM REPORTING/PBB/BNM RPTG"';
+	PUT @1 "put /dwh/ftp/drr/DCI_NR_&reptday..TXT";
+	PUT @1 'quit';
+		;
+RUN;
+
+data _null_;
+	set ctl.ctl_dwh_sftp_info;
+	where index(trim(host_desc),'Data Report Repository (DRR)');
+	
+	call symput('idx',compress(sftp_id));
+	call symput('passwordx',compress(sftp_pw));
+	call symput('hostx',compress(host_ip));
+run;
+   
+data _null_;                                                                    
+   sftp_cmd =  "echo y|psftp -b /sasdata/dwh/logs/putEIBDCITX.txt -be -pw &passwordx. &idx.@&hostx. >> /sasdata/dwh/logs/putEIBDCITX.txt";                                 
+   rc = system(sftp_cmd);                                                       
+   if rc > 0 then abort;                                                        
+run;
