@@ -151,6 +151,7 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 # ============================================================================
 # SFTP CONFIGURATION (credentials come from ctl_dwh_sftp_info.sas7bdat)
 # ============================================================================
+SFTP_ENABLED    = False                               # <<< set True to re-enable SFTP dispatch
 SFTP_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in the control file
 SFTP_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
 
@@ -871,13 +872,16 @@ print(f"  NSRS copy written : {OUTPUT_NSRS_FILE}")
 # STEP 13: SFTP THE REPORT TO THE DATA REPORT REPOSITORY (DRR)
 # RUNSFTP step -- cd "FD-BNM REPORTING/PIBB/BNM RPTG"; PUT EIIWKAPD -> remote name
 # ============================================================================
-print("\nStep 13: Transferring output via SFTP...")
+print("\nStep 13: SFTP dispatch...")
 
-sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
-
-print(f"  Host        : {SFTP_HOST_DESC}")
-print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
-print(f"  Remote name : {SFTP_REMOTE_NAME}")
+if not SFTP_ENABLED:
+    print("  SFTP is DISABLED (SFTP_ENABLED = False). Skipping upload.")
+    print(f"  (Would have uploaded: {OUTPUT_FILE} -> {SFTP_REMOTE_DIR}/{SFTP_REMOTE_NAME})")
+else:
+    sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
+    print(f"  Host        : {SFTP_HOST_DESC}")
+    print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
+    print(f"  Remote name : {SFTP_REMOTE_NAME}")
 
 # Remove temporary parquet files
 _TMP.cleanup()
