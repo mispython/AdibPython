@@ -1,27 +1,32 @@
-FILENAME PGM '/stgsrcsys/host/holding';
-LIBNAME FORATE '/exdwh/host/forate';
-LIBNAME CISDP '/dwh/rs_cis';
-LIBNAME NID '/dwh/rnid';
-LIBNAME BNMK '/exdwh/host/kapiti';
-LIBNAME DCIWH '/exdwh/host/kapiti/sasdata_dly';
-LIBNAME UMA '/exdwh/host/uma';
+/* ============================================================
+   MAIN PROGRAM : EIBWEEK3 (hardcoded report date 22DEC2026)
+   Purpose      : Run full ALW/ELW flow for 22 Dec 2026
+   ============================================================ */
+
+/* --- 1. Paths & libraries (must be set before any %INC) --- */
+FILENAME PGM    '/stgsrcsys/host/holding';
+LIBNAME  FORATE '/exdwh/host/forate';
+LIBNAME  CISDP  '/dwh/rs_cis';
+LIBNAME  NID    '/dwh/rnid';
+LIBNAME  BNMK   '/exdwh/host/kapiti';
+LIBNAME  DCIWH  '/exdwh/host/kapiti/sasdata_dly';
+LIBNAME  UMA    '/exdwh/host/uma';
+LIBNAME  BNM    '/exdwh/host/bnm';
+LIBNAME  BNM1   '/stgsrcsys/host/holding';
+LIBNAME  ALW    '/host_pq/mis/input/rdal1';
+LIBNAME  ALWZ   '/host_pq/mis/input/rdal1';
+
 FILENAME BNMTBL1 '/stgsrcsys/host/uat/maa/BNMTBL1.txt';
 FILENAME BNMTBL3 '/stgsrcsys/host/uat/maa/BNMTBL3.txt';
-FILENAME WALALW '/stgsrcsys/host/uat/maa/WALALW.txt';
+FILENAME WALALW  '/stgsrcsys/host/uat/maa/WALALW.txt';
 
-/* Output Paths */
+/* Output paths */
 FILENAME RDAL '/host_pq/mis/output/report/RDAL_WEEK3.txt';
 FILENAME NSRS '/host_pq/mis/output/report/NSRS_WEEK3.txt';
-LIBNAME ALW '/host_pq/mis/input/rdal1';
-LIBNAME ALWZ '/host_pq/mis/input/rdal1';
 
-
-%INC PGM(EIGWRD1W.sas);
-
+/* --- 2. Report date (hardcoded) --- */
 DATA REPTDATE (KEEP=REPTDATE);
-	REPTDATE = '22DEC2026'D;
-  /*REPTDATE=INPUT('22'||PUT(MONTH(TODAY()), Z2.)||
-                 PUT(YEAR(TODAY()), 4.), DDMMYY8.);*/
+  REPTDATE = '22DEC2026'D;
   SELECT(DAY(REPTDATE));
     WHEN (8)  DO; SDD = 1;  WK = '1'; WK1 = '4'; END;
     WHEN(15)  DO; SDD = 9;  WK = '2'; WK1 = '1'; END;
@@ -36,36 +41,31 @@ DATA REPTDATE (KEEP=REPTDATE);
   ELSE MM1 = MM;
   SDATE = MDY(MM,SDD,YEAR(REPTDATE));
   SDESC = 'PUBLIC BANK BERHAD';
-  CALL SYMPUT('NOWK',PUT(WK,$1.));
-  CALL SYMPUT('NOWK1',PUT(WK1,$1.));
+  CALL SYMPUT('NOWK',   PUT(WK,$1.));
+  CALL SYMPUT('NOWK1',  PUT(WK1,$1.));
   CALL SYMPUT('REPTMON',PUT(MM,Z2.));
   CALL SYMPUT('REPTMON1',PUT(MM1,Z2.));
   CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
-  CALL SYMPUT('REPTYR',PUT(REPTDATE,YEAR2.));
-  CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
-  CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
-  CALL SYMPUT('ELDATE',PUT(REPTDATE,Z5.));
-  CALL SYMPUT('TDATE',REPTDATE);
-  CALL SYMPUT('SDATE',PUT(SDATE,DDMMYY8.));
-  CALL SYMPUT('SDESC',PUT(SDESC,$26.));
+  CALL SYMPUT('REPTYR',  PUT(REPTDATE,YEAR2.));
+  CALL SYMPUT('REPTDAY', PUT(DAY(REPTDATE),Z2.));
+  CALL SYMPUT('RDATE',   PUT(REPTDATE,DDMMYY8.));
+  CALL SYMPUT('ELDATE',  PUT(REPTDATE,Z5.));
+  CALL SYMPUT('TDATE',   REPTDATE);
+  CALL SYMPUT('SDATE',   PUT(SDATE,DDMMYY8.));
+  CALL SYMPUT('SDESC',   PUT(SDESC,$26.));
 RUN;
 
-LIBNAME BNM '/exdwh/host/bnm';
-  /*
-LIBNAME MIS "SAP.PBB.MIS.D&REPTYEAR" DISP=OLD;
-  */
-LIBNAME BNM1 "/stgsrcsys/host/holding";
-
+/* --- 3. SAS_DT_SAS used by ALW/LOAN/DEPOSIT/FD --- */
 %LET SAS_DT_SAS = '22DEC2026'D;
 
 DATA _NULL_;
   REPTDATE = &SAS_DT_SAS;
-  CALL SYMPUT('ALW', PUT(REPTDATE, DDMMYY8.));
+  CALL SYMPUT('ALW',     PUT(REPTDATE, DDMMYY8.));
 RUN;
 
 DATA _NULL_;
   REPTDATE = &SAS_DT_SAS;
-  CALL SYMPUT('LOAN', PUT(REPTDATE, DDMMYY8.));
+  CALL SYMPUT('LOAN',    PUT(REPTDATE, DDMMYY8.));
 RUN;
 
 DATA _NULL_;
@@ -75,9 +75,10 @@ RUN;
 
 DATA _NULL_;
   REPTDATE = &SAS_DT_SAS;
-  CALL SYMPUT('FD', PUT(REPTDATE, DDMMYY8.));
+  CALL SYMPUT('FD',      PUT(REPTDATE, DDMMYY8.));
 RUN;
 
+/* --- 4. Kapiti dates from the two control files --- */
 DATA _NULL_;
   INFILE BNMTBL1 OBS=1;
   INPUT @1 REPTDATE YYMMDD8.;
@@ -90,6 +91,10 @@ DATA _NULL_;
   CALL SYMPUT('KAPITI3', PUT(REPTDATE, DDMMYY8.));
 RUN;
 
+/* --- 5. Gate check (visible; abort if mismatch) --- */
+%PUT ALW=&ALW LOAN=&LOAN DEPOSIT=&DEPOSIT FD=&FD
+     KAPITI1=&KAPITI1 KAPITI3=&KAPITI3 RDATE=&RDATE;
+
 %MACRO PROCESS;
   %IF "&ALW"="&RDATE" AND
       "&LOAN"="&RDATE" AND
@@ -99,6 +104,8 @@ RUN;
       "&KAPITI3"="&RDATE" %THEN %DO;
 
       /*** REPORT ON DOMESTIC ASSETS AND LIABILITIES ***/
+      %INC PGM(EIGWRD1W.sas);
+
       %INC PGM(WALWPBBP.sas);
       PROC DATASETS LIB=WORK KILL NOLIST; RUN;
 
@@ -106,50 +113,47 @@ RUN;
         DELETE ALWGL&REPTMON&NOWK
                ALWJE&REPTMON&NOWK;
       RUN;
+
       %INC PGM(DALWPBBD.sas);
       %INC PGM(DALWBP.sas);
       PROC DATASETS LIB=WORK KILL NOLIST; RUN;
+
       PROC DATASETS LIB=BNM NOLIST;
         DELETE SAVG&REPTMON&NOWK
                CURN&REPTMON&NOWK
                DEPT&REPTMON&NOWK;
       RUN;
+
       %INC PGM(FALWPBBD.sas);
       %INC PGM(FALWPBBP.sas);
+
       PROC COPY IN=BNM1 OUT=BNM;
         SELECT LOAN&REPTMON&NOWK
                ULOAN&REPTMON&NOWK;
       RUN;
+
       %INC PGM(LALWPBBP.sas);
       PROC DATASETS LIB=WORK KILL NOLIST; RUN;
+
       PROC DATASETS LIB=BNM NOLIST;
         DELETE LOAN&REPTMON&NOWK
                ULOAN&REPTMON&NOWK;
       RUN;
+
       %INC PGM(KALWPBBP.sas);
       %INC PGM(PBBRDAL1.sas);
       %INC PGM(PBBELP.sas);
       %INC PGM(EIGWRDAL.sas);
-      %END;
-/*  %ELSE %DO;*/
-/*        %IF "&ALW" NE "&RDATE" %THEN*/
-/*            %PUT THE RDAL1 EXTRACTION IS NOT DATED &RDATE;*/
-/*        %IF "&LOAN" NE "&RDATE" %THEN*/
-/*            %PUT THE LOAN EXTRACTION IS NOT DATED &RDATE;*/
-/*        %IF "&FD" NE "&RDATE" %THEN*/
-/*            %PUT THE FD EXTRACTION IS NOT DATED &RDATE;*/
-/*        %IF "&DEPOSIT" NE "&RDATE" %THEN*/
-/*            %PUT THE DEPOSIT EXTRACTION IS NOT DATED &RDATE;*/
-/*        %IF "&KAPITI1" NE "&RDATE" %THEN*/
-/*            %PUT THE KAPITI1 EXTRACTION IS NOT DATED &RDATE;*/
-/*        %IF "&KAPITI3" NE "&RDATE" %THEN*/
-/*            %PUT THE KAPITI3 EXTRACTION IS NOT DATED &RDATE;*/
-/*        %PUT THE JOB IS NOT DONE !!;*/
-/*        %DO;*/
-/*           DATA A;*/
-/*              ABORT 77;*/
-/*        %END;*/
-/*  %END;*/
+
+  %END;
+  %ELSE %DO;
+      %PUT ERROR: Date gate failed - job not executed.;
+      %PUT ALW=&ALW LOAN=&LOAN DEPOSIT=&DEPOSIT FD=&FD;
+      %PUT KAPITI1=&KAPITI1 KAPITI3=&KAPITI3 RDATE=&RDATE;
+      DATA _NULL_;
+        ABORT 77;
+      RUN;
+  %END;
 %MEND;
+
 %PROCESS;
-/*
