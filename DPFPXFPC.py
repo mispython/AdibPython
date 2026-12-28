@@ -1,3 +1,7 @@
+/* Main program: PIBB week report */
+
+/* Uncomment ONLY if running after the 22nd for the 22/12 report */
+/* %LET SAS_DT_SAS = '22DEC2026'D; */
 
 FILENAME PGM '/stgsrcsys/host/holding';
 LIBNAME CISDP '/dwh/rs_cis';
@@ -24,8 +28,8 @@ DATA REPTDATE (KEEP=REPTDATE);
   REPTDATE = &SAS_DT_SAS;
   SELECT(DAY(REPTDATE));
     WHEN (8)  DO; SDD = 1;  WK = '1'; WK1 = '4'; END;
-    WHEN(15)  DO; SDD = 9;  WK = '2'; WK1 = '1'; END;
-    WHEN(22)  DO; SDD = 16; WK = '3'; WK1 = '2'; END;
+    WHEN (15) DO; SDD = 9;  WK = '2'; WK1 = '1'; END;
+    WHEN (22) DO; SDD = 16; WK = '3'; WK1 = '2'; END;
     OTHERWISE DO; SDD = 23; WK = '4'; WK1 = '3'; END;
   END;
   MM = MONTH(REPTDATE);
@@ -48,7 +52,7 @@ DATA REPTDATE (KEEP=REPTDATE);
   CALL SYMPUT('SDESC',PUT(SDESC,$26.));
 RUN;
 
-LIBNAME BNM  "/host_pq/mis/input/year/2026/pibb";
+LIBNAME BNM  "/host_pq/mis/input/year/&REPTYEAR/pibb";
 LIBNAME BNM1 "/stgsrcsys/host/holding";
 
 DATA _NULL_;
@@ -84,6 +88,9 @@ DATA _NULL_;
 RUN;
 
 %MACRO PROCESS;
+  %PUT RDATE=&RDATE ALW=&ALW LOAN=&LOAN DEPOSIT=&DEPOSIT FD=&FD;
+  %PUT KAPITI1=&KAPITI1 KAPITI3=&KAPITI3;
+
   %IF "&ALW"="&RDATE" AND
       "&LOAN"="&RDATE" AND
       "&FD"="&RDATE" AND
@@ -126,29 +133,29 @@ RUN;
       %INC PGM(PBBRDAL1.sas);
       %INC PGM(PBBELP.sas);
       %INC PGM(PIBBRELP.sas);
+
+      /* Row check for ELW and its two sources */
+      PROC FREQ DATA=BNM.WELW&REPTMON&NOWK;
+        TABLES ELDAY*BNMCODE / LIST MISSING;
+      RUN;
+      PROC FREQ DATA=BNM.MELW&REPTMON&NOWK;
+        TABLES ELDAY*BNMCODE / LIST MISSING;
+      RUN;
+      PROC FREQ DATA=BNM.ELW&REPTMON&NOWK;
+        TABLES ELDAY*BNMCODE / LIST MISSING;
+      RUN;
+
       %INC PGM(EIIWRDAL.sas);
-      %END;
+  %END;
   %ELSE %DO;
-        %IF "&ALW" NE "&RDATE" %THEN
-            %PUT THE RDAL1 EXTRACTION IS NOT DATED &RDATE;
-        %IF "&LOAN" NE "&RDATE" %THEN
-            %PUT THE LOAN EXTRACTION IS NOT DATED &RDATE;
-        %IF "&DEPOSIT" NE "&RDATE" %THEN
-            %PUT THE DEPOSIT EXTRACTION IS NOT DATED &RDATE;
-        %IF "&FD" NE "&RDATE" %THEN
-            %PUT THE FD EXTRACTION IS NOT DATED &RDATE;
-        %IF "&KAPITI1" NE "&RDATE" %THEN
-            %PUT THE KAPITI1 EXTRACTION IS NOT DATED &RDATE;
-        %PUT THE JOB IS NOT DONE !!;
-        %DO;
-           DATA A;
-              ABORT 77;
-        %END;
+      %PUT ERROR: SOURCE DATES DO NOT MATCH &RDATE - JOB NOT DONE.;
+      %ABORT ABEND 77;
   %END;
 %MEND;
 %PROCESS;
+
 DATA _NULL_;
    FILE SFTP01;
    PUT @1 "PUT //SAP.PIBB.FISS.RDAL   ""RDAL WEEK&NOWK..TXT"""
-       /  "PUT //SAP.PIBB.NSRS.RDAL   ""NSRS WEEK&NOWK..TXT"""
-       ;
+       /  "PUT //SAP.PIBB.NSRS.RDAL   ""NSRS WEEK&NOWK..TXT""";
+RUN;
