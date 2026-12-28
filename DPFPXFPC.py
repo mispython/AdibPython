@@ -1,73 +1,59 @@
 #!/usr/bin/env python3
 """
-Program : EIBWKAPE.py
+Program : EIIWKAPE.py
 Purpose : Weekly (Daily) KAPITI Stock Report - Specified & Non-Specified
-          RENTAS Securities from Trading Book, for Public Bank Berhad
-          (PBB). Produces the variance report between KAPITI and WALKER,
-          and the Rev Repo report, then dispatches PBBELQ's per-day
-          detail Eligible Liabilities report (DAY A - DAY I).
+          RENTAS Securities from Trading Book, for Public Islamic Bank
+          Berhad (PIBB). Produces the variance report between KAPITI and
+          WALKER, and the Rev Repo report, then dispatches PIBELQ's
+          per-day detail Eligible Liabilities report (DAY A - DAY I).
 
 Dependency:
-    %INC PGM(PBBELQ);  -> converted separately as PBBELQ.py
-    from PBBELQ import prtel, prteli
+    %INC PGM(PIBELQ);  -> converted separately as PIBELQ.py
+    from PIBELQ import build_elw1, prtel, prteli
 
 Dependency note (PBBELF):
-    PBBELQ.py (not this program) uses PBBELF.EL_DEFINITIONS /
+    PIBELQ.py (not this program) uses PBBELF.EL_DEFINITIONS /
     ELI_DEFINITIONS as the EL/ELI item catalogue. This program does not
     reference PBBELF directly, so it is not imported here.
-
-Structural note (vs. EIIWKAPE/PIBELQ):
-    In this program, %INC PGM(PBBELQ) is textually included -- and its
-    %PRTEL/%PRTELI macro calls fire -- BEFORE the calling program
-    rebuilds REP2 with BNMCODG (that rebuild happens AFTER the %INC in
-    the original JCL). PBBELQ's own DATA REP6/REP7 steps therefore read
-    "SET REP2 REP4" against the *pre-BNMCODG*, filtered REP2/REP4
-    already built earlier in this program -- they do NOT re-read
-    BNMK.REP2 fresh from disk (unlike PIBELQ, which does re-read it).
-    Consequently prtel()/prteli() here take rep2_df/rep4_df as
-    parameters instead of resolving their own REP2 path.
 
 ============================================================================
 PHYSICAL INPUT DATASETS USED BY THIS PROGRAM
 ============================================================================
-1. BNMK REP2   (SAS libref BNMK -> SAP.PBB.DKAPITI.SASDATA)
+1. BNMK REP4X  (SAS libref BNMK -> SAP.PIBB.DKAPITI.SASDATA)
+   File     : rep4x<REPTYEAR><REPTMON><WK>.sas7bdat
+   Path     : INPUT_BNMK_REP4X_DIR
+   Used in  : Step 5 - build REP4 (BNMCODE remap 3723...->3523...,
+              filtered UTREF IN ('DLG','IDLG'), UTSTY NOT IN ('BMN','CB1'))
+
+2. BNMK REP2   (SAS libref BNMK -> SAP.PIBB.DKAPITI.SASDATA)
    File     : rep2<REPTMON><WK>.sas7bdat
    Path     : INPUT_BNMK_REP2_DIR
-   Used in  : Step 5 - build REP2 (filtered: UTSTY IN (CB1,CF1,CNT,SAC,
-              SMC,ISB) AND UTREF NOT IN (DLG,IDLG) -> DELETE)
+   Used in  : Step 6 - build REP2 (union with REP4, BNMCODG derivation) ->
+              feeds the RENTAS securities report (Step 7)
+              Step 9 - raw REP0 (Rev Repo at purchase proceeds report),
+              read independently from the *unmodified* dataset (SAS SET
+              BNMK.REP2&REPTMON&WK directly, not the reworked work.REP2)
+              NOTE: this is the SAME physical dataset that PIBELQ.py reads
+              as rep2<REPTMON><NOWK> since NOWK == WK in this program.
 
-2. BNMK REP4   (SAS libref BNMK -> SAP.PBB.DKAPITI.SASDATA)
-   File     : rep4<REPTMON><WK>.sas7bdat
-   Path     : INPUT_BNMK_REP4_DIR
-   Used in  : Step 6 - build REP4 (same UTSTY/UTREF filter as REP2; no
-              BNMCODE remap, no REPTYEAR in filename -- unlike EIIWKAPE's
-              rep4x file)
+3. BNMS ELSCD  (SAS libref BNMS -> SAP.PIBB.RDAL1)
+   File     : elscd<REPTMON><WK>.sas7bdat
+   Path     : INPUT_BNMS_ELSCD_DIR
+   Used in  : Step 8 - WALW variance source (union with BNM ELW)
 
-3. BNM ELW     (SAS libref BNM  -> SAP.PBB.D&REPTYEAR, via LIBNAME)
+4. BNM ELW     (SAS libref BNM  -> SAP.PIBB.D&TOYYYY)
    File     : elw<REPTMON><WK>.sas7bdat
    Path     : INPUT_BNM_ELW_DIR
-   Used in  : Step 10 - WALW variance source (BNMCODE remap only; no
-              BNMS union -- this program's JCL has no BNMS DD)
+   Used in  : Step 8 - WALW variance source (union with BNMS ELSCD)
 
 ------------------------------------------------------------------------
 NON-FILE / DERIVED INPUTS
 ------------------------------------------------------------------------
 - LOAN.REPTDATE and BNMK.REPTDATE: no reptdate.parquet/.sas7bdat exists.
-  Both are derived from REPTDATE.py's get_reptdate_values() (see Steps
-  1-2).
-- LIBNAME BNM "SAP.PBB.D&REPTYEAR": this dynamically re-points the BNM
-  library based on the derived REPTYEAR. Following EIIWKAPE.py's
-  convention, INPUT_BNM_ELW_DIR is kept as a static path rather than
-  re-derived per REPTYEAR.
-
-------------------------------------------------------------------------
-NOT REFERENCED BY THIS PROGRAM (vs. EIIWKAPE/PIBELQ)
-------------------------------------------------------------------------
-- BNMS.ELSCD is NOT used here (no BNMS DD in this program's JCL).
-- ELG.GOLD&REPTMON&NOWK is a REAL physical dataset (SAP.PBB.GOLD.SASDATA,
-  DISP=SHR) in this program -- unlike EIIWKAPE, there is no inline
-  "DATA ELG.GOLD&REPTMON&NOWK; ELDAY=...;" seed step. PBBELQ.py resolves
-  and reads this file itself (see its module docstring).
+  Both are derived from REPTDATE.py's get_reptdate_values() (see Steps 1-2).
+- ELG.GOLD&REPTMON&NOWK: a single-row work dataset built inline by this
+  program (Step 4) - not a physical file - and passed to PIBELQ.prtel /
+  prteli as gold_df.
 """
 
 import gc
@@ -83,7 +69,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from PBBELQ import prtel, prteli
+from PIBELQ import build_elw1, prtel, prteli
 
 # NOTE: %INC PGM stated in JCL, but PBB.PROGRAM library holds SAS source
 # code (compiled macros), not data - it has no python equivalent to import.
@@ -94,9 +80,9 @@ from PBBELQ import prtel, prteli
 CTL_DIR        = Path("/sasdata/dwh/control")
 CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"   # all dates
 CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"    # all SFTP info
-BATCH_SOURCE   = "SAS"                                      # SOURCE_SYSTEM_CD used for report date
+BATCH_SOURCE   = "SAS"                                     # SOURCE_SYSTEM_CD used for report date
 
-PROGRAM_NAME   = "EIBWKAPE"
+PROGRAM_NAME   = "EIIWKAPE"
 
 # ----------------------------------------------------------------------------
 # RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
@@ -119,36 +105,42 @@ RUN_SCHEDULE = {
 # ============================================================================
 # PATH CONFIGURATION (each physical input kept independent)
 # ============================================================================
-# --- Production Path ---
-BASE_DIR            = Path("/exdwh/host")
-INPUT_BNMK_REP2_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_rep2
-INPUT_BNMK_REP4_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_rep4
-INPUT_BNMK_TBL1_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_tbl1  (used by PBBELQ)
-INPUT_BNMK_DCI_DIR  = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_dci   (used by PBBELQ) - By MAA
-INPUT_ELG_GOLD_DIR  = BASE_DIR / "gold/sasdata"                 # elg_gold   (used by PBBELQ)
+# Production Path       KENA KONFEMKAN D%TOYYYY
+BASE_DIR    = Path("/exdwh/host")
+INPUT_BNMK_REP4X_DIR = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep4x
+INPUT_BNMK_REP2_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep2    (also used by PIBELQ)
+INPUT_BNMK_TBL1_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_tbl1    (used by PIBELQ)
+INPUT_BNMS_ELSCD_DIR = Path("/host_pq/mis/input/rdal1/pibb")        # bnms_elscd
 
-BNM_ELW_PATH        = Path("/stgsrcsys/host/uat/maa/DPTRBLGS/pbb")
-# INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"      # bnm_elw
+ELW_PATH             = Path("/host_pq/mis/input/year/2026/pibb")
+# INPUT_BNM_ELW_DIR    = ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
+# INPUT_BNMB_ELW_DIR   = ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
 
-OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIBWKAPE")
+OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIIWKAPE")
 OUTPUT_NSRS_DIR = OUTPUT_DIR / "nsrs"
 
-# # --- Testing Path ---
+# # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# STG_DIR  = Path("/stgsrcsys/host/uat/AII/KAPE")
-# INPUT_BNMK_REP2_DIR = STG_DIR / "EIB/BNMK" / "rep2081.sas7bdat"
-# INPUT_BNMK_REP4_DIR = STG_DIR / "EIB/BNMK" / "rep4081.sas7bdat"
-# INPUT_BNMK_TBL1_DIR = STG_DIR / "EIB" / "BNMK" / "tbl1081.sas7bdat"
-# INPUT_BNMK_DCI_DIR  = STG_DIR / "EIB" / "BNMK" / "dci081.sas7bdat"
-# INPUT_BNM_ELW_DIR   = STG_DIR / "EII/BNMB" / "elw081.sas7bdat"
-# INPUT_ELG_GOLD_DIR  = STG_DIR / "EIB" / "ELG"  / "gold081.sas7bdat"
+# STG_DIR  = Path("/stgsrcsys/host/uat/AII/KAPE/EII")
 
-# OUTPUT_DIR      = BASE_DIR / "output" / "EIBWKAPE"
-# OUTPUT_NSRS_DIR = BASE_DIR / "output" / "EIBWKAPE" / "nsrs"
+# INPUT_BNMK_REP4X_DIR = STG_DIR / "BNMK"                 # bnmk_rep4x
+# INPUT_BNMK_REP2_DIR  = STG_DIR / "BNMK"                 # bnmk_rep2
+# INPUT_BNMK_TBL1_DIR  = STG_DIR / "BNMK"                 # bnmk_tbl1
+# INPUT_BNMS_ELSCD_DIR = STG_DIR / "BNMS"                 # bnms_elscd
+# INPUT_BNM_ELW_DIR    = STG_DIR / "BNM"                  # bnm_elw
+# INPUT_BNMB_ELW_DIR   = STG_DIR / "BNMB"                 # bnmb_elw
+
+# # INPUT_BNMK_REP4X_DIR = STG_DIR / "BNMK" / "rep4x2026081.sas7bdat"
+# # INPUT_BNMK_REP2_DIR  = STG_DIR / "BNMK" / "rep2081.sas7bdat"
+# # INPUT_BNMS_ELSCD_DIR = STG_DIR / "BNMS" / "elscd081.sas7bdat"
+# # INPUT_BNM_ELW_DIR    = STG_DIR / "BNM"  / "elw081.sas7bdat"
+
+# OUTPUT_DIR      = BASE_DIR / "output" / "EIIWKAPE"
+# OUTPUT_NSRS_DIR = BASE_DIR / "output" / "EIIWKAPE" / "nsrs"
 
 # # Output file names (no date: the JCL names carry none)
-# OUTPUT_FILE      = OUTPUT_DIR / "EIBWKAPD.txt"
-# OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIBWKAPD.txt"
+# OUTPUT_FILE      = OUTPUT_DIR / "EIIWKAPD.txt"
+# OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIIWKAPD.txt"
 
 # Temporary parquet area (deleted when the program ends; None = system temp)
 TEMP_DIR = None
@@ -159,9 +151,8 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 # ============================================================================
 # SFTP CONFIGURATION (credentials come from ctl_dwh_sftp_info.sas7bdat)
 # ============================================================================
-SFTP_ENABLED    = False                               # <<< set True to re-enable SFTP dispatch
 SFTP_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in the control file
-SFTP_REMOTE_DIR = "FD-BNM REPORTING/PBB/BNM RPTG"
+SFTP_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
 
 # ============================================================================
 # GLOBAL CONFIGURATION
@@ -169,7 +160,7 @@ SFTP_REMOTE_DIR = "FD-BNM REPORTING/PBB/BNM RPTG"
 CHUNK_ROWS = 500_000
 PAGE_SIZE = 60
 
-_TMP    = tempfile.TemporaryDirectory(prefix="EIBWKAPE_", dir=TEMP_DIR)
+_TMP    = tempfile.TemporaryDirectory(prefix="EIIWKAPE_", dir=TEMP_DIR)
 TMP_DIR = Path(_TMP.name)
 
 # ============================================================================
@@ -269,19 +260,9 @@ def convert_input(sas_path: Path, tag: str) -> Path:
 
 # ============================================================================
 # STEP 1: REPORT DATE  (LOAN.REPTDATE equivalent -> batch date, source SAS)
-# DATA REPTDAT1; SET LOAN.REPTDATE; SDESC='PUBLIC BANK BERHAD'; ...
-#      CALL SYMPUT('MTHEND',PUT(DAY(REPTDATE),Z2.));
+# DATA REPTDAT1; SET LOAN.REPTDATE; SDESC='PUBLIC ISLAMIC BANK BERHAD'; ...
 # ============================================================================
 print("Step 1: Deriving report date (REPTDAT1)...")
-
-# ---- FOR VALIDATION: force report date to 8 August 2026 ----
-# from datetime import date
-# FIXED_DATE = date(2026, 8, 9) - timedelta(days=1)
-# class Dummy:
-#     pass
-# _reptdat1 = Dummy()
-# _reptdat1.reptdate = FIXED_DATE
-# -----------------------------------------------------------
 
 REPTDATE = date(2026, 12, 23) - timedelta(days=1) #get_batch_date(BATCH_SOURCE)
 
@@ -292,28 +273,25 @@ if not is_scheduled_run(REPTDATE):
     sys.exit(0)
 
 REPTDAY = "22"            # Z2.  (01, 16, 23, 30)
-SDESC   = "PUBLIC BANK BERHAD"
-RDATE   = REPTDATE.strftime("%d/%m/%y")    # DDMMYY8.
+SDESC   = "PUBLIC ISLAMIC BANK BERHAD"
+RDATE   = REPTDATE.strftime("%d/%m/%y")   # DDMMYY8.
 RYEAR   = REPTDATE.strftime("%Y")          # YEAR4.
-MTHNAM  = REPTDATE.strftime("%B")          # MONNAME.
-MTHEND  = f"{REPTDATE.day:02d}"            # Z2.
+MTHNAM  = REPTDATE.strftime("%B").upper()  # MONNAME.  (see flag 2)
 
 print(f"  SDESC  : {SDESC}")
 print(f"  RDATE  : {RDATE}")
 print(f"  RYEAR  : {RYEAR}")
 print(f"  MTHNAM : {MTHNAM}")
-print(f"  MTHEND : {MTHEND}")
 
 # ============================================================================
 # STEP 2: WEEK / MONTH DERIVATION  (BNMK.REPTDATE equivalent -> same batch date)
 # DATA REPTDATE; SET BNMK.REPTDATE; MM=MONTH(SXDATE);
-#   custom week buckets;
+#   custom week buckets (1-8='4', 9-15='1', 16-22='2', else='3');
 #   IF WK='4' THEN roll back one month (and one year if January).
 # ============================================================================
 print("\nStep 2: Deriving week/month bucket (REPTDATE)...")
 
 SXDATE = REPTDATE
-# SXDATE = date(2026, 8, 8)
 _day = SXDATE.day
 if 1 <= _day <= 8:
     WK = "4"
@@ -344,22 +322,19 @@ print(f"  REPTMON   : {REPTMON}")
 print(f"  REPTYEAR  : {REPTYEAR}")
 print(f"  RPDATE    : {RPDATE}")
 
-# LIBNAME BNM "SAP.PBB.D&REPTYEAR" DISP=SHR;
-# Following EIIWKAPE.py's convention, INPUT_BNM_ELW_DIR is kept static
-# rather than re-derived per REPTYEAR (see module docstring).
-
-INPUT_BNM_ELW_DIR   = BNM_ELW_PATH    # bnm_elw
+INPUT_BNM_ELW_DIR    = ELW_PATH    # bnm_elw      (also used by PIBELQ)
+INPUT_BNMB_ELW_DIR   = ELW_PATH    # bnmb_elw     (used by PIBELQ)
 
 # ============================================================================
-# STEP 3: OUTPUT FILE NAMES
-# SASLIST DSN=SAP.PBB.EIBWKAPD.TEXT (catalogued, no date suffix in local name)
+# STEP 3: OUTPUT FILE NAMES 
+# SASLIST DSN=SAP.PIBB.EIIWKAPD (catalogued, no date suffix in local name)
 # ============================================================================
-OUTPUT_FILE      = OUTPUT_DIR / f"EIBWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
-OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / f"EIBWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
+OUTPUT_FILE      = OUTPUT_DIR / f"EIIWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
+OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / f"EIIWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
 
-# PUT //SAP.PBB.EIBWKAPD.TEXT  EIBWKAPD_MTH.TXT   (if NOWK='4')
-# PUT //SAP.PBB.EIBWKAPD.TEXT  EIBWKAPD_WK&NOWK..TXT  (otherwise)
-SFTP_REMOTE_NAME = f"EIBWKAPD_MTH{REPTMON}.TXT" if NOWK == "4" else f"EIBWKAPD_WK{NOWK}.TXT"
+# PUT //SAP.PIBB.EIIWKAPD  EIIWKAPD_MTH.TXT   (if NOWK='4')
+# PUT //SAP.PIBB.EIIWKAPD  EIIWKAPD_WK&NOWK..TXT  (otherwise)
+SFTP_REMOTE_NAME = f"EIIWKAPD_MTH{REPTMON}.TXT" if NOWK == "4" else f"EIIWKAPD_WK{NOWK}.TXT"
 
 print(f"  Output file        : {OUTPUT_FILE.name}")
 print(f"  NSRS copy          : {OUTPUT_NSRS_FILE.name}")
@@ -399,165 +374,64 @@ def _title_lines(*titles: str) -> list[str]:
     for i, t in enumerate(titles):
         buf = _new_buf()
         _put(buf, 1, t)
-        # lines.append(_line(buf, "1" if i == 0 else " "))
-        lines.append(_line(buf, " "))
+        lines.append(_line(buf, "1" if i == 0 else " "))
     return lines
 
 
-def _fmt_num_fit(value, width: int, decimals: int = 2) -> str:
-    """Right-justify a number to *width*; drop the comma separator (then
-    reduce decimals) if the value would otherwise overflow the column,
-    so the '|' column border is never pushed out of place."""
-    if value is None:
-        return " " * width
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return " " * width
-    s = f"{v:,.{decimals}f}"
-    if len(s) <= width:
-        return s.rjust(width)
-    s2 = f"{v:.{decimals}f}"
-    if len(s2) <= width:
-        return s2.rjust(width)
-    for d in range(decimals - 1, -1, -1):
-        s3 = f"{v:.{d}f}"
-        if len(s3) <= width:
-            return s3.rjust(width)
-    return "*" * width   # value genuinely does not fit even at 0 decimals
-
-
-def _render_pivot_table(
+def _render_pivot_report(
     df: pl.DataFrame,
-    base_titles: list[str],
+    title_lines: list[str],
     row_col: str,
     all_label: str,
     class_col: str,
-    value_specs: list[tuple],   # (col_name, sublabel, width, decimals)
+    value_specs: list[tuple],
     rts: int,
-    row_label: str = "BNMCODE",
 ) -> list[str]:
     """
-    Fully-bordered emulation of PROC TABULATE. Rows = distinct row_col
-    values plus an ALL/grand-total row; columns = distinct class_col
-    values, each showing one or more summed value columns.
-
-    Paginates at 132 print columns, splitting a class (ELDAY) group
-    across pages when it doesn't fit -- matching SAS's own column-fill
-    behaviour -- and reprints the titles (prefixed "(Continued)") on
-    every subsequent page. label_width = rts - 2 and value columns are
-    always 16 wide, matching the original SAS TABULATE output exactly.
+    Generic emulation of PROC TABULATE: rows = distinct row_col values plus
+    an ALL/grand-total row, columns = distinct class_col values, each
+    showing one or more summed value columns (COMMA-formatted).
     """
+    # If there is no data, return nothing (no titles, no headers)
     if df.is_empty():
         return []
+    
+    lines = list(title_lines)
 
     class_vals = sorted(df[class_col].drop_nulls().unique().to_list())
+    hdr = _new_buf()
+    pos = rts + 1
+    col_starts = {}
+    for cv in class_vals:
+        for (col, label, width, dec) in value_specs:
+            col_starts[(cv, col)] = pos
+            seg = cv if len(value_specs) == 1 else f"{cv[:width - len(label) - 1]} {label}"
+            _put(hdr, pos, seg[:width].rjust(width))
+            pos += width
+    lines.append(_line(hdr))
+    lines.append(" " + "-" * (pos - 2))
+
+    grand = {}
     row_vals = sorted(df[row_col].drop_nulls().unique().to_list())
-    if not class_vals or not row_vals:
-        return []
+    for rv in row_vals:
+        buf = _new_buf()
+        _put(buf, 1, str(rv)[:rts])
+        sub = df.filter(pl.col(row_col) == rv)
+        for cv in class_vals:
+            cell = sub.filter(pl.col(class_col) == cv)
+            for (col, label, width, dec) in value_specs:
+                val = float(cell[col].sum()) if len(cell) else 0.0
+                grand[(cv, col)] = grand.get((cv, col), 0.0) + val
+                _put(buf, col_starts[(cv, col)], _fmt_comma(val, width, dec))
+        lines.append(_line(buf))
 
-    value_width = value_specs[0][2]
-    label_width = max(rts - 2, 10)
-
-    # Flatten (class, spec) pairs in column order, then fill pages with
-    # as many 16-wide columns as fit in 132 -- may split a class group.
-    flat_cols = [(cv, spec) for cv in class_vals for spec in value_specs]
-    max_area = 132 - label_width - 3
-    cols_per_page = max(1, (max_area + 1) // (value_width + 1))
-    pages = [flat_cols[i:i + cols_per_page] for i in range(0, len(flat_cols), cols_per_page)]
-
-    sums = (
-        df.group_by([row_col, class_col])
-        .agg([pl.col(c).sum().alias(c) for (c, _, _, _) in value_specs])
-    )
-    grand = (
-        df.group_by(class_col)
-        .agg([pl.col(c).sum().alias(c) for (c, _, _, _) in value_specs])
-    )
-    sum_lookup = {(r[row_col], r[class_col]): r for r in sums.iter_rows(named=True)}
-    grand_lookup = {r[class_col]: r for r in grand.iter_rows(named=True)}
-
-    def cell(row_val, cv, col_name):
-        rec = sum_lookup.get((row_val, cv))
-        return rec[col_name] if rec else 0.0
-
-    def grand_cell(cv, col_name):
-        rec = grand_lookup.get(cv)
-        return rec[col_name] if rec else 0.0
-
-    out: list[str] = []
-
-    for page_num, page_cols in enumerate(pages, start=1):
-        n = len(page_cols)
-        value_area_width = n * value_width + (n - 1)
-        total_width = label_width + value_area_width + 3
-        blank_label = " " * label_width
-
-        if page_num == 1:
-            out.extend(_title_lines(*base_titles))
-        else:
-            out.append(" ")   # blank filler line between continuation pages
-            out.extend(_title_lines("(Continued)", *base_titles))
-
-        border = " " + "-" * total_width
-        out.append(border)
-
-        # ELDAY spanning header + its dashed separator (single span, no '+')
-        out.append(f" |{blank_label}|{class_col.center(value_area_width)}|")
-        out.append(f" |{blank_label}|{'-' * value_area_width}|")
-
-        # Class (day) header row -- one centered label per contiguous run
-        class_header_parts = []
-        i = 0
-        while i < n:
-            cv = page_cols[i][0]
-            j = i
-            while j < n and page_cols[j][0] == cv:
-                j += 1
-            span_w = (j - i) * value_width + (j - i - 1)
-            class_header_parts.append(str(cv).center(span_w))
-            i = j
-        out.append(f" |{blank_label}|" + "|".join(class_header_parts) + "|")
-
-        sep_plus = "-" * label_width + "+" + "+".join("-" * value_width for _ in range(n))
-        out.append(f" |{sep_plus}|")
-
-        # Sub-column header row (KAPITI/WALKER/... or blank)
-        sub_parts = [spec[1].center(value_width) for (_, spec) in page_cols]
-        out.append(f" |{row_label.ljust(label_width)}|" + "|".join(sub_parts) + "|")
-        out.append(f" |{sep_plus}|")
-
-        # Data rows
-        for rv in row_vals:
-            vals = [
-                _fmt_num_fit(cell(rv, cv, spec[0]), value_width, spec[3])
-                for (cv, spec) in page_cols
-            ]
-            out.append(f" |{str(rv).ljust(label_width)[:label_width]}|" + "|".join(vals) + "|")
-            out.append(f" |{sep_plus}|")
-
-        # Grand total row(s)
-        label_txt = all_label.rstrip()
-        if len(label_txt) <= label_width:
-            vals = [
-                _fmt_num_fit(grand_cell(cv, spec[0]), value_width, spec[3])
-                for (cv, spec) in page_cols
-            ]
-            out.append(f" |{label_txt.ljust(label_width)}|" + "|".join(vals) + "|")
-        else:
-            words = label_txt.split()
-            first_line, second_line = " ".join(words[:-1]), words[-1]
-            blank_vals = "|".join(" " * value_width for _ in range(n))
-            out.append(f" |{first_line.ljust(label_width)[:label_width]}|{blank_vals}|")
-            vals = [
-                _fmt_num_fit(grand_cell(cv, spec[0]), value_width, spec[3])
-                for (cv, spec) in page_cols
-            ]
-            out.append(f" |{second_line.ljust(label_width)[:label_width]}|" + "|".join(vals) + "|")
-
-        out.append(border)   # bottom border, identical to top
-
-    return out
+    buf = _new_buf()
+    _put(buf, 1, all_label[:rts])
+    for cv in class_vals:
+        for (col, label, width, dec) in value_specs:
+            _put(buf, col_starts[(cv, col)], _fmt_comma(grand.get((cv, col), 0.0), width, dec))
+    lines.append(_line(buf))
+    return lines
 
 
 def _paginate_simple(lines: list[str], page_size: int, header_lines: list[str]) -> list[str]:
@@ -662,137 +536,90 @@ def _paginate_with_groups(lines: list[str], page_size: int, header_lines: list[s
 
 
 # ============================================================================
-# STEP 4: BUILD REP2 (filtered)
-# DATA REP2; SET BNMK.REP2&REPTMON&WK;
-#   IF UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB') THEN DO;
-#       IF UTREF NOT IN ('DLG','IDLG') THEN DELETE;
-#   END;
+# STEP 4: ELG.GOLD&REPTMON&NOWK  (work dataset, single seed row - not a
+# physical file, see module docstring)
+# DATA ELG.GOLD&REPTMON&NOWK; ELDAY='DAYI'; BNMCODE='4929995000000Y';
+#      AMOUNT=0.00;
 # ============================================================================
-print("\nStep 4: Building REP2 (filtered)...")
+print("\nStep 4: Building GOLD seed dataset...")
+
+gold_df = pl.DataFrame({
+    "ELDAY": ["DAYI"],
+    "BNMCODE": ["4929995000000Y"],
+    "AMOUNT": [0.00],
+})
+
+print("\nStep 5: Building REP4...")
+
+rep4_cache = convert_input(
+    INPUT_BNMK_REP4X_DIR / f"rep4x{REPTYEAR}{REPTMON}{WK}.sas7bdat", "bnmk_rep4x"
+)
+
+# con = duckdb.connect(database=":memory:")
+# rep4 = con.execute(f"""
+#     SELECT
+#         CASE WHEN BNMCODE = '3723000000000Y' THEN '3523000000000Y' ELSE BNMCODE END AS BNMCODE,
+#         CAST(UTSTY   AS VARCHAR) AS UTSTY,
+#         CAST(UTREF   AS VARCHAR) AS UTREF,
+#         CAST(ELDAY   AS VARCHAR) AS ELDAY,
+#         CAST(AMOUNT  AS DOUBLE)  AS AMOUNT,
+#         CAST(NETAMT  AS DOUBLE)  AS NETAMT,
+#         CAST(COSTDED AS DOUBLE)  AS COSTDED
+#     FROM read_parquet('{rep4_cache.as_posix()}')
+#     WHERE UTREF IN ('DLG','IDLG')
+#       AND UTSTY NOT IN ('BMN','CB1')
+# """).pl()
+# con.close()
+
+con = duckdb.connect(database=":memory:")
+rep4_raw = con.execute(f"""
+    SELECT
+        CASE WHEN BNMCODE = '3723000000000Y' THEN '3523000000000Y' ELSE BNMCODE END AS BNMCODE,
+        CAST(UTSTY   AS VARCHAR) AS UTSTY,
+        CAST(UTREF   AS VARCHAR) AS UTREF,
+        CAST(ELDAY   AS VARCHAR) AS ELDAY,
+        CAST(AMOUNT  AS DOUBLE)  AS AMOUNT
+    FROM read_parquet('{rep4_cache.as_posix()}')
+    WHERE UTREF IN ('DLG','IDLG')
+      AND UTSTY NOT IN ('BMN','CB1')
+""").pl()
+con.close()
+
+# Add missing columns that REP2_base has (NETAMT, COSTDED) with null/0.0
+rep4 = rep4_raw.with_columns([
+    pl.lit(None).cast(pl.Float64).alias("NETAMT"),   # or pl.lit(0.0)
+    pl.lit(None).cast(pl.Float64).alias("COSTDED"),
+])
+
+print(f"  REP4 rows: {len(rep4):,}")
+
+# ============================================================================
+# STEP 6: REP2  (INPUT: BNMK REP2 - see module docstring item 2)
+# DATA REP2; SET BNMK.REP2&REPTMON&WK REP4; remap codes; build BNMCODG;
+# PROC SORT BY BNMCODG omitted -- the pivot renderer groups by row_col
+# directly, so a pre-sort is unnecessary.
+# ============================================================================
+print("\nStep 6: Building REP2 (union with REP4, remap, BNMCODG)...")
 
 rep2_cache = convert_input(
     INPUT_BNMK_REP2_DIR / f"rep2{REPTMON}{WK}.sas7bdat", "bnmk_rep2"
 )
 
 con = duckdb.connect(database=":memory:")
-rep2_filtered = con.execute(f"""
+rep2_base = con.execute(f"""
     SELECT
-        TRIM(CAST(BNMCODE AS VARCHAR)) AS BNMCODE,
-        TRIM(CAST(UTSTY   AS VARCHAR)) AS UTSTY,
-        TRIM(CAST(UTREF   AS VARCHAR)) AS UTREF,
-        TRIM(CAST(ELDAY   AS VARCHAR)) AS ELDAY,
+        CAST(BNMCODE AS VARCHAR) AS BNMCODE,
+        CAST(UTSTY   AS VARCHAR) AS UTSTY,
+        CAST(UTREF   AS VARCHAR) AS UTREF,
+        CAST(ELDAY   AS VARCHAR) AS ELDAY,
         CAST(AMOUNT  AS DOUBLE)  AS AMOUNT,
         CAST(NETAMT  AS DOUBLE)  AS NETAMT,
         CAST(COSTDED AS DOUBLE)  AS COSTDED
     FROM read_parquet('{rep2_cache.as_posix()}')
-    WHERE NOT (
-        UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB')
-        AND UTREF NOT IN ('DLG','IDLG')
-    )
-""").pl()
-con.close()
-print(f"  REP2 (filtered) rows: {len(rep2_filtered):,}")
-
-# ============================================================================
-# STEP 5: BUILD REP4 (filtered)
-# DATA REP4; SET BNMK.REP4&REPTMON&WK;
-#   IF UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB') THEN DO;
-#       IF UTREF NOT IN ('DLG','IDLG') THEN DELETE;
-#   END;
-# ============================================================================
-print("\nStep 5: Building REP4 (filtered)...")
-
-rep4_cache = convert_input(
-    INPUT_BNMK_REP4_DIR / f"rep4{REPTMON}{WK}.sas7bdat", "bnmk_rep4"
-)
-
-con = duckdb.connect(database=":memory:")
-rep4_raw = con.execute(f"""
-    SELECT
-        TRIM(CAST(BNMCODE AS VARCHAR)) AS BNMCODE,
-        TRIM(CAST(UTSTY   AS VARCHAR)) AS UTSTY,
-        TRIM(CAST(UTREF   AS VARCHAR)) AS UTREF,
-        TRIM(CAST(ELDAY   AS VARCHAR)) AS ELDAY,
-        CAST(AMOUNT  AS DOUBLE)  AS AMOUNT
-    FROM read_parquet('{rep4_cache.as_posix()}')
-    WHERE NOT (
-        UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB')
-        AND UTREF NOT IN ('DLG','IDLG')
-    )
 """).pl()
 con.close()
 
-# REP4 lacks NETAMT/COSTDED  add as null so it matches REP2's schema for
-# concatenation inside PBBELQ.prtel/prteli (SET REP2 REP4).
-rep4_filtered = rep4_raw.with_columns([
-    pl.lit(None).cast(pl.Float64).alias("NETAMT"),
-    pl.lit(None).cast(pl.Float64).alias("COSTDED"),
-])
-print(f"  REP4 (filtered) rows: {len(rep4_filtered):,}")
-
-# ============================================================================
-# STEP 6: PBBELQ DAILY EL DETAIL REPORTS  (%PRTEL DAYA..DAYH, %PRTELI DAYI)
-# Called here (BEFORE REP2 is rebuilt with BNMCODG below) to mirror the
-# textual %INC PGM(PBBELQ) position in the original JCL -- see module
-# docstring "Structural note". Consumes: BNMK TBL1 / BNMK DCI / BNM ELW /
-# ELG GOLD -- all documented in PBBELQ.py's own module docstring.
-# ============================================================================
-print("\nStep 6: Rendering PBBELQ daily EL detail reports...")
-
-# Inputs owned by this program and handed to PBBELQ (%INC equivalent).
-tbl1_cache = convert_input(
-    INPUT_BNMK_TBL1_DIR / f"tbl1{REPTMON}{NOWK}.sas7bdat", "bnmk_tbl1"
-)
-dci_cache = convert_input(
-    INPUT_BNMK_DCI_DIR / f"dci{REPTMON}{NOWK}.sas7bdat", "bnmk_dci"
-)
-gold_cache = convert_input(
-    INPUT_ELG_GOLD_DIR / f"gold{REPTMON}{NOWK}.sas7bdat", "elg_gold"
-)
-# BNM ELW: also reused by Step 9 (NOWK == WK, same physical file)
-elw_wk_cache = convert_input(
-    INPUT_BNM_ELW_DIR / f"elw{REPTMON}3.sas7bdat", "bnm_elw"
-)
-
-from PBBELQ import build_elw1 as _pbbelq_build_elw1
-elw1 = _pbbelq_build_elw1(elw_wk_cache)
-
-pbbelq_lines: list[str] = []
-for day_code in ("DAYA", "DAYB", "DAYC", "DAYD", "DAYE", "DAYF", "DAYG", "DAYH"):
-    pbbelq_lines.extend(
-        prtel(
-            day_code,
-            sdesc=SDESC, rdate=RDATE,
-            rep2_df=rep2_filtered, rep4_df=rep4_filtered, elw1=elw1,
-            tbl1_pq=tbl1_cache, dci_pq=dci_cache, gold_pq=gold_cache,
-        )
-    )
-
-pbbelq_lines.extend(
-    prteli(
-        "DAYI",
-        nowk=NOWK, rdate=RDATE,
-        rep2_df=rep2_filtered, rep4_df=rep4_filtered, elw1=elw1,
-        tbl1_pq=tbl1_cache, dci_pq=dci_cache, gold_pq=gold_cache,
-    )
-)
-
-del elw1
-gc.collect()
-
-# ============================================================================
-# STEP 7: REBUILD REP2  (union with REP4, remap, BNMCODG)
-# DATA REP2; SET REP2 REP4;
-#   IF BNMCODE='3250000000000Y' THEN DO; UTSTY='REV'; UTREF='REPO ';
-#      AMOUNT=NETAMT; END;
-#   IF BNMCODE='3752000000000Y' THEN BNMCODE='3552000000000Y';
-#   BNMCODG=BNMCODE||'-'||UTSTY||' '||SUBSTR(UTREF,1,5);
-# PROC SORT BY BNMCODG omitted -- the pivot renderer groups by row_col
-# directly, so a pre-sort is unnecessary.
-# ============================================================================
-print("\nStep 7: Rebuilding REP2 (union with REP4, remap, BNMCODG)...")
-
-rep2 = pl.concat([rep2_filtered, rep4_filtered.select(rep2_filtered.columns)], how="vertical")
+rep2 = pl.concat([rep2_base, rep4.select(rep2_base.columns)], how="vertical")
 
 _is_repo = pl.col("BNMCODE") == "3250000000000Y"
 rep2 = rep2.with_columns([
@@ -812,57 +639,50 @@ rep2 = rep2.with_columns(
 print(f"  REP2 rows: {len(rep2):,}")
 
 # ============================================================================
-# STEP 8: RENTAS SECURITIES REPORT  (PROC TABULATE #1)
+# STEP 7: RENTAS SECURITIES REPORT  (PROC TABULATE #1)
 # ============================================================================
-print("\nStep 8: Rendering RENTAS securities report...")
-report1_lines = _render_pivot_table(
-    rep2,
-    base_titles=[
-        f"PUBLIC BANK BERHAD -REPORT DATE {RDATE}",
-        "SPECIFIED & NON-SPECIFIED RENTAS SECURITIES FROM TRADING BOOK",
-        f"(DAILY KAPITI STOCK REPORT) WEEK {WK} {MTHNAM} {RYEAR}",
-        ""
-    ],
+print("\nStep 7: Rendering RENTAS securities report...")
+
+title1 = _title_lines(
+    f"PUBLIC BANK BERHAD -REPORT DATE {RDATE}",
+    "SPECIFIED & NON-SPECIFIED RENTAS SECURITIES FROM TRADING BOOK",
+    f"(DAILY KAPITI STOCK REPORT) WEEK {WK} {MTHNAM} {RYEAR}",
+)
+report1_lines = _render_pivot_report(
+    rep2, title1,
     row_col="BNMCODG", all_label="TOTAL RM MARKETABLE SECURITIES",
     class_col="ELDAY", value_specs=[("AMOUNT", "", 16, 2)], rts=30,
 )
 
 # ============================================================================
-# STEP 9: VARIANCE REPORT  (INPUT: BNM ELW only  no BNMS in this
-# program's JCL; PROC SUMMARY REPOV / WALW, MERGE, TABULATE #2)
-# DATA WALW; SET BNM.ELW&REPTMON&WK;
-#   IF BNMCODE='3250001000000Y' THEN BNMCODE='3250000000000Y';
-#   OUTPUT;
-#   IF BNMCODE='3551000000000Y' THEN DO; BNMCODE='3552000000000Y'; OUTPUT; END;
+# STEP 8: VARIANCE REPORT  (INPUT: BNMS ELSCD + BNM ELW - see module
+# docstring items 3 & 4; PROC SUMMARY REPOV / WALW, MERGE, TABULATE #2)
 # ============================================================================
-print("\nStep 9: Building variance report (KAPITI vs WALKER)...")
+print("\nStep 8: Building variance report (KAPITI vs WALKER)...")
 
 repov = rep2.group_by(["BNMCODE", "ELDAY"]).agg(pl.col("AMOUNT").sum().alias("AMOUNT"))
 
-con = duckdb.connect(database=":memory:")
+elscd_cache = convert_input(
+    INPUT_BNMS_ELSCD_DIR / f"elscd{REPTMON}{WK}.sas7bdat", "bnms_elscd"
+)
 
-elw_wk_raw = con.execute(f"""
-    SELECT TRIM(CAST(BNMCODE AS VARCHAR)) BNMCODE, TRIM(CAST(ELDAY AS VARCHAR)) ELDAY,
+elw_cache = convert_input(
+    INPUT_BNM_ELW_DIR / f"elw{REPTMON}3.sas7bdat", "bnm_elw"
+)
+
+con = duckdb.connect(database=":memory:")
+walw_base = con.execute(f"""
+    SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(ELDAY AS VARCHAR) ELDAY,
            CAST(AMOUNT AS DOUBLE) AMOUNT
-    FROM read_parquet('{elw_wk_cache.as_posix()}')
+    FROM read_parquet('{elscd_cache.as_posix()}')
+    UNION ALL
+    SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(ELDAY AS VARCHAR) ELDAY,
+           CAST(AMOUNT AS DOUBLE) AMOUNT
+    FROM read_parquet('{elw_cache.as_posix()}')
 """).pl()
 con.close()
 
-# IF BNMCODE='3250001000000Y' THEN BNMCODE='3250000000000Y'; OUTPUT;
-walw_base = elw_wk_raw.with_columns(
-    pl.when(pl.col("BNMCODE") == "3250001000000Y")
-    .then(pl.lit("3250000000000Y"))
-    .otherwise(pl.col("BNMCODE"))
-    .alias("BNMCODE")
-)
-# IF BNMCODE='3551000000000Y' THEN DO; BNMCODE='3552000000000Y'; OUTPUT; END;
-# (extra row, keyed off the ORIGINAL bnmcode, in addition to the base OUTPUT above)
-walw_extra = elw_wk_raw.filter(pl.col("BNMCODE") == "3551000000000Y").with_columns(
-    pl.lit("3552000000000Y").alias("BNMCODE")
-)
-walw_raw = pl.concat([walw_base, walw_extra], how="vertical")
-
-walw = walw_raw.group_by(["BNMCODE", "ELDAY"]).agg(pl.col("AMOUNT").sum().alias("WALWAMT"))
+walw = walw_base.group_by(["BNMCODE", "ELDAY"]).agg(pl.col("AMOUNT").sum().alias("WALWAMT"))
 
 # MERGE REPOV(IN=A) WALW(IN=B); BY BNMCODE ELDAY; IF A;  -> left join, keep REPOV
 variance_df = repov.join(walw, on=["BNMCODE", "ELDAY"], how="left").with_columns(
@@ -871,8 +691,9 @@ variance_df = repov.join(walw, on=["BNMCODE", "ELDAY"], how="left").with_columns
     (pl.col("AMOUNT") - pl.col("WALWAMT")).alias("VARIANC")
 )
 
-report2_lines = _render_pivot_table(
-    variance_df, ["VARIANCE BETWEEN KAPITI AND WALKER", ""],
+title2 = _title_lines("VARIANCE BETWEEN KAPITI AND WALKER")
+report2_lines = _render_pivot_report(
+    variance_df, title2,
     row_col="BNMCODE", all_label="TOTAL ",
     class_col="ELDAY",
     value_specs=[
@@ -884,22 +705,20 @@ report2_lines = _render_pivot_table(
 )
 
 # ============================================================================
-# STEP 10: REV REPO AT PURCHASE PROCEEDS REPORT  (REP0, TABULATE #3)
-# DATA REP2; SET BNMK.REP2&REPTMON&WK; IF UTSTY IN (...) THEN DO
-#     IF UTREF NOT IN (...) THEN DELETE; END;
-# DATA REP0; SET REP2; IF BNMCODE='3250000000000Y'; BNMCODG=...
-# The re-read of BNMK.REP2&REPTMON&WK with the identical filter reproduces
-# the same rows already held in rep2_filtered, so it is reused directly
-# rather than re-querying the source file.
+# STEP 9: REV REPO AT PURCHASE PROCEEDS REPORT  (REP0, TABULATE #3)
+# DATA REP0; SET BNMK.REP2&REPTMON&WK;  -- raw physical REP2 (same input
+# as Step 6 item 2), read directly rather than from the reworked work.REP2,
+# since SAS re-reads the physical dataset here instead of reusing work.REP2.
 # ============================================================================
-print("\nStep 10: Building Rev Repo report...")
+print("\nStep 9: Building Rev Repo report...")
 
-rep0 = rep2_filtered.filter(pl.col("BNMCODE") == "3250000000000Y").with_columns(
+rep0 = rep2_base.filter(pl.col("BNMCODE") == "3250000000000Y").with_columns(
     (pl.col("BNMCODE") + "-" + pl.col("UTSTY") + " " + pl.col("UTREF").str.slice(0, 5)).alias("BNMCODG")
 )
 
-report3_lines = _render_pivot_table(
-    rep0, ["REV REPO AT PURCHASE PROCEEDS"],
+title3 = _title_lines("REV REPO AT PURCHASE PROCEEDS")
+report3_lines = _render_pivot_report(
+    rep0, title3,
     row_col="BNMCODG", all_label="TOTAL ",
     class_col="ELDAY",
     value_specs=[
@@ -910,8 +729,49 @@ report3_lines = _render_pivot_table(
     rts=30,
 )
 
+del rep2_base, repov, walw_base, walw
+gc.collect()
 
-del repov, elw_wk_raw, walw_base, walw_extra, walw_raw, walw
+# ============================================================================
+# STEP 10: PIBELQ DAILY EL DETAIL REPORTS  (%PRTEL DAYA..DAYH, %PRTELI DAYI)
+# Consumes: BNMK REP2 / BNMK TBL1 / BNM ELW / BNMB ELW - all documented
+# in PIBELQ.py's own module docstring, kept as separate physical inputs.
+# ============================================================================
+print("\nStep 10: Rendering PIBELQ daily EL detail reports...")
+
+# Inputs owned by this program and handed to PIBELQ (%INC equivalent).
+# BNMK REP2 and BNM ELW are the same physical files as Steps 6 and 8
+# (NOWK == WK), so their temporary parquet files are reused.
+tbl1_cache = convert_input(
+    INPUT_BNMK_TBL1_DIR / f"tbl1{REPTMON}{NOWK}.sas7bdat", "bnmk_tbl1"
+)
+bnmb_elw_cache = convert_input(
+    INPUT_BNMB_ELW_DIR / f"elw{REPTMON}3.sas7bdat", "bnmb_elw"
+)
+
+elw1 = build_elw1(SDESC, bnm_elw_pq=elw_cache, bnmb_elw_pq=bnmb_elw_cache)
+
+pibelq_lines: list[str] = []
+for day_code in ("DAYA", "DAYB", "DAYC", "DAYD", "DAYE", "DAYF", "DAYG", "DAYH"):
+    pibelq_lines.extend(
+        prtel(
+            day_code,
+            sdesc=SDESC, rdate=RDATE,
+            gold_df=gold_df, rep4_df=rep4, elw1=elw1,
+            rep2_pq=rep2_cache, tbl1_pq=tbl1_cache,
+        )
+    )
+
+pibelq_lines.extend(
+    prteli(
+        "DAYI",
+        nowk=NOWK, rdate=RDATE,
+        gold_df=gold_df, rep4_df=rep4, elw1=elw1,
+        rep2_pq=rep2_cache, tbl1_pq=tbl1_cache,
+    )
+)
+
+del elw1, gold_df, rep4, rep2, rep0, variance_df
 gc.collect()
 
 # ============================================================================
@@ -953,38 +813,41 @@ def paginate_block(block: list[str], page_size: int, with_groups: bool = False) 
         return _paginate_simple(block, page_size, header)
 
 # Paginate pivot reports (no groups)
-paginated_reports = report1_lines + report2_lines + report3_lines
+paginated_reports = []
+for report_lines in [report1_lines, report2_lines, report3_lines]:
+    if report_lines:
+        paginated_reports.extend(paginate_block(report_lines, PAGE_SIZE, with_groups=False))
 
-# Split pbbelq_lines into day blocks, including the bank name
+# Split pibelq_lines into day blocks, including the bank name
 detail_positions = [
-    idx for idx, line in enumerate(pbbelq_lines)
+    idx for idx, line in enumerate(pibelq_lines)
     if "DETAIL TOTAL ELIGIBLE LIABILITIES ITEMS FOR : DAY" in line
 ]
 
 day_blocks = []
 for k, pos in enumerate(detail_positions):
     block_start = pos
-    if pos > 0 and pbbelq_lines[pos - 1].strip().startswith("PUBLIC BANK BERHAD"):
+    if pos > 0 and pibelq_lines[pos - 1].strip().startswith("PUBLIC ISLAMIC BANK BERHAD"):
         block_start = pos - 1
 
     if k + 1 < len(detail_positions):
         next_pos = detail_positions[k + 1]
-        if next_pos > 0 and pbbelq_lines[next_pos - 1].strip().startswith("PUBLIC BANK BERHAD"):
+        if next_pos > 0 and pibelq_lines[next_pos - 1].strip().startswith("PUBLIC ISLAMIC BANK BERHAD"):
             block_end = next_pos - 1
         else:
             block_end = next_pos
     else:
-        block_end = len(pbbelq_lines)
+        block_end = len(pibelq_lines)
 
-    day_blocks.append(pbbelq_lines[block_start:block_end])
+    day_blocks.append(pibelq_lines[block_start:block_end])
 
 # Paginate each day block with group reprinting
-paginated_pbbelq = []
+paginated_pibelq = []
 for block in day_blocks:
-    paginated_pbbelq.extend(paginate_block(block, PAGE_SIZE, with_groups=True))
+    paginated_pibelq.extend(paginate_block(block, PAGE_SIZE, with_groups=True))
 
-# Combine all reports: EL details first, then RENTAS, then Variance
-all_lines = paginated_pbbelq + paginated_reports
+# Combine all reports
+all_lines = paginated_reports + paginated_pibelq
 
 # Write output
 with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
@@ -1006,23 +869,17 @@ print(f"  NSRS copy written : {OUTPUT_NSRS_FILE}")
 
 # ============================================================================
 # STEP 13: SFTP THE REPORT TO THE DATA REPORT REPOSITORY (DRR)
-# RUNSFTP step -- cd "FD-BNM REPORTING/PBB/BNM RPTG"; PUT EIBWKAPD -> remote name
+# RUNSFTP step -- cd "FD-BNM REPORTING/PIBB/BNM RPTG"; PUT EIIWKAPD -> remote name
 # ============================================================================
-print("\nStep 13: SFTP dispatch...")
+print("\nStep 13: Transferring output via SFTP...")
 
-if not SFTP_ENABLED:
-    print("  SFTP is DISABLED (SFTP_ENABLED = False). Skipping upload.")
-    print(f"  (Would have uploaded: {OUTPUT_FILE} -> {SFTP_REMOTE_DIR}/{SFTP_REMOTE_NAME})")
-else:
-    sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
-    print(f"  Host        : {SFTP_HOST_DESC}")
-    print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
-    print(f"  Remote name : {SFTP_REMOTE_NAME}")
+sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
 
-del rep2, rep2_filtered, rep4_filtered, rep0, variance_df, pbbelq_lines
-gc.collect()
+print(f"  Host        : {SFTP_HOST_DESC}")
+print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
+print(f"  Remote name : {SFTP_REMOTE_NAME}")
 
 # Remove temporary parquet files
 _TMP.cleanup()
 
-print("\nEIBWKAPE complete.")
+print("\nEIIWKAPE complete.")
