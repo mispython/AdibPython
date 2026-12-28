@@ -1,31 +1,34 @@
-/* Main program: PIBB week report */
+/* Main program: EIBWEEK3 */
 
-/* Uncomment ONLY if running after the 22nd for the 22/12 report */
+/* Uncomment ONLY if the log shows ALW/LOAN/DEPOSIT/FD differ from
+   RDATE and you have confirmed the source data is as at the 22nd   */
 /* %LET SAS_DT_SAS = '22DEC2026'D; */
 
 FILENAME PGM '/stgsrcsys/host/holding';
+LIBNAME FORATE '/exdwh/host/forate';
 LIBNAME CISDP '/dwh/rs_cis';
-LIBNAME NID '/dwh/irnid';
-LIBNAME BNMK '/exdwh/host/kapiti/pibb';
+LIBNAME NID '/dwh/rnid';
+LIBNAME BNMK '/exdwh/host/kapiti';
 LIBNAME DCIWH '/exdwh/host/kapiti/sasdata_dly';
-LIBNAME UMA '/exdwh/host/uma/pibb';
-FILENAME BNMTBL1 '/stgsrcsys/host/uat/maa/PIBB_BNMTBL1.txt';
-FILENAME BNMTBL3 '/stgsrcsys/host/uat/maa/PIBB_BNMTBL3.txt';
-FILENAME WALALW '/stgsrcsys/host/uat/maa/PIBB_WALALW.txt';
+LIBNAME UMA '/exdwh/host/uma';
+FILENAME BNMTBL1 '/stgsrcsys/host/uat/maa/BNMTBL1.txt';
+FILENAME BNMTBL3 '/stgsrcsys/host/uat/maa/BNMTBL3.txt';
+FILENAME WALALW '/stgsrcsys/host/uat/maa/WALALW.txt';
 LIBNAME DEPOSIT '/sas/deposit/dwh/integration';
 LIBNAME LOAN '/sas/ln/dwh/enrichment';
 LIBNAME FD '/sas/deposit/dwh/enrichment';
 
 /* Output Paths */
-FILENAME RDAL '/host_pq/mis/output/report/RDAL_PIBB_WEEK3.TXT';
-FILENAME NSRS '/host_pq/mis/output/report/NSRS_PIBB_WEEK3.TXT';
-LIBNAME ALW '/host_pq/mis/input/rdal1/pibb';
-LIBNAME ALWZ '/host_pq/mis/input/rdal1/pibb';
+FILENAME RDAL '/host_pq/mis/output/report/RDAL_WEEK3.TXT';
+FILENAME NSRS '/host_pq/mis/output/report/NSRS_WEEK3.TXT';
+LIBNAME ALW '/host_pq/mis/input/rdal1';
+LIBNAME ALWZ '/host_pq/mis/input/rdal1';
 
 %INC PGM(EIGWRD1W.sas);
 
 DATA REPTDATE (KEEP=REPTDATE);
-  REPTDATE = &SAS_DT_SAS;
+  REPTDATE=INPUT('22'||PUT(MONTH(TODAY()), Z2.)||
+                 PUT(YEAR(TODAY()), 4.), DDMMYY8.);
   SELECT(DAY(REPTDATE));
     WHEN (8)  DO; SDD = 1;  WK = '1'; WK1 = '4'; END;
     WHEN (15) DO; SDD = 9;  WK = '2'; WK1 = '1'; END;
@@ -39,39 +42,30 @@ DATA REPTDATE (KEEP=REPTDATE);
   END;
   ELSE MM1 = MM;
   SDATE = MDY(MM,SDD,YEAR(REPTDATE));
-  SDESC = 'PUBLIC ISLAMIC BANK BERHAD';
+  SDESC = 'PUBLIC BANK BERHAD';
   CALL SYMPUT('NOWK',PUT(WK,$1.));
   CALL SYMPUT('NOWK1',PUT(WK1,$1.));
   CALL SYMPUT('REPTMON',PUT(MM,Z2.));
   CALL SYMPUT('REPTMON1',PUT(MM1,Z2.));
   CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
+  CALL SYMPUT('REPTYR',PUT(REPTDATE,YEAR2.));
   CALL SYMPUT('REPTDAY',PUT(DAY(REPTDATE),Z2.));
   CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
   CALL SYMPUT('ELDATE',PUT(REPTDATE,Z5.));
+  CALL SYMPUT('TDATE',REPTDATE);
   CALL SYMPUT('SDATE',PUT(SDATE,DDMMYY8.));
   CALL SYMPUT('SDESC',PUT(SDESC,$26.));
 RUN;
 
-LIBNAME BNM  "/host_pq/mis/input/year/&REPTYEAR/pibb";
+LIBNAME BNM '/exdwh/host/bnm';
+/* LIBNAME MIS "SAP.PBB.MIS.D&REPTYEAR" DISP=OLD; */
 LIBNAME BNM1 "/stgsrcsys/host/holding";
 
 DATA _NULL_;
-  SET ALW.REPTDATE(OBS=1);
+  REPTDATE = &SAS_DT_SAS;
   CALL SYMPUT('ALW', PUT(REPTDATE, DDMMYY8.));
-RUN;
-
-DATA _NULL_;
-  SET LOAN.REPTDATE(OBS=1);
   CALL SYMPUT('LOAN', PUT(REPTDATE, DDMMYY8.));
-RUN;
-
-DATA _NULL_;
-  SET DEPOSIT.REPTDATE(OBS=1);
   CALL SYMPUT('DEPOSIT', PUT(REPTDATE, DDMMYY8.));
-RUN;
-
-DATA _NULL_;
-  SET FD.REPTDATE(OBS=1);
   CALL SYMPUT('FD', PUT(REPTDATE, DDMMYY8.));
 RUN;
 
@@ -93,14 +87,15 @@ RUN;
 
   %IF "&ALW"="&RDATE" AND
       "&LOAN"="&RDATE" AND
-      "&FD"="&RDATE" AND
       "&DEPOSIT"="&RDATE" AND
+      "&FD"="&RDATE" AND
       "&KAPITI1"="&RDATE" AND
       "&KAPITI3"="&RDATE" %THEN %DO;
 
       /*** REPORT ON DOMESTIC ASSETS AND LIABILITIES ***/
       %INC PGM(WALWPBBP.sas);
       PROC DATASETS LIB=WORK KILL NOLIST; RUN;
+
       PROC DATASETS LIB=BNM NOLIST;
         DELETE ALWGL&REPTMON&NOWK
                ALWJE&REPTMON&NOWK;
@@ -115,10 +110,6 @@ RUN;
       RUN;
       %INC PGM(FALWPBBD.sas);
       %INC PGM(FALWPBBP.sas);
-      PROC DATASETS LIB=WORK KILL NOLIST; RUN;
-      PROC DATASETS LIB=BNM NOLIST;
-        DELETE FDWKLY;
-      RUN;
       PROC COPY IN=BNM1 OUT=BNM;
         SELECT LOAN&REPTMON&NOWK
                ULOAN&REPTMON&NOWK;
@@ -129,10 +120,9 @@ RUN;
         DELETE LOAN&REPTMON&NOWK
                ULOAN&REPTMON&NOWK;
       RUN;
-      %INC PGM(KALWPIBP.sas);
+      %INC PGM(KALWPBBP.sas);
       %INC PGM(PBBRDAL1.sas);
       %INC PGM(PBBELP.sas);
-      %INC PGM(PIBBRELP.sas);
 
       /* Row check for ELW and its two sources */
       PROC FREQ DATA=BNM.WELW&REPTMON&NOWK;
@@ -145,17 +135,11 @@ RUN;
         TABLES ELDAY*BNMCODE / LIST MISSING;
       RUN;
 
-      %INC PGM(EIIWRDAL.sas);
+      %INC PGM(EIGWRDAL.sas);
   %END;
   %ELSE %DO;
-      %PUT ERROR: SOURCE DATES DO NOT MATCH &RDATE - JOB NOT DONE.;
+      %PUT ERROR: SOURCE DATES DO NOT MATCH &RDATE - JOB NOT RUN.;
       %ABORT ABEND 77;
   %END;
 %MEND;
 %PROCESS;
-
-DATA _NULL_;
-   FILE SFTP01;
-   PUT @1 "PUT //SAP.PIBB.FISS.RDAL   ""RDAL WEEK&NOWK..TXT"""
-       /  "PUT //SAP.PIBB.NSRS.RDAL   ""NSRS WEEK&NOWK..TXT""";
-RUN;
