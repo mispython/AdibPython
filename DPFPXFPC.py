@@ -721,7 +721,7 @@ rep4_raw = con.execute(f"""
 """).pl()
 con.close()
 
-# REP4 lacks NETAMT/COSTDED — add as null so it matches REP2's schema for
+# REP4 lacks NETAMT/COSTDED  add as null so it matches REP2's schema for
 # concatenation inside PBBELQ.prtel/prteli (SET REP2 REP4).
 rep4_filtered = rep4_raw.with_columns([
     pl.lit(None).cast(pl.Float64).alias("NETAMT"),
@@ -827,7 +827,7 @@ report1_lines = _render_pivot_table(
 )
 
 # ============================================================================
-# STEP 9: VARIANCE REPORT  (INPUT: BNM ELW only — no BNMS in this
+# STEP 9: VARIANCE REPORT  (INPUT: BNM ELW only  no BNMS in this
 # program's JCL; PROC SUMMARY REPOV / WALW, MERGE, TABULATE #2)
 # DATA WALW; SET BNM.ELW&REPTMON&WK;
 #   IF BNMCODE='3250001000000Y' THEN BNMCODE='3250000000000Y';
