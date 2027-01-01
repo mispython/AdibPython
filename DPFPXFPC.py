@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 EIIMLCRM - BNM LCR (Liquidity Coverage Ratio) Reporting for Islamic Banking
 Consolidates Islamic deposits & treasury positions for BNM LCR reporting.
@@ -6,7 +7,7 @@ Outputs: LCR reports by currency with customer categorization (08/19/29/39/49/59
 Python conversion of SAS EIIMLCRM program
 - Uses pyreadstat to read .sas7bdat files
 - Uses PBBELF.py and PBLCRFMT.py for format definitions
-- Reports calculated from datetime.now() - timedelta(days=1)
+- Reports calculated from datetime.now() - timedelta(days=14)
 - Outputs tab-delimited text files
 """
 
@@ -427,16 +428,31 @@ def process_banking(rep_date):
     # Sort by ACCTNO for merging
     allmni = allmni.sort_values('ACCTNO')
     
-    # Read CIS info: SET CISDP.DEPOSIT CISCA.DEPOSIT; WHERE SECCUST='901';
+    # -------------------------------------------------------------------------
+    # CIS INFO - FIXED NAMING PER COMMENTS
+    # SAS: SET CISDP.DEPOSIT CISCA.DEPOSIT; WHERE SECCUST='901';
+    # cisdp: cisr1fd{mm}{nowk}{yy}.sas7bdat + cisr1sa{mm}{nowk}{yy}.sas7bdat
+    # cisca: cisr1ca{mm}{nowk}{yy}.sas7bdat
+    # -------------------------------------------------------------------------
     cis_dfs = []
-    for path_key in ['CISDP', 'CISCA']:
-        cis_file = f"{PATHS[path_key]}deposit.sas7bdat"
-        if os.path.exists(cis_file):
-            cis = read_sas7bdat(cis_file)
-            if not cis.empty:
-                keep_cols = ['ACCTNO', 'CUSTNO', 'SECCUST', 'NEWIC', 'OLDIC', 'CUSTNAME', 'BUSSREG']
-                available = [c for c in keep_cols if c in cis.columns]
-                cis_dfs.append(cis[available])
+    
+    # CIS deposit datasets: cisr1fd{mm}{nowk}{yy} + cisr1sa{mm}{nowk}{yy}
+    cisinfo_dp_fd = read_sas7bdat(
+        f"{PATHS['CISDP']}cisr1fd{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+    )
+    cisinfo_dp_sa = read_sas7bdat(
+        f"{PATHS['CISDP']}cisr1sa{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+    )
+    # CIS current account dataset: cisr1ca{mm}{nowk}{yy}
+    cisinfo_ca = read_sas7bdat(
+        f"{PATHS['CISCA']}cisr1ca{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+    )
+    
+    for cis in [cisinfo_dp_fd, cisinfo_dp_sa, cisinfo_ca]:
+        if not cis.empty:
+            keep_cols = ['ACCTNO', 'CUSTNO', 'SECCUST', 'NEWIC', 'OLDIC', 'CUSTNAME', 'BUSSREG']
+            available = [c for c in keep_cols if c in cis.columns]
+            cis_dfs.append(cis[available])
     
     cisinfo = pd.DataFrame()
     if cis_dfs:
