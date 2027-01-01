@@ -1,659 +1,482 @@
-"""
-EIMIR104 SAS to Python conversion
-Processes NPL (Non-Performing Loan) reports with 17-bucket structure
-Combines EIMIR103 NPL logic with EIMIR102 17-bucket format
-Output: Text file matching CCDTXT2 format, appended to shared CCDTXT2.txt
-"""
-
+import polars as pl
+import pyreadstat
 from pathlib import Path
 from datetime import datetime, timedelta
-import pyreadstat
-import polars as pl
-from typing import Dict, List
-import numpy as np
 
-# Setup paths
-BASE_PATH = Path(".")
-LOANTEMP_PATH = BASE_PATH / "/dwh/dwh_m/tempsource"
-LKP_PATH = BASE_PATH / "/sasdata/rawdata/lookup"
-OUTPUT_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR/EIMIR104"
-CCDTXT2_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR"
-OUTPUT_PATH.mkdir(parents=True, exist_ok=True)
-CCDTXT2_PATH.mkdir(parents=True, exist_ok=True)
+def eimhptop():
+    """Conventional bank version of EIMHPTOP - using SAS datasets directly"""
+    base = Path.cwd()
+    loan_path = Path("/dwh/dwh_m/tempsource/ln")
+    cis_path = Path("/dwh/rs_cis")
 
-# ============================================================================
-# 1. REPTDATE Processing (using datetime - 1 day)
-# ============================================================================
+    output_path = Path("/host_pq/mis/output/report/EIMHPTOP/HPCOLD.txt")
+    print(f"Output will be saved to: {output_path}")
 
-def process_repdate() -> Dict[str, str]:
-    """Process REPTDATE using current date minus 1 day"""
-    repdate = datetime.now() - timedelta(days=1)
-    
-    return {
-        'RDATE': repdate.strftime("%d%m%y"),  # DDMMYY8.
-        'REPTYEAR': str(repdate.year),        # YEAR4.
-        'REPTMON': f"{repdate.month:02d}",    # Z2.
-        'REPTDAY': f"{repdate.day:02d}",      # Z2.
-        'REPTDATE': repdate.strftime("%d/%m/%Y"),  # DD/MM/YYYY for display
-        'REPTDATE_DISPLAY': repdate.strftime("%d/%m/%Y")  # For header
-    }
+    # Hardcode REPTDATE (current date - 1 day)
+    reptdate = datetime.now().date() - timedelta(days=1)
+    reptday = reptdate.day
 
-# ============================================================================
-# 2. Load and Process Data
-# ============================================================================
-
-def load_branch_data() -> pl.DataFrame:
-    """Load branch header data from LKP_BRANCH flatfile"""
-    branch_path = LKP_PATH / "LKP_BRANCH"
-    
-    if not branch_path.exists():
-        print(f"   Warning: LKP_BRANCH not found at {branch_path}")
-        return pl.DataFrame(schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8})
-    
-    # Read fixed-width flatfile
-    # Format: BRANCH (first 3 chars), BRHCODE (next 3 chars)
-    branches = []
-    with open(branch_path, 'r') as f:
-        for line in f:
-            if len(line.strip()) >= 6:
-                branch_code = line[0:3].strip()
-                brhcode = line[3:6].strip()
-                if branch_code and brhcode:
-                    try:
-                        branches.append({
-                            "BRANCH": int(branch_code),
-                            "BRHCODE": brhcode
-                        })
-                    except ValueError:
-                        continue
-    
-    df = pl.DataFrame(branches) if branches else pl.DataFrame(
-        schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8}
-    )
-    print(f"   Loaded {len(df)} branch records")
-    return df
-
-def load_loan_data() -> pl.DataFrame:
-    """Load loan data from SAS .sas7bdat file using pyreadstat"""
-    loan_path = LOANTEMP_PATH / "loantemp_iccd2.sas7bdat"
-    
-    if not loan_path.exists():
-        raise FileNotFoundError(f"Could not find loantemp_iccd2.sas7bdat at {loan_path}")
-    
-    df_pd, meta = pyreadstat.read_sas7bdat(loan_path)
-    df = pl.from_pandas(df_pd)
-    print(f"   Loaded {len(df)} loan records")
-    print(f"   Columns: {df.columns[:10]}...")
-    
-    # Ensure BRANCH is float64 for consistency
-    if "BRANCH" in df.columns:
-        df = df.with_columns(pl.col("BRANCH").cast(pl.Float64))
-    
-    return df
-
-def extract_census9(census_value: float) -> str:
-    """Extract 7th character from formatted census (8.2 format)"""
-    if census_value is None or np.isnan(census_value):
-        return ' '
-    formatted = f"{census_value:8.2f}"  # 8.2 format with spaces
-    return formatted[6] if len(formatted) >= 7 else ' '
-
-def categorize_npl_loans_17bucket(loan_df: pl.DataFrame, hpd_list: List[str]) -> pl.DataFrame:
-    """Categorize NPL loans for 17-bucket report (uses ARREAR instead of ARREAR2)"""
-    
-    # Filter: BALANCE > 0 AND BORSTAT != 'Z'
-    filtered_df = loan_df.filter(
-        (pl.col("BALANCE") > 0) & (pl.col("BORSTAT") != "Z")
-    )
-    
-    # Add CENSUS9 column
-    filtered_df = filtered_df.with_columns(
-        pl.col("CENSUS").map_elements(extract_census9, return_dtype=pl.Utf8).alias("CENSUS9")
-    )
-    
-    # Main filter: ARREAR > 3 OR BORSTAT in R/I/F OR CENSUS9 = '9' OR USER5 = 'N'
-    npl_candidates = filtered_df.filter(
-        (pl.col("ARREAR") > 3) |
-        (pl.col("BORSTAT").is_in(["R", "I", "F"])) |
-        (pl.col("CENSUS9") == "9") |
-        (pl.col("USER5") == "N")
-    )
-    
-    categorized_rows = []
-    
-    # Helper function for NPL categories (same as EIMIR103)
-    def create_npl_category(df_condition, cat, type_name, product_list):
-        # Additional filter: BORSTAT in R/I/F OR ARREAR > 3 OR USER5 = 'N'
-        final_condition = df_condition & (
-            pl.col("BORSTAT").is_in(["R", "I", "F"]) |
-            (pl.col("ARREAR") > 3) |
-            (pl.col("USER5") == "N")
-        )
-        
-        cat_df = npl_candidates.filter(final_condition)
-        if len(cat_df) > 0:
-            return cat_df.with_columns([
-                pl.lit(cat).alias("CAT"),
-                pl.lit(type_name).alias("TYPE")
-            ])
-        return None
-    
-    # Category A: (HPD-C)
-    cat_a = create_npl_category(
-        pl.col("PRODUCT").is_in([380, 381, 700, 705, 720, 725]),
-        "A", "(HPD-C)", [380, 381, 700, 705, 720, 725]
-    )
-    if cat_a is not None:
-        categorized_rows.append(cat_a)
-    
-    # Category B: (HP 380/381)
-    cat_b = create_npl_category(
-        pl.col("PRODUCT").is_in([380, 381]),
-        "B", "(HP 380/381)", [380, 381]
-    )
-    if cat_b is not None:
-        categorized_rows.append(cat_b)
-    
-    # Category C: (AITAB)
-    cat_c = create_npl_category(
-        pl.col("PRODUCT").is_in([103, 104, 107, 108, 128, 130, 131, 132]),
-        "C", "(AITAB)", [103, 104, 107, 108, 128, 130, 131, 132]
-    )
-    if cat_c is not None:
-        categorized_rows.append(cat_c)
-    
-    # Category D: (-HPD-)
-    hpd_numbers = [int(x.strip("'")) for x in hpd_list]
-    cat_d = create_npl_category(
-        pl.col("PRODUCT").is_in(hpd_numbers),
-        "D", "(-HPD-)", hpd_numbers
-    )
-    if cat_d is not None:
-        categorized_rows.append(cat_d)
-    
-    # Combine all categories
-    if categorized_rows:
-        return pl.concat(categorized_rows, how="vertical").sort(["BRANCH"])
+    # SAS SELECT logic for weeks
+    if reptday == 8:
+        wk, wk1 = '1', '4'
+    elif reptday == 15:
+        wk, wk1 = '2', '1'
+    elif reptday == 22:
+        wk, wk1 = '3', '2'
     else:
-        return pl.DataFrame(schema=filtered_df.schema)
+        wk, wk1 = '4', '3'
 
-# ============================================================================
-# 3. Generate Text Report in CCDTXT2 Format
-# ============================================================================
-
-def generate_ccdtxt2_report(npl_df: pl.DataFrame, branch_df: pl.DataFrame, 
-                            category_type: str, report_date: str, 
-                            prog_id: str, output_file: Path):
-    """Generate report in CCDTXT2 format with 17-bucket structure"""
-    
-    # Merge with branch data (left join so unmatched branches still appear)
-    if branch_df.height > 0:
-        merged_df = npl_df.join(branch_df, on="BRANCH", how="left")
+    mm = reptdate.month
+    if wk == '1':
+        mm1 = mm - 1 if mm > 1 else 12
     else:
-        merged_df = npl_df.with_columns(pl.lit("").alias("BRHCODE"))
-    
-    # Group by BRANCH and ARREAR bucket
-    bucket_data = merged_df.group_by(["BRANCH", "BRHCODE", "ARREAR"]).agg([
-        pl.len().alias("NOACC"),
-        pl.sum("BALANCE").alias("BALANCE")
-    ]).sort(["BRANCH", "ARREAR"])
-    
-    # Create branch-level summary with 17 buckets
-    branch_summaries = []
-    for branch in sorted(merged_df["BRANCH"].unique()):
-        branch_info = merged_df.filter(pl.col("BRANCH") == branch)
-        brhcode_series = branch_info["BRHCODE"].drop_nulls()
-        brhcode = brhcode_series.first() if len(brhcode_series) > 0 else str(branch)
-        
-        # Initialize buckets 1-17
-        buckets = {i: {"count": 0, "amount": 0.0} for i in range(1, 18)}
-        
-        # Fill bucket data
-        for row in bucket_data.filter(pl.col("BRANCH") == branch).iter_rows(named=True):
-            bucket = int(row["ARREAR"])
-            if 1 <= bucket <= 17:
-                buckets[bucket]["count"] = row["NOACC"]
-                buckets[bucket]["amount"] = row["BALANCE"] or 0.0
-        
-        # Calculate subtotals
-        sub_ge3_count = sum(buckets[i]["count"] for i in range(4, 18))  # >= 3 months
-        sub_ge3_amount = sum(buckets[i]["amount"] for i in range(4, 18))
-        sub_ge6_count = sum(buckets[i]["count"] for i in range(7, 18))  # >= 6 months  
-        sub_ge6_amount = sum(buckets[i]["amount"] for i in range(7, 18))
-        total_count = sum(buckets[i]["count"] for i in range(1, 18))
-        total_amount = sum(buckets[i]["amount"] for i in range(1, 18))
-        
-        branch_summaries.append({
-            "BRANCH": branch,
-            "BRHCODE": brhcode,
-            "buckets": buckets,
-            "sub_ge3_count": sub_ge3_count,
-            "sub_ge3_amount": sub_ge3_amount,
-            "sub_ge6_count": sub_ge6_count,
-            "sub_ge6_amount": sub_ge6_amount,
-            "total_count": total_count,
-            "total_amount": total_amount
-        })
-    
-    # Generate text output - append to existing CCDTXT2 file
-    with open(output_file, 'a') as f:
-        # Separator identifying this as EIMIR104 output
-        f.write("\n" + "=" * 80 + "\n")
-        f.write(f"Report Type: {prog_id}\n")
-        f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write("=" * 80 + "\n")
-        
-        # Header page
-        _write_report_header(f, prog_id, category_type, report_date)
-        
-        # Detail lines
-        for branch_sum in branch_summaries:
-            _write_branch_detail(f, branch_sum)
-        
-        # Grand totals
-        _write_grand_totals(f, branch_summaries)
-        
-        f.write("\n" + "=" * 80 + "\n")
-        f.write("\f")  # Form feed for new page
+        mm1 = mm
 
-def _write_report_header(f, prog_id: str, category_type: str, report_date: str):
-    """Write CCDTXT2 format header"""
-    # Line 1: Program ID and title
-    title_line = f"1PROGRAM-ID : {prog_id:<20} P U B L I C   I S L A M I C   B A N K   B E R H A D"
-    f.write(f"{title_line:<120}PAGE NO.: 1\n")
-    
-    # Line 2: Report title and date
-    report_title = f"OUTSTANDING LOANS IN ARREARS ({category_type})"
-    date_part = report_date
-    padding = max(0, 60 - len(report_title))
-    f.write(f"{' ' * padding}{report_title}{' ' * 10}{date_part}\n")
-    
-    # Line 3: Bucket headers - Line 1
-    header_line1 = ("0BRH    NO          < 1 MTH      NO     1 TO < 2 MTH      NO     2 TO < 3 MTH       "
-                    "NO      3 TO < 4 MTH       NO      4 TO < 5 MTH")
-    f.write(f"{header_line1}\n")
-    
-    # Line 4: Bucket headers - Line 2
-    header_line2 = ("        NO     5 TO < 6 MTH      NO     6 TO < 7 MTH      NO     7 TO < 8 MTH       "
-                    "NO      8 TO < 9 MTH       NO     9 TO < 12 MTH")
-    f.write(f"{header_line2}\n")
-    
-    # Line 5: Bucket headers - Line 3
-    header_line3 = ("        NO   12 TO < 18 MTH      NO   18 TO < 24 MTH      NO   24 TO < 36 MTH       "
-                    "NO          > 36 MTH       NO   SUBTOTAL >=3MTH")
-    f.write(f"{header_line3}\n")
-    
-    # Line 6: Bucket headers - Line 4
-    header_line4 = ("                                                                                    "
-                    "NO   SUBTOTAL >=6MTH       NO             TOTAL")
-    f.write(f"{header_line4}\n")
-    
-    # Line 7: Separator
-    f.write(" " + "-" * 98 + "\n")
+    reptmon = f"{mm:02d}"
+    reptmon1 = f"{mm1:02d}"
+    reptyear = reptdate.strftime("%Y")   # 4-digit, for display/logging
+    reptyear2 = reptdate.strftime("%y")  # 2-digit, used in CIS filename
+    rdate = reptdate.strftime("%d/%m/%y")
 
-def _write_branch_detail(f, branch_sum: Dict):
-    """Write branch detail lines in CCDTXT2 format"""
-    b = branch_sum["buckets"]
-    
-    def fmt_num(n):
-        return f"{n:>7}"
-    
-    def fmt_amt(a):
-        return f"{a:>12,.2f}"
-    
-    # Line 1: Branch code + buckets 1-5
-    line1 = (f" {branch_sum['BRANCH']:>3}   {fmt_num(b[1]['count'])}  {fmt_amt(b[1]['amount'])}   "
-             f"{fmt_num(b[2]['count'])}  {fmt_amt(b[2]['amount'])}   "
-             f"{fmt_num(b[3]['count'])}  {fmt_amt(b[3]['amount'])}    "
-             f"{fmt_num(b[4]['count'])}  {fmt_amt(b[4]['amount'])}        "
-             f"{fmt_num(b[5]['count'])}  {fmt_amt(b[5]['amount'])}")
-    f.write(f"{line1}\n")
-    
-    # Line 2: BRHCODE + buckets 6-10
-    line2 = (f" {str(branch_sum['BRHCODE']):<3}   {fmt_num(b[6]['count'])}  {fmt_amt(b[6]['amount'])}   "
-             f"{fmt_num(b[7]['count'])}  {fmt_amt(b[7]['amount'])}   "
-             f"{fmt_num(b[8]['count'])}  {fmt_amt(b[8]['amount'])}    "
-             f"{fmt_num(b[9]['count'])}  {fmt_amt(b[9]['amount'])}        "
-             f"{fmt_num(b[10]['count'])}  {fmt_amt(b[10]['amount'])}")
-    f.write(f"{line2}\n")
-    
-    # Line 3: Empty BRH + buckets 11-15
-    line3 = (f"            {fmt_num(b[11]['count'])}  {fmt_amt(b[11]['amount'])}   "
-             f"{fmt_num(b[12]['count'])}  {fmt_amt(b[12]['amount'])}   "
-             f"{fmt_num(b[13]['count'])}  {fmt_amt(b[13]['amount'])}    "
-             f"{fmt_num(b[14]['count'])}  {fmt_amt(b[14]['amount'])}        "
-             f"{fmt_num(b[15]['count'])}  {fmt_amt(b[15]['amount'])}")
-    f.write(f"{line3}\n")
-    
-    # Line 4: Buckets 16-17 + subtotals
-    line4 = (f"                                                                                   "
-             f"{fmt_num(b[16]['count'])}  {fmt_amt(b[16]['amount'])}   "
-             f"{fmt_num(b[17]['count'])}  {fmt_amt(b[17]['amount'])}")
-    f.write(f"{line4}\n")
-    
-    # Line 5: Subtotals continued + total
-    line5 = (f"                                                                                  "
-             f"{fmt_num(branch_sum['sub_ge3_count'])}  {fmt_amt(branch_sum['sub_ge3_amount'])}   "
-             f"{fmt_num(branch_sum['sub_ge6_count'])}  {fmt_amt(branch_sum['sub_ge6_amount'])}       "
-             f"{fmt_num(branch_sum['total_count'])}  {fmt_amt(branch_sum['total_amount'])}")
-    f.write(f"{line5}\n")
+    print("EIMHPTOP - Conventional Bank Top Accounts")
+    print(f"NOWK: {wk}, NOWK1: {wk1}, REPTMON: {reptmon}, "
+          f"REPTYEAR: {reptyear}, RDATE: {rdate}")
 
-def _write_grand_totals(f, branch_summaries: List[Dict]):
-    """Write grand totals in CCDTXT2 format"""
-    tot_buckets = {i: {"count": 0, "amount": 0.0} for i in range(1, 18)}
-    total_sub_ge3_count = 0
-    total_sub_ge3_amount = 0.0
-    total_sub_ge6_count = 0
-    total_sub_ge6_amount = 0.0
-    total_all_count = 0
-    total_all_amount = 0.0
-    
-    for branch_sum in branch_summaries:
-        for i in range(1, 18):
-            tot_buckets[i]["count"] += branch_sum["buckets"][i]["count"]
-            tot_buckets[i]["amount"] += branch_sum["buckets"][i]["amount"]
-        total_sub_ge3_count += branch_sum["sub_ge3_count"]
-        total_sub_ge3_amount += branch_sum["sub_ge3_amount"]
-        total_sub_ge6_count += branch_sum["sub_ge6_count"]
-        total_sub_ge6_amount += branch_sum["sub_ge6_amount"]
-        total_all_count += branch_sum["total_count"]
-        total_all_amount += branch_sum["total_amount"]
-    
-    # Separator line
-    f.write(" " + "-" * 98 + "\n")
-    
-    grand_sum = {
-        "BRANCH": "",
-        "BRHCODE": "",
-        "buckets": tot_buckets,
-        "sub_ge3_count": total_sub_ge3_count,
-        "sub_ge3_amount": total_sub_ge3_amount,
-        "sub_ge6_count": total_sub_ge6_count,
-        "sub_ge6_amount": total_sub_ge6_amount,
-        "total_count": total_all_count,
-        "total_amount": total_all_amount
-    }
-    
-    _write_branch_detail(f, grand_sum)
+    # HPD products
+    hpd_products = [5.0, 15.0, 61.0, 70.0, 71.0, 200.0, 205.0, 210.0, 212.0, 216.0]
 
-# ============================================================================
-# 4. Main Execution
-# ============================================================================
-
-def main():
-    """Main execution function"""
-    print("=" * 60)
-    print("EIMIR104 SAS to Python Conversion - 17-Bucket NPL Report")
-    print("CCDTXT2 Format Output (appended to shared CCDTXT2.txt)")
-    print("=" * 60)
-    
-    # HPD list (would come from macro variable &HPD)
-    HPD_LIST = ["110", "115", "700", "705"]
-    
-    # 1. Process REPTDATE (current date - 1 day)
-    print("\n1. Processing REPTDATE...")
-    variables = process_repdate()
-    print(f"   Report Date: {variables['RDATE']}")
-    
-    # 2. Load loan data from SAS file
-    print("\n2. Loading loan data from loantemp_iccd2.sas7bdat...")
+    # ------------------------------------------------------------------
+    # 1. CIS INFO
+    # ------------------------------------------------------------------
+    # CIS naming uses 2-digit year: cisr1ln <MM><WK><YY>.sas7bdat
+    #   e.g. cisr1ln12426.sas7bdat  (Dec, week 4, year 2026)
+    cis_file_name = f"cisr1ln{reptmon}{wk}{reptyear2}.sas7bdat"
+    hpcis_df = pl.DataFrame(
+        schema={"ACCTNO": pl.String, "ICNO": pl.String, "CUSTNAME": pl.String}
+    )
+    cis_ok = False
     try:
-        loan_df = load_loan_data()
-    except Exception as e:
-        print(f"   Error reading SAS file: {e}")
-        return
-    
-    # 3. Load branch data from flatfile
-    print("\n3. Loading branch data from LKP_BRANCH...")
-    branch_df = load_branch_data()
-    
-    # 4. Categorize NPL loans
-    print("\n4. Categorizing NPL loans (17-bucket)...")
-    npl_categorized = categorize_npl_loans_17bucket(loan_df, HPD_LIST)
-    print(f"   NPL candidates: {len(npl_categorized)}")
-    
-    if len(npl_categorized) == 0:
-        print("   No NPL loans found. Exiting.")
-        return
-    
-    # 5. Generate CCDTXT2 report - append to shared CCDTXT2.txt
-    print("\n5. Generating CCDTXT2 report and appending to shared CCDTXT2.txt...")
-    ccdtxt2_output = CCDTXT2_PATH / "CCDTXT2.txt"
-    
-    for cat in sorted(npl_categorized["CAT"].unique().to_list()):
-        cat_data = npl_categorized.filter(pl.col("CAT") == cat)
-        type_series = cat_data["TYPE"].drop_nulls()
-        cat_type = type_series.first() if len(type_series) > 0 else ""
-        
-        print(f"   Appending {cat_type} report to CCDTXT2.txt...")
-        generate_ccdtxt2_report(
-            npl_df=cat_data,
-            branch_df=branch_df,
-            category_type=cat_type,
-            report_date=variables['REPTDATE_DISPLAY'],
-            prog_id=f"EIMAR104-{cat}",
-            output_file=ccdtxt2_output
-        )
-    
-    print(f"   ✓ Report appended to: {ccdtxt2_output}")
-    
-    # 6. Also save individual category reports in EIMIR104 output for reference
-    print("\n6. Saving individual category reports for reference...")
-    for cat in sorted(npl_categorized["CAT"].unique().to_list()):
-        cat_data = npl_categorized.filter(pl.col("CAT") == cat)
-        type_series = cat_data["TYPE"].drop_nulls()
-        cat_type = type_series.first() if len(type_series) > 0 else ""
-        
-        output_file = OUTPUT_PATH / f"EIMIR104_{cat}_CCDTXT2.txt"
-        if output_file.exists():
-            output_file.unlink()
-        
-        generate_ccdtxt2_report(
-            npl_df=cat_data,
-            branch_df=branch_df,
-            category_type=cat_type,
-            report_date=variables['REPTDATE_DISPLAY'],
-            prog_id=f"EIMAR104-{cat}",
-            output_file=output_file
-        )
-        print(f"   ✓ Reference report saved: {output_file}")
-    
-    # 7. Save supporting data files
-    print("\n7. Saving supporting data files...")
-    if branch_df.height > 0:
-        merged_npl = npl_categorized.join(branch_df, on="BRANCH", how="left")
-    else:
-        merged_npl = npl_categorized.with_columns(pl.lit("").alias("BRHCODE"))
-    merged_npl.write_parquet(OUTPUT_PATH / "NPL_17BUCKET_CATEGORIZED.parquet")
-    
-    variables_df = pl.DataFrame([variables])
-    variables_df.write_parquet(OUTPUT_PATH / "EIMIR104_VARIABLES.parquet")
-    
-    print("\n" + "=" * 60)
-    print("CONVERSION COMPLETE")
-    print("=" * 60)
-    print(f"Total loans processed: {len(loan_df)}")
-    print(f"NPL accounts identified: {len(npl_categorized)}")
-    print(f"Categories: {npl_categorized['CAT'].n_unique()}")
-    print(f"Output appended to: {ccdtxt2_output}")
-    print(f"Reference reports saved to: {OUTPUT_PATH}")
+        cis_df, meta = pyreadstat.read_sas7bdat(str(cis_path / cis_file_name))
+        cis_df = pl.from_pandas(cis_df)
 
-# ============================================================================
-# 5. Run the conversion
-# ============================================================================
+        hpcis_df = cis_df.filter(
+            (~pl.col("CACCCODE").is_in(["017", "021", "028"])) &
+            (pl.col("SECCUST") == "901")
+        )
+        # Coalesce NEWIC -> OLDIC, treating null/blank NEWIC as missing
+        hpcis_df = hpcis_df.with_columns(
+            pl.when(
+                pl.col("NEWIC").is_not_null() & (pl.col("NEWIC") != "")
+            )
+            .then(pl.col("NEWIC"))
+            .otherwise(pl.col("OLDIC"))
+            .alias("ICNO")
+        ).select(["ACCTNO", "ICNO", "CUSTNAME"])
+
+        # ---- Normalize join key to String ----
+        hpcis_df = hpcis_df.with_columns(
+            pl.col("ACCTNO").cast(pl.String, strict=False).str.strip_chars()
+            .alias("ACCTNO")
+        )
+        cis_ok = True
+        print(f"CIS file: {cis_file_name}")
+        print(f"CIS sample size: {len(hpcis_df)} records")
+    except Exception as e:
+        print(f"Error reading CIS ({cis_file_name}): {e}")
+
+    # ------------------------------------------------------------------
+    # 2. Loan / HP accounts
+    # ------------------------------------------------------------------
+    try:
+        hpacc_df, meta = pyreadstat.read_sas7bdat(
+            str(loan_path / f"loan{reptmon}{wk}.sas7bdat")
+        )
+        hpacc_df = pl.from_pandas(hpacc_df)
+        print(f"HPACC sample size: {len(hpacc_df)} records")
+
+        need_cols = [
+            "ACCTNO", "NOTENO", "PRODUCT", "BORSTAT", "BALANCE",
+            "BLDATE", "ISSUEDT", "MTHARR", "BRANCH",
+        ]
+
+        if "MTHARR" in hpacc_df.columns:
+            print("MTHARR column already exists in the data")
+            hpacc_df = hpacc_df.select(need_cols)
+        else:
+            thisdate = datetime(reptdate.year, reptdate.month, reptdate.day)
+            sas_base = datetime(1960, 1, 1)
+
+            bldate_expr = pl.col("BLDATE").cast(pl.Float64, strict=False)
+            thisdate_days = (thisdate - sas_base).days
+            daydiff_expr = (pl.lit(thisdate_days) - bldate_expr).fill_null(0)
+
+            mtharr_expr = (
+                pl.when(bldate_expr.is_null() | (bldate_expr <= 0))
+                .then(pl.lit(0))
+                .when(daydiff_expr > 729).then((daydiff_expr / 365.0 * 12).cast(pl.Int64))
+                .when(daydiff_expr > 698).then(pl.lit(23))
+                .when(daydiff_expr > 668).then(pl.lit(22))
+                .when(daydiff_expr > 638).then(pl.lit(21))
+                .when(daydiff_expr > 608).then(pl.lit(20))
+                .when(daydiff_expr > 577).then(pl.lit(19))
+                .when(daydiff_expr > 547).then(pl.lit(18))
+                .when(daydiff_expr > 516).then(pl.lit(17))
+                .when(daydiff_expr > 486).then(pl.lit(16))
+                .when(daydiff_expr > 456).then(pl.lit(15))
+                .when(daydiff_expr > 424).then(pl.lit(14))
+                .when(daydiff_expr > 394).then(pl.lit(13))
+                .when(daydiff_expr > 364).then(pl.lit(12))
+                .when(daydiff_expr > 333).then(pl.lit(11))
+                .when(daydiff_expr > 303).then(pl.lit(10))
+                .when(daydiff_expr > 273).then(pl.lit(9))
+                .when(daydiff_expr > 243).then(pl.lit(8))
+                .when(daydiff_expr > 213).then(pl.lit(7))
+                .when(daydiff_expr > 182).then(pl.lit(6))
+                .when(daydiff_expr > 151).then(pl.lit(5))
+                .when(daydiff_expr > 121).then(pl.lit(4))
+                .when(daydiff_expr > 91).then(pl.lit(3))
+                .when(daydiff_expr > 61).then(pl.lit(2))
+                .when(daydiff_expr > 30).then(pl.lit(1))
+                .otherwise(pl.lit(0))
+                .cast(pl.Int64)
+                .alias("MTHARR")
+            )
+
+            hpacc_df = hpacc_df.with_columns(mtharr_expr).select(need_cols)
+
+        hpacc_df = hpacc_df.with_columns(pl.col("MTHARR").fill_null(0))
+
+        # ---- Normalize join key to String ----
+        hpacc_df = hpacc_df.with_columns(
+            pl.col("ACCTNO").cast(pl.String, strict=False).str.strip_chars()
+            .alias("ACCTNO")
+        )
+
+        print(f"PRODUCT column type: {hpacc_df['PRODUCT'].dtype}")
+        print(f"PRODUCT unique values: {hpacc_df['PRODUCT'].unique().to_list()[:10]}")
+        print(f"BRANCH unique values: {hpacc_df['BRANCH'].unique().to_list()[:10]}")
+    except Exception as e:
+        print(f"File not found or error reading: LOAN/LOAN{reptmon}{wk}.sas7bdat - {e}")
+        return
+
+    # Filter for HPD products and balance > 0
+    hpacc_df = hpacc_df.filter(
+        (pl.col("PRODUCT").is_in(hpd_products)) &
+        (pl.col("BALANCE") > 0)
+    )
+    print(f"After filtering: {len(hpacc_df)} records")
+
+    if hpacc_df.is_empty():
+        print("No records match the product filters. Exiting.")
+        return
+
+    # ------------------------------------------------------------------
+    # 3. Branch abbreviation lookup
+    # ------------------------------------------------------------------
+    brhdata_df = None
+    try:
+        lkp_branch_paths = [
+            base / "LKP_BRANCH",
+            base / "LKP_BRANCH.txt",
+            base / "LKP_BRANCH.dat",
+            loan_path / "LKP_BRANCH",
+            loan_path / "LKP_BRANCH.txt",
+            cis_path / "LKP_BRANCH",
+            cis_path / "LKP_BRANCH.txt",
+            base / "../LKP_BRANCH",
+            base / "../../LKP_BRANCH",
+        ]
+
+        lkp_found = False
+        for lkp_branch_path in lkp_branch_paths:
+            if lkp_branch_path.exists():
+                print(f"Found LKP_BRANCH at: {lkp_branch_path}")
+
+                sas_candidate = lkp_branch_path
+                if sas_candidate.suffix != ".sas7bdat":
+                    sas_candidate = lkp_branch_path.with_suffix(".sas7bdat")
+
+                if sas_candidate.exists():
+                    try:
+                        brhdata_df, meta = pyreadstat.read_sas7bdat(str(sas_candidate))
+                        brhdata_df = pl.from_pandas(brhdata_df)
+                        lkp_found = True
+                        print(f"Read LKP_BRANCH as SAS dataset with {len(brhdata_df)} records")
+                        break
+                    except Exception as e:
+                        print(f"Error reading as SAS: {e}")
+                        continue
+
+                try:
+                    with open(lkp_branch_path, "r") as f:
+                        lines = f.readlines()
+                    first_line = lines[0].strip() if lines else ""
+                    start_idx = 1 if (
+                        "BRANCH" in first_line.upper()
+                        or "BRABBR" in first_line.upper()
+                    ) else 0
+
+                    brh_lines = []
+                    for line in lines[start_idx:]:
+                        if not line.strip():
+                            continue
+                        if "\t" in line:
+                            parts = line.strip().split("\t")
+                        elif "," in line:
+                            parts = line.strip().split(",")
+                        else:
+                            parts = [p for p in line.strip().split(" ") if p]
+                        if len(parts) < 2:
+                            continue
+                        try:
+                            if parts[0].replace(".", "").isdigit():
+                                branch = float(parts[0]) if "." in parts[0] else int(parts[0])
+                                brabbr = parts[1].strip()
+                            else:
+                                branch = float(parts[1]) if "." in parts[1] else int(parts[1])
+                                brabbr = parts[0].strip()
+                            brh_lines.append({"BRANCH": branch, "BRABBR": brabbr})
+                        except (ValueError, IndexError):
+                            continue
+
+                    if brh_lines:
+                        brhdata_df = pl.DataFrame(brh_lines)
+                        lkp_found = True
+                        print(f"Read LKP_BRANCH as flat file with {len(brhdata_df)} records")
+                        break
+                except Exception as e:
+                    print(f"Error reading as flat file: {e}")
+                    continue
+
+        if not lkp_found or brhdata_df is None or brhdata_df.is_empty():
+            print("LKP_BRANCH file not found or empty - using branch codes without abbreviation")
+            unique_branches = hpacc_df["BRANCH"].unique().to_list()
+            brh_lines = []
+            for branch in unique_branches:
+                if branch is None:
+                    continue
+                if isinstance(branch, float) and branch.is_integer():
+                    branch_int = int(branch)
+                elif isinstance(branch, (int, float)):
+                    branch_int = int(branch)
+                else:
+                    branch_int = branch
+                brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
+            brhdata_df = pl.DataFrame(brh_lines)
+            print(f"Created default branch mapping with {len(brhdata_df)} records")
+
+    except Exception as e:
+        print(f"Error reading LKP_BRANCH: {e}")
+        unique_branches = hpacc_df["BRANCH"].unique().to_list()
+        brh_lines = []
+        for branch in unique_branches:
+            if branch is None:
+                continue
+            if isinstance(branch, float) and branch.is_integer():
+                branch_int = int(branch)
+            elif isinstance(branch, (int, float)):
+                branch_int = int(branch)
+            else:
+                branch_int = branch
+            brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
+        brhdata_df = pl.DataFrame(brh_lines)
+        print(f"Created default branch mapping with {len(brhdata_df)} records")
+
+    if brhdata_df is not None and not brhdata_df.is_empty():
+        brhdata_df = brhdata_df.with_columns(pl.col("BRANCH").cast(pl.Float64))
+        hpacc_df = hpacc_df.with_columns(pl.col("BRANCH").cast(pl.Float64))
+        hpacc_df = hpacc_df.sort("BRANCH")
+        brhdata_df = brhdata_df.sort("BRANCH")
+        hpacc_df = hpacc_df.join(brhdata_df, on="BRANCH", how="left")
+    else:
+        hpacc_df = hpacc_df.with_columns(pl.lit("UNK").alias("BRABBR"))
+
+    # ------------------------------------------------------------------
+    # 4. Merge with CIS
+    # ------------------------------------------------------------------
+    if not cis_ok or hpcis_df.is_empty():
+        print(
+            "FATAL: CIS data unavailable/empty "
+            f"({cis_file_name}). Cannot join account holders. Exiting."
+        )
+        return
+
+    hpcis_df = hpcis_df.sort("ACCTNO")
+    hpacc_df = hpacc_df.sort("ACCTNO")
+    hpacc_df = hpacc_df.join(hpcis_df, on="ACCTNO", how="inner")
+
+    if hpacc_df.is_empty():
+        print("No data after merging with CIS. Exiting.")
+        return
+
+    print(f"After CIS merge: {len(hpacc_df)} records")
+
+    # ------------------------------------------------------------------
+    # 5. Summarize by BRANCH and ICNO
+    # ------------------------------------------------------------------
+    hpacc_df = hpacc_df.sort(["BRANCH", "ICNO"])
+    hpic_df = hpacc_df.group_by(["BRANCH", "ICNO"]).agg(
+        pl.sum("BALANCE").alias("BALANCE_SUM")
+    )
+
+    # ------------------------------------------------------------------
+    # 6. Top 10 customers per branch
+    # ------------------------------------------------------------------
+    hpic_df = hpic_df.sort(
+        ["BRANCH", "BALANCE_SUM"], descending=[False, True]
+    )
+    hpic_df = hpic_df.with_columns(
+        pl.int_range(1, pl.len() + 1).over("BRANCH").alias("N")
+    ).filter(pl.col("N") <= 10)
+
+    hpic_df = hpic_df.rename({"BALANCE_SUM": "TOTBAL"}).sort(["BRANCH", "ICNO"])
+    hpacc_df = hpacc_df.sort(["BRANCH", "ICNO"])
+    hpacc1_df = hpacc_df.join(
+        hpic_df.select(["BRANCH", "ICNO", "TOTBAL"]),
+        on=["BRANCH", "ICNO"], how="inner",
+    )
+
+    hpacc1_df = hpacc1_df.with_columns([
+        pl.col("MTHARR").fill_null(0),
+        pl.col("BALANCE").fill_null(0),
+        pl.col("CUSTNAME").fill_null(""),
+        pl.col("PRODUCT").fill_null(""),
+        pl.col("BORSTAT").fill_null(""),
+        pl.col("ISSUEDT").fill_null(0),
+    ])
+
+    hpacc1_df = hpacc1_df.sort(
+        ["BRANCH", "TOTBAL", "ICNO", "ACCTNO"],
+        descending=[False, True, False, False],
+    )
+
+    # ------------------------------------------------------------------
+    # 7. Generate report
+    # ------------------------------------------------------------------
+    generate_hp_report(hpacc1_df, rdate, output_path)
+    print(f"Processing complete. Top {len(hpacc1_df)} records identified.")
+    print(f"Report saved to: {output_path}")
+
+
+# ---------------------------------------------------------------------------
+# Report formatting constants
+# ---------------------------------------------------------------------------
+LINE_WIDTH = 130
+
+ACCTNO_W = 12
+NOTENO_W = 7
+NAME_W = 31
+TYPE_W = 5
+STATUS_W = 7
+BALANCE_W = 18
+MTHARR_W = 7
+MTHARR_GAP = 5
+DATE_W = 8
+
+
+def generate_hp_report(df, rdate, output_path):
+    """Generate formatted report matching production output exactly."""
+    if df.is_empty():
+        print("No data to report")
+        return
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    branches = df["BRANCH"].unique().to_list()
+
+    def pad(line: str) -> str:
+        return line[:LINE_WIDTH].ljust(LINE_WIDTH)
+
+    with open(output_path, 'w') as f:
+        page_num = 0
+
+        for branch in branches:
+            branch_df = df.filter(pl.col("BRANCH") == branch).sort(
+                ["TOTBAL", "ICNO", "ACCTNO"], descending=[True, False, False]
+            )
+
+            page_num += 1
+
+            if isinstance(branch, float) and branch.is_integer():
+                branch_code = int(branch)
+            else:
+                branch_code = int(branch) if branch is not None else 0
+
+            f.write(pad("1") + "\n")
+
+            line1 = " PUBLIC BANK BERHAD" + " " * 61 + f"{rdate}  PAGE NO : {page_num}"
+            f.write(pad(line1) + "\n")
+
+            line2 = (" TOP TEN LARGE ACCOUNTS FOR HPD (CONVENTIONAL & AITAB) AS AT "
+                     + rdate)
+            f.write(pad(line2) + "\n")
+
+            f.write(pad(" REPORT ID: EIMHPTOP") + "\n")
+            f.write(pad(f"0BRANCH CODE= {branch_code:03d}") + "\n")
+
+            f.write(pad("0            NOTE                                 LOAN  BORROWER                  MONTH      ISSUE") + "\n")
+            f.write(pad(" MNI NO      NO     NAME                          TYPE  STATUS        NET BALANCE PASS DUE   DATE") + "\n")
+            f.write(pad(" " + "-" * 104) + "\n")
+
+            branch_total = 0
+            icnos = branch_df["ICNO"].unique().to_list()
+
+            for icno in icnos:
+                ic_df = branch_df.filter(pl.col("ICNO") == icno)
+                ic_total = 0
+
+                for row in ic_df.iter_rows(named=True):
+                    acctno_raw = str(row.get('ACCTNO', '') or '')
+                    acctno = acctno_raw.split('.')[0] if '.' in acctno_raw else acctno_raw
+                    acctno = acctno.ljust(ACCTNO_W)
+
+                    noteno_raw = str(row.get('NOTENO', '') or '')
+                    noteno = noteno_raw.split('.')[0] if '.' in noteno_raw else noteno_raw
+                    noteno = noteno.ljust(NOTENO_W)
+
+                    custname = (str(row.get('CUSTNAME', '') or '')[:30]).ljust(NAME_W)
+
+                    product_raw = str(row.get('PRODUCT', '') or '')
+                    product = product_raw.split('.')[0] if '.' in product_raw else product_raw
+                    product = product.ljust(TYPE_W)
+
+                    borstat = str(row.get('BORSTAT', '') or '').ljust(STATUS_W)
+
+                    balance_val = row.get('BALANCE', 0) or 0
+                    balance = f"{balance_val:{BALANCE_W},.2f}"
+
+                    mtharr_val = row.get('MTHARR', 0) or 0
+                    mtharr = f"{int(mtharr_val):>{MTHARR_W}}" + " " * MTHARR_GAP
+
+                    issdate = " " * DATE_W
+                    issuedt_val = row.get('ISSUEDT')
+                    if issuedt_val:
+                        try:
+                            if isinstance(issuedt_val, datetime):
+                                issdate = issuedt_val.strftime("%d%b%y").upper().ljust(DATE_W)
+                            elif isinstance(issuedt_val, (int, float)) and issuedt_val > 0:
+                                sas_base = datetime(1960, 1, 1)
+                                issdate = (sas_base + timedelta(days=int(issuedt_val))).strftime("%d%b%y").upper().ljust(DATE_W)
+                        except Exception:
+                            issdate = " " * DATE_W
+
+                    detail_line = (
+                        f" {acctno}{noteno}{custname}{product}{borstat}"
+                        f"{balance}{mtharr}{issdate}"
+                    )
+                    f.write(pad(detail_line) + "\n")
+
+                    ic_total += row.get('BALANCE', 0) or 0
+                    branch_total += row.get('BALANCE', 0) or 0
+
+                f.write(pad(" " * 65 + "-" * 16) + "\n")
+                f.write(pad(" " * 58 + f"TOTAL:{ic_total:17,.2f}") + "\n")
+                f.write(pad(" " * 65 + "=" * 16) + "\n")
+
+            f.write(pad(" " * 65 + "-" * 16) + "\n")
+            f.write(pad(" " * 51 + f"BRANCH TOTAL:{branch_total:17,.2f}") + "\n")
+            f.write(pad(" " * 65 + "=" * 16) + "\n")
+
 
 if __name__ == "__main__":
-    main()
-
-
-
-error:
-
-*****************************************************
-* Job:      EIMIR104                                *
-* Location: /sas/pythonITD/mis/Job                  *
-*                                                   *
-* Modified: Thursday, October 22, 2026, 05:10:51 PM *
-*****************************************************
-Program start : 2027/01/01 17:28:09
-
-1	"""
-2	from pathlib import Path
-3	from datetime import datetime, timedelta
-4	import pyreadstat
-5	import polars as pl
-6	from typing import Dict, List
-7	import numpy as np
-8	BASE_PATH = Path(".")
-9	LOANTEMP_PATH = BASE_PATH / "/dwh/dwh_m/tempsource"
-10	LKP_PATH = BASE_PATH / "/sasdata/rawdata/lookup"
-11	OUTPUT_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR/EIMIR104"
-12	CCDTXT2_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR"
-13	OUTPUT_PATH.mkdir(parents=True, exist_ok=True)
-14	CCDTXT2_PATH.mkdir(parents=True, exist_ok=True)
-15	def process_repdate() -> Dict[str, str]:
-16	def load_branch_data() -> pl.DataFrame:
-17	def load_loan_data() -> pl.DataFrame:
-18	def extract_census9(census_value: float) -> str:
-19	def categorize_npl_loans_17bucket(loan_df: pl.DataFrame, hpd_list: List[str]) -> pl.DataFrame:
-20	def generate_ccdtxt2_report(npl_df: pl.DataFrame, branch_df: pl.DataFrame,
-21	                            category_type: str, report_date: str,
-22	                            prog_id: str, output_file: Path):
-23	def _write_report_header(f, prog_id: str, category_type: str, report_date: str):
-24	def _write_branch_detail(f, branch_sum: Dict):
-25	def _write_grand_totals(f, branch_summaries: List[Dict]):
-26	def main():
-27	if __name__ == "__main__":
-28	    main()
-29	    print("=" * 60)
-============================================================
-30	    print("EIMIR104 SAS to Python Conversion - 17-Bucket NPL Report")
-EIMIR104 SAS to Python Conversion - 17-Bucket NPL Report
-31	    print("CCDTXT2 Format Output (appended to shared CCDTXT2.txt)")
-CCDTXT2 Format Output (appended to shared CCDTXT2.txt)
-32	    print("=" * 60)
-============================================================
-33	    HPD_LIST = ["110", "115", "700", "705"]
-34	    print("\n1. Processing REPTDATE...")
-
-1. Processing REPTDATE...
-35	    variables = process_repdate()
-36	    repdate = datetime.now() - timedelta(days=1)
-37	        'RDATE': repdate.strftime("%d%m%y"),  # DDMMYY8.
-38	        'REPTYEAR': str(repdate.year),        # YEAR4.
-39	        'REPTMON': f"{repdate.month:02d}",    # Z2.
-40	        'REPTDAY': f"{repdate.day:02d}",      # Z2.
-41	        'REPTDATE': repdate.strftime("%d/%m/%Y"),  # DD/MM/YYYY for display
-42	        'REPTDATE_DISPLAY': repdate.strftime("%d/%m/%Y")  # For header
-43	    return {
-44	    print(f"   Report Date: {variables['RDATE']}")
-   Report Date: 311226
-45	    print("\n2. Loading loan data from loantemp_iccd2.sas7bdat...")
-
-2. Loading loan data from loantemp_iccd2.sas7bdat...
-46	    try:
-47	        loan_df = load_loan_data()
-48	    loan_path = LOANTEMP_PATH / "loantemp_iccd2.sas7bdat"
-49	    if not loan_path.exists():
-50	    df_pd, meta = pyreadstat.read_sas7bdat(loan_path)
-51	    df = pl.from_pandas(df_pd)
-52	    print(f"   Loaded {len(df)} loan records")
-   Loaded 641860 loan records
-53	    print(f"   Columns: {df.columns[:10]}...")
-   Columns: ['ACCTNO', 'NAME', 'NOTENO', 'CURBAL', 'COLLDESC', 'CENSUS', 'ORGBAL', 'FEEDUE', 'LOANSTAT', 'BORSTAT']...
-54	    if "BRANCH" in df.columns:
-55	        df = df.with_columns(pl.col("BRANCH").cast(pl.Float64))
-56	    return df
-57	    print("\n3. Loading branch data from LKP_BRANCH...")
-
-3. Loading branch data from LKP_BRANCH...
-58	    branch_df = load_branch_data()
-59	    branch_path = LKP_PATH / "LKP_BRANCH"
-60	    if not branch_path.exists():
-61	    branches = []
-62	    with open(branch_path, 'r') as f:
-63	        for line in f:
-64	            if len(line.strip()) >= 6:
-65	                branch_code = line[0:3].strip()
-66	                brhcode = line[3:6].strip()
-67	                if branch_code and brhcode:
-68	                    try:
-69	                        branches.append({
-70	                            "BRANCH": int(branch_code),
-71	                    except ValueError:
-72	                        continue
-73	    df = pl.DataFrame(branches) if branches else pl.DataFrame(
-74	        schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8}
-75	    print(f"   Loaded {len(df)} branch records")
-   Loaded 0 branch records
-76	    return df
-77	    print("\n4. Categorizing NPL loans (17-bucket)...")
-
-4. Categorizing NPL loans (17-bucket)...
-78	    npl_categorized = categorize_npl_loans_17bucket(loan_df, HPD_LIST)
-79	    filtered_df = loan_df.filter(
-80	        (pl.col("BALANCE") > 0) & (pl.col("BORSTAT") != "Z")
-81	    filtered_df = filtered_df.with_columns(
-82	        pl.col("CENSUS").map_elements(extract_census9, return_dtype=pl.Utf8).alias("CENSUS9")
-83	    if census_value is None or np.isnan(census_value):
-84	    formatted = f"{census_value:8.2f}"  # 8.2 format with spaces
-85	    return formatted[6] if len(formatted) >= 7 else ' '
-86	    npl_candidates = filtered_df.filter(
-87	        (pl.col("ARREAR") > 3) |
-88	        (pl.col("BORSTAT").is_in(["R", "I", "F"])) |
-89	        (pl.col("CENSUS9") == "9") |
-90	        (pl.col("USER5") == "N")
-91	    categorized_rows = []
-92	    def create_npl_category(df_condition, cat, type_name, product_list):
-93	    cat_a = create_npl_category(
-94	        pl.col("PRODUCT").is_in([380, 381, 700, 705, 720, 725]),
-95	        "A", "(HPD-C)", [380, 381, 700, 705, 720, 725]
-96	        final_condition = df_condition & (
-97	            pl.col("BORSTAT").is_in(["R", "I", "F"]) |
-98	            (pl.col("ARREAR") > 3) |
-99	            (pl.col("USER5") == "N")
-100	        cat_df = npl_candidates.filter(final_condition)
-101	        if len(cat_df) > 0:
-102	        return None
-103	    if cat_a is not None:
-104	    cat_b = create_npl_category(
-105	        pl.col("PRODUCT").is_in([380, 381]),
-106	        "B", "(HP 380/381)", [380, 381]
-107	    if cat_b is not None:
-108	    cat_c = create_npl_category(
-109	        pl.col("PRODUCT").is_in([103, 104, 107, 108, 128, 130, 131, 132]),
-110	        "C", "(AITAB)", [103, 104, 107, 108, 128, 130, 131, 132]
-111	            return cat_df.with_columns([
-112	                pl.lit(cat).alias("CAT"),
-113	                pl.lit(type_name).alias("TYPE")
-114	    if cat_c is not None:
-115	        categorized_rows.append(cat_c)
-116	    hpd_numbers = [int(x.strip("'")) for x in hpd_list]
-117	    cat_d = create_npl_category(
-118	        pl.col("PRODUCT").is_in(hpd_numbers),
-119	        "D", "(-HPD-)", hpd_numbers
-120	    if cat_d is not None:
-121	        categorized_rows.append(cat_d)
-122	    if categorized_rows:
-123	        return pl.concat(categorized_rows, how="vertical").sort(["BRANCH"])
-124	    print(f"   NPL candidates: {len(npl_categorized)}")
-   NPL candidates: 2162
-125	    if len(npl_categorized) == 0:
-126	    print("\n5. Generating CCDTXT2 report and appending to shared CCDTXT2.txt...")
-
-5. Generating CCDTXT2 report and appending to shared CCDTXT2.txt...
-127	    ccdtxt2_output = CCDTXT2_PATH / "CCDTXT2.txt"
-128	    for cat in sorted(npl_categorized["CAT"].unique().to_list()):
-129	        cat_data = npl_categorized.filter(pl.col("CAT") == cat)
-130	        type_series = cat_data["TYPE"].drop_nulls()
-131	        cat_type = type_series.first() if len(type_series) > 0 else ""
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIMIR104.py", line 486, in <module>
-    main()
-  File "/sas/pythonITD/mis/Job/EIMIR104.py", line 426, in main
-    cat_type = type_series.first() if len(type_series) > 0 else ""
-AttributeError: 'Series' object has no attribute 'first'
-
-Total time elapsed : 00:00:24
-Program end : 2027/01/01 17:28:34
-
+    eimhptop()
