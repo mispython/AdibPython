@@ -440,11 +440,20 @@ def process_banking(rep_date, fx_rates):
         # Sort and merge with CISINFO
         df = df.sort_values('acctno')
         
-        cisinfo_dp = read_sas_dataset(f"{PATHS['cisdp']}deposit.sas7bdat") #cisr1fd{mm}{nowk}{yy}.sas7bdat + cisr1sa{mm}{nowk}{yy}.sas7bdat
-        cisinfo_ca = read_sas_dataset(f"{PATHS['cisca']}deposit.sas7bdat") #cisr1ca{mm}{nowk}{yy}.sas7bdat
+        # CIS deposit datasets: cisr1fd{mm}{nowk}{yy} + cisr1sa{mm}{nowk}{yy}
+        cisinfo_dp_fd = read_sas_dataset(
+            f"{PATHS['cisdp']}cisr1fd{rep_date['mon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+        )
+        cisinfo_dp_sa = read_sas_dataset(
+            f"{PATHS['cisdp']}cisr1sa{rep_date['mon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+        )
+        # CIS current account dataset: cisr1ca{mm}{nowk}{yy}
+        cisinfo_ca = read_sas_dataset(
+            f"{PATHS['cisca']}cisr1ca{rep_date['mon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
+        )
         
         cisinfo_list = []
-        for cis_df in [cisinfo_dp, cisinfo_ca]:
+        for cis_df in [cisinfo_dp_fd, cisinfo_dp_sa, cisinfo_ca]:
             if cis_df is not None:
                 needed_cols = ['acctno', 'custno', 'seccust', 'newic', 'oldic', 'custname', 'bussreg']
                 available_cols = [c for c in needed_cols if c in cis_df.columns]
