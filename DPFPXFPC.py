@@ -35,7 +35,6 @@ from datetime import datetime, timedelta
 
 import polars as pl
 import pyreadstat
-from polars_readstat import scan_readstat
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -144,10 +143,10 @@ def main() -> None:
     print(f"  LOANTEMP filtered: {len(loantemp):,}")
 
     # -----------------------------------------------------------------------
-    # 3. LNNOTE — lazy scan with column projection (fast path)
+    # 3. LNNOTE — eager read via pyreadstat (usecols projection)
     # -----------------------------------------------------------------------
     lnnote_path = os.path.join(LOAN_DIR, f'enrh_ln_note_m{reptmon}.sas7bdat')
-    print(f"\nScanning LNNOTE (lazy, projected): {lnnote_path}")
+    print(f"\nReading LNNOTE (pyreadstat, projected): {lnnote_path}")
 
     LNNOTE_COLS = [
         'ACCTNO', 'NOTENO', 'LOANTYPE', 'NETPROC', 'APPVALUE',
@@ -155,12 +154,19 @@ def main() -> None:
         'CURBAL', 'PAYAMT', 'ISSUEDT', 'NTBRCH', 'ENTITY_CD', 'BALANCE',
     ]
 
-    # Probe schema to confirm ENTITY_CD exists
-    lf_probe = scan_readstat(lnnote_path)
-    available = lf_probe.collect_schema().names()
+    # Probe schema first to confirm ENTITY_CD exists
+    _, meta_probe = pyreadstat.read_sas7bdat(lnnote_path, metadataonly=True)
+    available = meta_probe.column_names
     has_entity = 'ENTITY_CD' in available
     if not has_entity:
         print("  WARNING: ENTITY_CD missing — conventional filter skipped")
+        LNNOTE_COLS = [c for c in LNNOTE_COLS if c != 'ENTITY_CD']
+
+    lnnote_pd, _ = pyreadstat.read_sas7bdat(
+        lnnote_path,
+        usecols=LNNOTE_COLS,
+    )
+    lnnote = pl.from_pandas(lnnote_pd)
 
     entity_ok = (
         pl.col('ENTITY_CD').cast(pl.Utf8, strict=False) != EXCLUDE_ENTITY
@@ -168,15 +174,13 @@ def main() -> None:
     )
 
     lnnote = (
-        scan_readstat(lnnote_path)
-        .select(LNNOTE_COLS)                       # projection pushdown
+        lnnote
         .filter(
             entity_ok
             & pl.col('LOANTYPE').is_in(HP_PRODUCTS)
             & (pl.col('BALANCE') > 0)
         )
         .rename({'NTBRCH': 'BRABBR'})
-        .collect(engine='streaming')
     )
     print(f"  LNNOTE filtered: {len(lnnote):,}")
 
@@ -486,29 +490,3 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
-
-
-ERROR:
-
-*****************************************************
-* Job:      EIMRESHP                                *
-* Location: /sas/pythonITD/mis/Job                  *
-*                                                   *
-* Modified: Thursday, October 22, 2026, 05:10:51 PM *
-*****************************************************
-Program start : 2027/01/01 19:22:45
-
-1	"""
-2	import os
-3	import sys
-4	from datetime import datetime, timedelta
-5	import polars as pl
-6	import pyreadstat
-7	from polars_readstat import scan_readstat
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIMRESHP.py", line 38, in <module>
-    from polars_readstat import scan_readstat
-ModuleNotFoundError: No module named 'polars_readstat'
-
-Total time elapsed : 00:00:03
-Program end : 2027/01/01 19:22:49
