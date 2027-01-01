@@ -3,13 +3,14 @@ import pyreadstat
 from pathlib import Path
 from datetime import datetime, timedelta
 
-def eimhptop():
-    """Conventional bank version of EIMHPTOP - using SAS datasets directly"""
+def eiihptop():
+    """Islamic bank version of EIMHPTOP - using SAS datasets directly"""
     base = Path.cwd()
-    loan_path = Path("/dwh/dwh_m/tempsource/ln")
-    cis_path = Path("/dwh/rs_cis")
+    loan_path = base / "/dwh/dwh_m/tempsource/ln" #need to ensure dataset is islamic loan (iloan)
+    cis_path = base / "/dwh/rs_cis"
 
-    output_path = Path("/host_pq/mis/output/report/EIMHPTOP/HPCOLD.txt")
+    # Define output path
+    output_path = base / "/host_pq/mis/output/report/EIMHPTOP/HPCOLD_ISLAMIC.txt"
     print(f"Output will be saved to: {output_path}")
 
     # Hardcode REPTDATE (current date - 1 day)
@@ -34,59 +35,41 @@ def eimhptop():
 
     reptmon = f"{mm:02d}"
     reptmon1 = f"{mm1:02d}"
-    reptyear = reptdate.strftime("%Y")   # 4-digit, for display/logging
-    reptyear2 = reptdate.strftime("%y")  # 2-digit, used in CIS filename
+    reptyear = str(reptdate.year)
     rdate = reptdate.strftime("%d/%m/%y")
 
-    print("EIMHPTOP - Conventional Bank Top Accounts")
-    print(f"NOWK: {wk}, NOWK1: {wk1}, REPTMON: {reptmon}, "
-          f"REPTYEAR: {reptyear}, RDATE: {rdate}")
+    print(f"EIIHPTOP - Islamic Bank Top Accounts")
+    print(f"NOWK: {wk}, NOWK1: {wk1}, REPTMON: {reptmon}, REPTYEAR: {reptyear}, RDATE: {rdate}")
 
     # HPD products
     hpd_products = [5.0, 15.0, 61.0, 70.0, 71.0, 200.0, 205.0, 210.0, 212.0, 216.0]
 
-    # ------------------------------------------------------------------
-    # 1. CIS INFO
-    # ------------------------------------------------------------------
-    # CIS naming uses 2-digit year: cisr1ln <MM><WK><YY>.sas7bdat
-    #   e.g. cisr1ln12426.sas7bdat  (Dec, week 4, year 2026)
-    cis_file_name = f"cisr1ln{reptmon}{wk}{reptyear2}.sas7bdat"
-    hpcis_df = pl.DataFrame(
-        schema={"ACCTNO": pl.String, "ICNO": pl.String, "CUSTNAME": pl.String}
-    )
-    cis_ok = False
+    # 1. CIS INFO - Read SAS dataset (no row limit for production)
+    cis_file_name = f"cisr1ln{reptmon}{wk}{reptyear}.sas7bdat"
     try:
-        cis_df, meta = pyreadstat.read_sas7bdat(str(cis_path / cis_file_name))
+        cis_df, meta = pyreadstat.read_sas7bdat(
+            str(cis_path / cis_file_name)
+        )
         cis_df = pl.from_pandas(cis_df)
 
         hpcis_df = cis_df.filter(
             (~pl.col("CACCCODE").is_in(["017", "021", "028"])) &
             (pl.col("SECCUST") == "901")
         )
-        # Coalesce NEWIC -> OLDIC, treating null/blank NEWIC as missing
         hpcis_df = hpcis_df.with_columns(
-            pl.when(
-                pl.col("NEWIC").is_not_null() & (pl.col("NEWIC") != "")
-            )
+            pl.when(pl.col("NEWIC") != "")
             .then(pl.col("NEWIC"))
             .otherwise(pl.col("OLDIC"))
             .alias("ICNO")
         ).select(["ACCTNO", "ICNO", "CUSTNAME"])
 
-        # ---- Normalize join key to String ----
-        hpcis_df = hpcis_df.with_columns(
-            pl.col("ACCTNO").cast(pl.String, strict=False).str.strip_chars()
-            .alias("ACCTNO")
-        )
-        cis_ok = True
         print(f"CIS file: {cis_file_name}")
         print(f"CIS sample size: {len(hpcis_df)} records")
     except Exception as e:
         print(f"Error reading CIS ({cis_file_name}): {e}")
+        hpcis_df = pl.DataFrame({"ACCTNO": [], "ICNO": [], "CUSTNAME": []})
 
-    # ------------------------------------------------------------------
-    # 2. Loan / HP accounts
-    # ------------------------------------------------------------------
+    # 2. EXTRACT HP A/C with MTHARR calculation (no row limit for production)
     try:
         hpacc_df, meta = pyreadstat.read_sas7bdat(
             str(loan_path / f"loan{reptmon}{wk}.sas7bdat")
@@ -94,62 +77,61 @@ def eimhptop():
         hpacc_df = pl.from_pandas(hpacc_df)
         print(f"HPACC sample size: {len(hpacc_df)} records")
 
-        need_cols = [
-            "ACCTNO", "NOTENO", "PRODUCT", "BORSTAT", "BALANCE",
-            "BLDATE", "ISSUEDT", "MTHARR", "BRANCH",
-        ]
-
-        if "MTHARR" in hpacc_df.columns:
+        if 'MTHARR' in hpacc_df.columns:
             print("MTHARR column already exists in the data")
-            hpacc_df = hpacc_df.select(need_cols)
+            hpacc_df = hpacc_df.select(["ACCTNO", "NOTENO", "PRODUCT", "BORSTAT", "BALANCE",
+                                      "BLDATE", "ISSUEDT", "MTHARR", "BRANCH"])
         else:
-            thisdate = datetime(reptdate.year, reptdate.month, reptdate.day)
-            sas_base = datetime(1960, 1, 1)
+            thisdate = datetime.strptime(reptdate.strftime("%d%m%y"), "%d%m%y")
 
-            bldate_expr = pl.col("BLDATE").cast(pl.Float64, strict=False)
-            thisdate_days = (thisdate - sas_base).days
-            daydiff_expr = (pl.lit(thisdate_days) - bldate_expr).fill_null(0)
+            def calculate_mtharr(bldate):
+                if not bldate or bldate == 0:
+                    return 0
 
-            mtharr_expr = (
-                pl.when(bldate_expr.is_null() | (bldate_expr <= 0))
-                .then(pl.lit(0))
-                .when(daydiff_expr > 729).then((daydiff_expr / 365.0 * 12).cast(pl.Int64))
-                .when(daydiff_expr > 698).then(pl.lit(23))
-                .when(daydiff_expr > 668).then(pl.lit(22))
-                .when(daydiff_expr > 638).then(pl.lit(21))
-                .when(daydiff_expr > 608).then(pl.lit(20))
-                .when(daydiff_expr > 577).then(pl.lit(19))
-                .when(daydiff_expr > 547).then(pl.lit(18))
-                .when(daydiff_expr > 516).then(pl.lit(17))
-                .when(daydiff_expr > 486).then(pl.lit(16))
-                .when(daydiff_expr > 456).then(pl.lit(15))
-                .when(daydiff_expr > 424).then(pl.lit(14))
-                .when(daydiff_expr > 394).then(pl.lit(13))
-                .when(daydiff_expr > 364).then(pl.lit(12))
-                .when(daydiff_expr > 333).then(pl.lit(11))
-                .when(daydiff_expr > 303).then(pl.lit(10))
-                .when(daydiff_expr > 273).then(pl.lit(9))
-                .when(daydiff_expr > 243).then(pl.lit(8))
-                .when(daydiff_expr > 213).then(pl.lit(7))
-                .when(daydiff_expr > 182).then(pl.lit(6))
-                .when(daydiff_expr > 151).then(pl.lit(5))
-                .when(daydiff_expr > 121).then(pl.lit(4))
-                .when(daydiff_expr > 91).then(pl.lit(3))
-                .when(daydiff_expr > 61).then(pl.lit(2))
-                .when(daydiff_expr > 30).then(pl.lit(1))
-                .otherwise(pl.lit(0))
-                .cast(pl.Int64)
-                .alias("MTHARR")
-            )
+                try:
+                    if isinstance(bldate, (int, float)):
+                        sas_base = datetime(1960, 1, 1)
+                        bldate_dt = sas_base + timedelta(days=int(bldate))
+                    else:
+                        bldate_dt = bldate
 
-            hpacc_df = hpacc_df.with_columns(mtharr_expr).select(need_cols)
+                    daydiff = (thisdate - bldate_dt).days
 
-        hpacc_df = hpacc_df.with_columns(pl.col("MTHARR").fill_null(0))
+                    if daydiff > 729: return int((daydiff/365)*12)
+                    elif daydiff > 698: return 23
+                    elif daydiff > 668: return 22
+                    elif daydiff > 638: return 21
+                    elif daydiff > 608: return 20
+                    elif daydiff > 577: return 19
+                    elif daydiff > 547: return 18
+                    elif daydiff > 516: return 17
+                    elif daydiff > 486: return 16
+                    elif daydiff > 456: return 15
+                    elif daydiff > 424: return 14
+                    elif daydiff > 394: return 13
+                    elif daydiff > 364: return 12
+                    elif daydiff > 333: return 11
+                    elif daydiff > 303: return 10
+                    elif daydiff > 273: return 9
+                    elif daydiff > 243: return 8
+                    elif daydiff > 213: return 7
+                    elif daydiff > 182: return 6
+                    elif daydiff > 151: return 5
+                    elif daydiff > 121: return 4
+                    elif daydiff > 91: return 3
+                    elif daydiff > 61: return 2
+                    elif daydiff > 30: return 1
+                    else: return 0
+                except:
+                    return 0
 
-        # ---- Normalize join key to String ----
+            hpacc_df = hpacc_df.with_columns(
+                pl.col("BLDATE").map_elements(calculate_mtharr, return_dtype=pl.Int64).alias("MTHARR")
+            ).select(["ACCTNO", "NOTENO", "PRODUCT", "BORSTAT", "BALANCE",
+                      "BLDATE", "ISSUEDT", "MTHARR", "BRANCH"])
+
         hpacc_df = hpacc_df.with_columns(
-            pl.col("ACCTNO").cast(pl.String, strict=False).str.strip_chars()
-            .alias("ACCTNO")
+            pl.col("MTHARR").fill_null(0)
         )
 
         print(f"PRODUCT column type: {hpacc_df['PRODUCT'].dtype}")
@@ -164,15 +146,14 @@ def eimhptop():
         (pl.col("PRODUCT").is_in(hpd_products)) &
         (pl.col("BALANCE") > 0)
     )
+
     print(f"After filtering: {len(hpacc_df)} records")
 
     if hpacc_df.is_empty():
         print("No records match the product filters. Exiting.")
         return
 
-    # ------------------------------------------------------------------
-    # 3. Branch abbreviation lookup
-    # ------------------------------------------------------------------
+    # 3. Merge with BRANCH abbreviation
     brhdata_df = None
     try:
         lkp_branch_paths = [
@@ -184,7 +165,7 @@ def eimhptop():
             cis_path / "LKP_BRANCH",
             cis_path / "LKP_BRANCH.txt",
             base / "../LKP_BRANCH",
-            base / "../../LKP_BRANCH",
+            base / "../../LKP_BRANCH"
         ]
 
         lkp_found = False
@@ -192,13 +173,11 @@ def eimhptop():
             if lkp_branch_path.exists():
                 print(f"Found LKP_BRANCH at: {lkp_branch_path}")
 
-                sas_candidate = lkp_branch_path
-                if sas_candidate.suffix != ".sas7bdat":
-                    sas_candidate = lkp_branch_path.with_suffix(".sas7bdat")
-
-                if sas_candidate.exists():
+                if lkp_branch_path.suffix == '.sas7bdat' or lkp_branch_path.with_suffix('.sas7bdat').exists():
                     try:
-                        brhdata_df, meta = pyreadstat.read_sas7bdat(str(sas_candidate))
+                        if lkp_branch_path.suffix != '.sas7bdat':
+                            lkp_branch_path = lkp_branch_path.with_suffix('.sas7bdat')
+                        brhdata_df, meta = pyreadstat.read_sas7bdat(str(lkp_branch_path))
                         brhdata_df = pl.from_pandas(brhdata_df)
                         lkp_found = True
                         print(f"Read LKP_BRANCH as SAS dataset with {len(brhdata_df)} records")
@@ -206,62 +185,59 @@ def eimhptop():
                     except Exception as e:
                         print(f"Error reading as SAS: {e}")
                         continue
+                else:
+                    try:
+                        with open(lkp_branch_path, 'r') as f:
+                            brh_lines = []
+                            lines = f.readlines()
 
-                try:
-                    with open(lkp_branch_path, "r") as f:
-                        lines = f.readlines()
-                    first_line = lines[0].strip() if lines else ""
-                    start_idx = 1 if (
-                        "BRANCH" in first_line.upper()
-                        or "BRABBR" in first_line.upper()
-                    ) else 0
-
-                    brh_lines = []
-                    for line in lines[start_idx:]:
-                        if not line.strip():
-                            continue
-                        if "\t" in line:
-                            parts = line.strip().split("\t")
-                        elif "," in line:
-                            parts = line.strip().split(",")
-                        else:
-                            parts = [p for p in line.strip().split(" ") if p]
-                        if len(parts) < 2:
-                            continue
-                        try:
-                            if parts[0].replace(".", "").isdigit():
-                                branch = float(parts[0]) if "." in parts[0] else int(parts[0])
-                                brabbr = parts[1].strip()
+                            first_line = lines[0].strip() if lines else ""
+                            if 'BRANCH' in first_line.upper() or 'BRABBR' in first_line.upper():
+                                start_idx = 1
                             else:
-                                branch = float(parts[1]) if "." in parts[1] else int(parts[1])
-                                brabbr = parts[0].strip()
-                            brh_lines.append({"BRANCH": branch, "BRABBR": brabbr})
-                        except (ValueError, IndexError):
-                            continue
+                                start_idx = 0
 
-                    if brh_lines:
-                        brhdata_df = pl.DataFrame(brh_lines)
-                        lkp_found = True
-                        print(f"Read LKP_BRANCH as flat file with {len(brhdata_df)} records")
-                        break
-                except Exception as e:
-                    print(f"Error reading as flat file: {e}")
-                    continue
+                            for line in lines[start_idx:]:
+                                if line.strip():
+                                    if '\t' in line:
+                                        parts = line.strip().split('\t')
+                                    elif ',' in line:
+                                        parts = line.strip().split(',')
+                                    else:
+                                        parts = [p for p in line.strip().split(' ') if p]
+
+                                    if parts and len(parts) >= 2:
+                                        try:
+                                            if parts[0].replace('.', '').isdigit():
+                                                branch = float(parts[0]) if '.' in parts[0] else int(parts[0])
+                                                brabbr = parts[1].strip()
+                                            else:
+                                                branch = float(parts[1]) if '.' in parts[1] else int(parts[1])
+                                                brabbr = parts[0].strip()
+                                            brh_lines.append({"BRANCH": branch, "BRABBR": brabbr})
+                                        except (ValueError, IndexError):
+                                            continue
+
+                            if brh_lines:
+                                brhdata_df = pl.DataFrame(brh_lines)
+                                lkp_found = True
+                                print(f"Read LKP_BRANCH as flat file with {len(brhdata_df)} records")
+                                break
+                    except Exception as e:
+                        print(f"Error reading as flat file: {e}")
+                        continue
 
         if not lkp_found or brhdata_df is None or brhdata_df.is_empty():
             print("LKP_BRANCH file not found or empty - using branch codes without abbreviation")
             unique_branches = hpacc_df["BRANCH"].unique().to_list()
             brh_lines = []
             for branch in unique_branches:
-                if branch is None:
-                    continue
-                if isinstance(branch, float) and branch.is_integer():
-                    branch_int = int(branch)
-                elif isinstance(branch, (int, float)):
-                    branch_int = int(branch)
-                else:
-                    branch_int = branch
-                brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
+                if branch is not None:
+                    if isinstance(branch, float) and branch.is_integer():
+                        branch_int = int(branch)
+                    else:
+                        branch_int = branch
+                    brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
             brhdata_df = pl.DataFrame(brh_lines)
             print(f"Created default branch mapping with {len(brhdata_df)} records")
 
@@ -270,37 +246,29 @@ def eimhptop():
         unique_branches = hpacc_df["BRANCH"].unique().to_list()
         brh_lines = []
         for branch in unique_branches:
-            if branch is None:
-                continue
-            if isinstance(branch, float) and branch.is_integer():
-                branch_int = int(branch)
-            elif isinstance(branch, (int, float)):
-                branch_int = int(branch)
-            else:
-                branch_int = branch
-            brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
+            if branch is not None:
+                if isinstance(branch, float) and branch.is_integer():
+                    branch_int = int(branch)
+                else:
+                    branch_int = branch
+                brh_lines.append({"BRANCH": branch, "BRABBR": f"BR{branch_int}"})
         brhdata_df = pl.DataFrame(brh_lines)
         print(f"Created default branch mapping with {len(brhdata_df)} records")
 
     if brhdata_df is not None and not brhdata_df.is_empty():
-        brhdata_df = brhdata_df.with_columns(pl.col("BRANCH").cast(pl.Float64))
-        hpacc_df = hpacc_df.with_columns(pl.col("BRANCH").cast(pl.Float64))
+        brhdata_df = brhdata_df.with_columns(
+            pl.col("BRANCH").cast(pl.Float64)
+        )
+
         hpacc_df = hpacc_df.sort("BRANCH")
         brhdata_df = brhdata_df.sort("BRANCH")
         hpacc_df = hpacc_df.join(brhdata_df, on="BRANCH", how="left")
     else:
-        hpacc_df = hpacc_df.with_columns(pl.lit("UNK").alias("BRABBR"))
-
-    # ------------------------------------------------------------------
-    # 4. Merge with CIS
-    # ------------------------------------------------------------------
-    if not cis_ok or hpcis_df.is_empty():
-        print(
-            "FATAL: CIS data unavailable/empty "
-            f"({cis_file_name}). Cannot join account holders. Exiting."
+        hpacc_df = hpacc_df.with_columns(
+            pl.lit("UNK").alias("BRABBR")
         )
-        return
 
+    # 4. Merge with CIS
     hpcis_df = hpcis_df.sort("ACCTNO")
     hpacc_df = hpacc_df.sort("ACCTNO")
     hpacc_df = hpacc_df.join(hpcis_df, on="ACCTNO", how="inner")
@@ -311,30 +279,23 @@ def eimhptop():
 
     print(f"After CIS merge: {len(hpacc_df)} records")
 
-    # ------------------------------------------------------------------
     # 5. Summarize by BRANCH and ICNO
-    # ------------------------------------------------------------------
     hpacc_df = hpacc_df.sort(["BRANCH", "ICNO"])
     hpic_df = hpacc_df.group_by(["BRANCH", "ICNO"]).agg(
         pl.sum("BALANCE").alias("BALANCE_SUM")
     )
 
-    # ------------------------------------------------------------------
     # 6. Top 10 customers per branch
-    # ------------------------------------------------------------------
-    hpic_df = hpic_df.sort(
-        ["BRANCH", "BALANCE_SUM"], descending=[False, True]
-    )
+    hpic_df = hpic_df.sort(["BRANCH", "BALANCE_SUM"], descending=[False, True])
+
     hpic_df = hpic_df.with_columns(
         pl.int_range(1, pl.len() + 1).over("BRANCH").alias("N")
     ).filter(pl.col("N") <= 10)
 
     hpic_df = hpic_df.rename({"BALANCE_SUM": "TOTBAL"}).sort(["BRANCH", "ICNO"])
     hpacc_df = hpacc_df.sort(["BRANCH", "ICNO"])
-    hpacc1_df = hpacc_df.join(
-        hpic_df.select(["BRANCH", "ICNO", "TOTBAL"]),
-        on=["BRANCH", "ICNO"], how="inner",
-    )
+    hpacc1_df = hpacc_df.join(hpic_df.select(["BRANCH", "ICNO", "TOTBAL"]),
+                             on=["BRANCH", "ICNO"], how="inner")
 
     hpacc1_df = hpacc1_df.with_columns([
         pl.col("MTHARR").fill_null(0),
@@ -345,42 +306,41 @@ def eimhptop():
         pl.col("ISSUEDT").fill_null(0),
     ])
 
-    hpacc1_df = hpacc1_df.sort(
-        ["BRANCH", "TOTBAL", "ICNO", "ACCTNO"],
-        descending=[False, True, False, False],
-    )
+    hpacc1_df = hpacc1_df.sort(["BRANCH", "TOTBAL", "ICNO", "ACCTNO"],
+                              descending=[False, True, False, False])
 
-    # ------------------------------------------------------------------
-    # 7. Generate report
-    # ------------------------------------------------------------------
-    generate_hp_report(hpacc1_df, rdate, output_path)
+    # 7. Generate Islamic bank report with production formatting
+    generate_islamic_hp_report(hpacc1_df, rdate, output_path)
+
     print(f"Processing complete. Top {len(hpacc1_df)} records identified.")
     print(f"Report saved to: {output_path}")
 
 
 # ---------------------------------------------------------------------------
-# Report formatting constants
+# Report formatting constants - derived by measuring the actual production
+# text output column-by-column. Every printed line is padded/truncated to
+# LINE_WIDTH, and the first character of each line is the legacy ASA
+# carriage-control character (' ' = single space, '0' = double space,
+# '1' = start new page).
 # ---------------------------------------------------------------------------
 LINE_WIDTH = 130
 
-ACCTNO_W = 12
-NOTENO_W = 7
-NAME_W = 31
-TYPE_W = 5
-STATUS_W = 7
-BALANCE_W = 18
-MTHARR_W = 7
-MTHARR_GAP = 5
-DATE_W = 8
+ACCTNO_W = 12   # columns 1-12  (after the 1-char control column)
+NOTENO_W = 7    # columns 13-19
+NAME_W = 31     # columns 20-50 (name truncated to 30 chars, then padded to 31)
+TYPE_W = 5      # columns 51-55
+STATUS_W = 7    # columns 56-62
+BALANCE_W = 18  # columns 63-80
+MTHARR_W = 7    # right-justified value
+MTHARR_GAP = 5  # spaces after the MTHARR value, before the date
+DATE_W = 8      # columns 93-100
 
 
-def generate_hp_report(df, rdate, output_path):
+def generate_islamic_hp_report(df, rdate, output_path):
     """Generate formatted report matching production output exactly."""
     if df.is_empty():
         print("No data to report")
         return
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     branches = df["BRANCH"].unique().to_list()
 
@@ -397,23 +357,27 @@ def generate_hp_report(df, rdate, output_path):
 
             page_num += 1
 
+            # Branch code (3 digit, zero padded)
             if isinstance(branch, float) and branch.is_integer():
                 branch_code = int(branch)
             else:
                 branch_code = int(branch) if branch is not None else 0
 
+            # New-page control line ('1' carriage control, blank content)
             f.write(pad("1") + "\n")
 
-            line1 = " PUBLIC BANK BERHAD" + " " * 61 + f"{rdate}  PAGE NO : {page_num}"
+            # Page banner - exact spacing matched to production
+            line1 = " PUBLIC ISLAMIC BANK BERHAD" + " " * 53 + f"{rdate}  PAGE NO : {page_num}"
             f.write(pad(line1) + "\n")
 
-            line2 = (" TOP TEN LARGE ACCOUNTS FOR HPD (CONVENTIONAL & AITAB) AS AT "
-                     + rdate)
+            line2 = " TOP TEN LARGE ACCOUNTS FOR HPD (CONVENTIONAL & AITAB) AS AT " + rdate
             f.write(pad(line2) + "\n")
 
-            f.write(pad(" REPORT ID: EIMHPTOP") + "\n")
+            f.write(pad(" REPORT ID: EIIHPTOP") + "\n")
+
             f.write(pad(f"0BRANCH CODE= {branch_code:03d}") + "\n")
 
+            # Column headers - exact spacing from production
             f.write(pad("0            NOTE                                 LOAN  BORROWER                  MONTH      ISSUE") + "\n")
             f.write(pad(" MNI NO      NO     NAME                          TYPE  STATUS        NET BALANCE PASS DUE   DATE") + "\n")
             f.write(pad(" " + "-" * 104) + "\n")
@@ -426,57 +390,65 @@ def generate_hp_report(df, rdate, output_path):
                 ic_total = 0
 
                 for row in ic_df.iter_rows(named=True):
+                    # ACCTNO - 12 chars, left aligned
                     acctno_raw = str(row.get('ACCTNO', '') or '')
                     acctno = acctno_raw.split('.')[0] if '.' in acctno_raw else acctno_raw
                     acctno = acctno.ljust(ACCTNO_W)
 
+                    # NOTENO - 7 chars, left aligned
                     noteno_raw = str(row.get('NOTENO', '') or '')
                     noteno = noteno_raw.split('.')[0] if '.' in noteno_raw else noteno_raw
                     noteno = noteno.ljust(NOTENO_W)
 
+                    # Customer name - truncate to 30 chars, pad to 31
                     custname = (str(row.get('CUSTNAME', '') or '')[:30]).ljust(NAME_W)
 
+                    # Product type - 5 chars, left aligned
                     product_raw = str(row.get('PRODUCT', '') or '')
                     product = product_raw.split('.')[0] if '.' in product_raw else product_raw
                     product = product.ljust(TYPE_W)
 
+                    # BORSTAT - 7 chars, left aligned
                     borstat = str(row.get('BORSTAT', '') or '').ljust(STATUS_W)
 
+                    # NET BALANCE - right aligned, comma separated, 2 decimals
                     balance_val = row.get('BALANCE', 0) or 0
                     balance = f"{balance_val:{BALANCE_W},.2f}"
 
+                    # PASS DUE (MTHARR) - right aligned then gap before date
                     mtharr_val = row.get('MTHARR', 0) or 0
                     mtharr = f"{int(mtharr_val):>{MTHARR_W}}" + " " * MTHARR_GAP
 
+                    # ISSUE DATE - 8 chars, left aligned
                     issdate = " " * DATE_W
                     issuedt_val = row.get('ISSUEDT')
                     if issuedt_val:
                         try:
-                            if isinstance(issuedt_val, datetime):
+                            if isinstance(issuedt_val, (datetime, pl.Date)):
                                 issdate = issuedt_val.strftime("%d%b%y").upper().ljust(DATE_W)
-                            elif isinstance(issuedt_val, (int, float)) and issuedt_val > 0:
+                            else:
                                 sas_base = datetime(1960, 1, 1)
-                                issdate = (sas_base + timedelta(days=int(issuedt_val))).strftime("%d%b%y").upper().ljust(DATE_W)
+                                if isinstance(issuedt_val, (int, float)) and issuedt_val > 0:
+                                    issdate = (sas_base + timedelta(days=int(issuedt_val))).strftime("%d%b%y").upper().ljust(DATE_W)
                         except Exception:
                             issdate = " " * DATE_W
 
-                    detail_line = (
-                        f" {acctno}{noteno}{custname}{product}{borstat}"
-                        f"{balance}{mtharr}{issdate}"
-                    )
+                    detail_line = f" {acctno}{noteno}{custname}{product}{borstat}{balance}{mtharr}{issdate}"
                     f.write(pad(detail_line) + "\n")
 
                     ic_total += row.get('BALANCE', 0) or 0
                     branch_total += row.get('BALANCE', 0) or 0
 
+                # ICNO total block - exact spacing matched to production
                 f.write(pad(" " * 65 + "-" * 16) + "\n")
                 f.write(pad(" " * 58 + f"TOTAL:{ic_total:17,.2f}") + "\n")
                 f.write(pad(" " * 65 + "=" * 16) + "\n")
 
+            # Branch total block - exact spacing matched to production
             f.write(pad(" " * 65 + "-" * 16) + "\n")
             f.write(pad(" " * 51 + f"BRANCH TOTAL:{branch_total:17,.2f}") + "\n")
             f.write(pad(" " * 65 + "=" * 16) + "\n")
 
 
 if __name__ == "__main__":
-    eimhptop()
+    eiihptop()
