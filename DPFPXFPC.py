@@ -484,3 +484,176 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+error:
+
+*****************************************************
+* Job:      EIMIR104                                *
+* Location: /sas/pythonITD/mis/Job                  *
+*                                                   *
+* Modified: Thursday, October 22, 2026, 05:10:51 PM *
+*****************************************************
+Program start : 2027/01/01 17:28:09
+
+1	"""
+2	from pathlib import Path
+3	from datetime import datetime, timedelta
+4	import pyreadstat
+5	import polars as pl
+6	from typing import Dict, List
+7	import numpy as np
+8	BASE_PATH = Path(".")
+9	LOANTEMP_PATH = BASE_PATH / "/dwh/dwh_m/tempsource"
+10	LKP_PATH = BASE_PATH / "/sasdata/rawdata/lookup"
+11	OUTPUT_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR/EIMIR104"
+12	CCDTXT2_PATH = BASE_PATH / "/host_pq/mis/output/report/EIMIR"
+13	OUTPUT_PATH.mkdir(parents=True, exist_ok=True)
+14	CCDTXT2_PATH.mkdir(parents=True, exist_ok=True)
+15	def process_repdate() -> Dict[str, str]:
+16	def load_branch_data() -> pl.DataFrame:
+17	def load_loan_data() -> pl.DataFrame:
+18	def extract_census9(census_value: float) -> str:
+19	def categorize_npl_loans_17bucket(loan_df: pl.DataFrame, hpd_list: List[str]) -> pl.DataFrame:
+20	def generate_ccdtxt2_report(npl_df: pl.DataFrame, branch_df: pl.DataFrame,
+21	                            category_type: str, report_date: str,
+22	                            prog_id: str, output_file: Path):
+23	def _write_report_header(f, prog_id: str, category_type: str, report_date: str):
+24	def _write_branch_detail(f, branch_sum: Dict):
+25	def _write_grand_totals(f, branch_summaries: List[Dict]):
+26	def main():
+27	if __name__ == "__main__":
+28	    main()
+29	    print("=" * 60)
+============================================================
+30	    print("EIMIR104 SAS to Python Conversion - 17-Bucket NPL Report")
+EIMIR104 SAS to Python Conversion - 17-Bucket NPL Report
+31	    print("CCDTXT2 Format Output (appended to shared CCDTXT2.txt)")
+CCDTXT2 Format Output (appended to shared CCDTXT2.txt)
+32	    print("=" * 60)
+============================================================
+33	    HPD_LIST = ["110", "115", "700", "705"]
+34	    print("\n1. Processing REPTDATE...")
+
+1. Processing REPTDATE...
+35	    variables = process_repdate()
+36	    repdate = datetime.now() - timedelta(days=1)
+37	        'RDATE': repdate.strftime("%d%m%y"),  # DDMMYY8.
+38	        'REPTYEAR': str(repdate.year),        # YEAR4.
+39	        'REPTMON': f"{repdate.month:02d}",    # Z2.
+40	        'REPTDAY': f"{repdate.day:02d}",      # Z2.
+41	        'REPTDATE': repdate.strftime("%d/%m/%Y"),  # DD/MM/YYYY for display
+42	        'REPTDATE_DISPLAY': repdate.strftime("%d/%m/%Y")  # For header
+43	    return {
+44	    print(f"   Report Date: {variables['RDATE']}")
+   Report Date: 311226
+45	    print("\n2. Loading loan data from loantemp_iccd2.sas7bdat...")
+
+2. Loading loan data from loantemp_iccd2.sas7bdat...
+46	    try:
+47	        loan_df = load_loan_data()
+48	    loan_path = LOANTEMP_PATH / "loantemp_iccd2.sas7bdat"
+49	    if not loan_path.exists():
+50	    df_pd, meta = pyreadstat.read_sas7bdat(loan_path)
+51	    df = pl.from_pandas(df_pd)
+52	    print(f"   Loaded {len(df)} loan records")
+   Loaded 641860 loan records
+53	    print(f"   Columns: {df.columns[:10]}...")
+   Columns: ['ACCTNO', 'NAME', 'NOTENO', 'CURBAL', 'COLLDESC', 'CENSUS', 'ORGBAL', 'FEEDUE', 'LOANSTAT', 'BORSTAT']...
+54	    if "BRANCH" in df.columns:
+55	        df = df.with_columns(pl.col("BRANCH").cast(pl.Float64))
+56	    return df
+57	    print("\n3. Loading branch data from LKP_BRANCH...")
+
+3. Loading branch data from LKP_BRANCH...
+58	    branch_df = load_branch_data()
+59	    branch_path = LKP_PATH / "LKP_BRANCH"
+60	    if not branch_path.exists():
+61	    branches = []
+62	    with open(branch_path, 'r') as f:
+63	        for line in f:
+64	            if len(line.strip()) >= 6:
+65	                branch_code = line[0:3].strip()
+66	                brhcode = line[3:6].strip()
+67	                if branch_code and brhcode:
+68	                    try:
+69	                        branches.append({
+70	                            "BRANCH": int(branch_code),
+71	                    except ValueError:
+72	                        continue
+73	    df = pl.DataFrame(branches) if branches else pl.DataFrame(
+74	        schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8}
+75	    print(f"   Loaded {len(df)} branch records")
+   Loaded 0 branch records
+76	    return df
+77	    print("\n4. Categorizing NPL loans (17-bucket)...")
+
+4. Categorizing NPL loans (17-bucket)...
+78	    npl_categorized = categorize_npl_loans_17bucket(loan_df, HPD_LIST)
+79	    filtered_df = loan_df.filter(
+80	        (pl.col("BALANCE") > 0) & (pl.col("BORSTAT") != "Z")
+81	    filtered_df = filtered_df.with_columns(
+82	        pl.col("CENSUS").map_elements(extract_census9, return_dtype=pl.Utf8).alias("CENSUS9")
+83	    if census_value is None or np.isnan(census_value):
+84	    formatted = f"{census_value:8.2f}"  # 8.2 format with spaces
+85	    return formatted[6] if len(formatted) >= 7 else ' '
+86	    npl_candidates = filtered_df.filter(
+87	        (pl.col("ARREAR") > 3) |
+88	        (pl.col("BORSTAT").is_in(["R", "I", "F"])) |
+89	        (pl.col("CENSUS9") == "9") |
+90	        (pl.col("USER5") == "N")
+91	    categorized_rows = []
+92	    def create_npl_category(df_condition, cat, type_name, product_list):
+93	    cat_a = create_npl_category(
+94	        pl.col("PRODUCT").is_in([380, 381, 700, 705, 720, 725]),
+95	        "A", "(HPD-C)", [380, 381, 700, 705, 720, 725]
+96	        final_condition = df_condition & (
+97	            pl.col("BORSTAT").is_in(["R", "I", "F"]) |
+98	            (pl.col("ARREAR") > 3) |
+99	            (pl.col("USER5") == "N")
+100	        cat_df = npl_candidates.filter(final_condition)
+101	        if len(cat_df) > 0:
+102	        return None
+103	    if cat_a is not None:
+104	    cat_b = create_npl_category(
+105	        pl.col("PRODUCT").is_in([380, 381]),
+106	        "B", "(HP 380/381)", [380, 381]
+107	    if cat_b is not None:
+108	    cat_c = create_npl_category(
+109	        pl.col("PRODUCT").is_in([103, 104, 107, 108, 128, 130, 131, 132]),
+110	        "C", "(AITAB)", [103, 104, 107, 108, 128, 130, 131, 132]
+111	            return cat_df.with_columns([
+112	                pl.lit(cat).alias("CAT"),
+113	                pl.lit(type_name).alias("TYPE")
+114	    if cat_c is not None:
+115	        categorized_rows.append(cat_c)
+116	    hpd_numbers = [int(x.strip("'")) for x in hpd_list]
+117	    cat_d = create_npl_category(
+118	        pl.col("PRODUCT").is_in(hpd_numbers),
+119	        "D", "(-HPD-)", hpd_numbers
+120	    if cat_d is not None:
+121	        categorized_rows.append(cat_d)
+122	    if categorized_rows:
+123	        return pl.concat(categorized_rows, how="vertical").sort(["BRANCH"])
+124	    print(f"   NPL candidates: {len(npl_categorized)}")
+   NPL candidates: 2162
+125	    if len(npl_categorized) == 0:
+126	    print("\n5. Generating CCDTXT2 report and appending to shared CCDTXT2.txt...")
+
+5. Generating CCDTXT2 report and appending to shared CCDTXT2.txt...
+127	    ccdtxt2_output = CCDTXT2_PATH / "CCDTXT2.txt"
+128	    for cat in sorted(npl_categorized["CAT"].unique().to_list()):
+129	        cat_data = npl_categorized.filter(pl.col("CAT") == cat)
+130	        type_series = cat_data["TYPE"].drop_nulls()
+131	        cat_type = type_series.first() if len(type_series) > 0 else ""
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIMIR104.py", line 486, in <module>
+    main()
+  File "/sas/pythonITD/mis/Job/EIMIR104.py", line 426, in main
+    cat_type = type_series.first() if len(type_series) > 0 else ""
+AttributeError: 'Series' object has no attribute 'first'
+
+Total time elapsed : 00:00:24
+Program end : 2027/01/01 17:28:34
+
