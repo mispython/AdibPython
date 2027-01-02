@@ -3,7 +3,7 @@
 Program  : EIBWSIBC.py
 Purpose  : Build ELDS SIBC (BNMSIBC) warehouse dataset from two ELDS text
            files (BNMSIBC1 and BNMSIBC2), validate their extract dates,
-           enrich with branch reference data, and write a named Parquet
+           enrich with branch reference data, and write a named SAS
            dataset (SIBC<MM><YY><WK>) for EDW consumption.
 
 SAS Original : EIBWSIBC
@@ -17,8 +17,8 @@ Inputs  : ELDSTXT  - SAP.PBB.ELDS.BNMSIBC1.TEXT(0)  (fixed-width text)
           ELDSTX2  - SAP.PBB.ELDS.BNMSIBC2.TEXT(0)  (fixed-width text)
           BRH      - SAP.RBP2.B033.PBB.BRANCH        (fixed-width text)
 
-Outputs : SIBC<MM><YY><WK>.parquet  - <OUTPUT_DIR>/SIBC<MM><YY><WK>.parquet
-                                       Named warehouse dataset (Parquet).
+Outputs : ELDS.SIBC<MM><YY><WK>    - <SAS_LIB_PATH>/sibc<mm><yy><wk>.sas7bdat
+                                       Named warehouse dataset, written via saspy.
 
 Notes   :
   - REPTDATE is derived from TODAY() using week-band logic (no file input).
@@ -33,7 +33,7 @@ Notes   :
   - PROC CPORT / FTP transfer is a mainframe infrastructure operation and
     is not replicated here; see stub below.
   - ELDS2.SIBC<...> (SAP.PBB.SIBC.SBDATAWH) is the permanent warehouse
-    copy; represented as the single output Parquet file.
+    copy; represented as the single output SAS dataset.
 """
 
 # Lets "date | None" annotations run on Python 3.7 - 3.9. Must stay first import.
@@ -44,6 +44,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
+import saspy
 
 # ---------------------------------------------------------------------------
 # PATH CONFIGURATION
@@ -56,6 +57,28 @@ ELDSTX2_PATH = INPUT_DIR / "BNMSIBC2.txt"       # SAP.PBB.ELDS.BNMSIBC2.TEXT(0)
 BRH_PATH     = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBWSIBC/LKP_BRANCH")          # SAP.RBP2.B033.PBB.BRANCH
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# SAS OUTPUT CONFIGURATION
+# ---------------------------------------------------------------------------
+SAS_CFGNAME  = None               # config name in sascfg_personal.py; None = default
+SAS_LIBREF   = "ELDS"
+SAS_LIB_PATH = str(OUTPUT_DIR)    # must be a path that the SAS server can write to
+
+# SAS character lengths, taken from the input layouts
+CHAR_LENGTHS = {
+    "AANO": 13, "FACCODE": 10, "FACILI": 30, "BNMEFF": 8, "APPRIC": 200,
+    "AVPRIC": 200, "PRICING": 8, "NEWIC": 12, "CPARTY": 3, "LNTYPE": 15,
+    "CPRELAT": 100, "CPRELAS": 100, "CPSTAFF": 50, "CPDITOR": 3,
+    "CPSTFID": 5, "CPBRHO": 11, "STATUS": 25, "APVBY": 60, "APVBY2": 60,
+    "APVDES1": 25, "APVDES2": 25, "REASONS": 200, "ICREASON": 9,
+    "SMENAME1": 60, "SMENAME2": 60, "TRANBR": 3, "TRANREG": 4,
+    "ADVANCES": 1, "PRODUCT": 3, "STATE": 3, "GREENTCO": 1, "BIOTCO": 1,
+    "SMEIP": 1, "SME1INCR": 1, "SMEMSC": 1, "STRUPCO_2YR": 1,
+    "CTRY_INCORP": 2, "STRUPCO_3YR": 2, "NAME": 150,
+    "LN_UTILISE_LOCAT_CD": 2, "CLIMATE_PRIN_TAXONOMY_CLASS": 5,
+    "SOURCE_INCOME_CURRENCY_CD": 3,
+}
 
 # ---------------------------------------------------------------------------
 # LOGGING
@@ -748,6 +771,50 @@ def build_sibc(
 
 
 # ---------------------------------------------------------------------------
+# STEP 6 – Write SIBC as a SAS dataset through saspy
+# ---------------------------------------------------------------------------
+
+def write_sas_dataset(df: pl.DataFrame, table: str) -> None:
+    """Write df to <SAS_LIBREF>.<table>; raise if SAS did not create it fully."""
+    date_cols = [name for name, dtype in df.schema.items() if dtype == pl.Date]
+
+    sas = saspy.SASsession(cfgname=SAS_CFGNAME) if SAS_CFGNAME else saspy.SASsession()
+    try:
+        sas.submit(f'libname {SAS_LIBREF} "{SAS_LIB_PATH}";')
+        if int(sas.symget("SYSLIBRC")) != 0:
+            raise RuntimeError(f"SAS cannot assign library path: {SAS_LIB_PATH}")
+
+        result = sas.df2sd(
+            df.to_pandas(),
+            table=table,
+            libref=SAS_LIBREF,
+            datetimes={col: "date" for col in date_cols},    # SAS dates, not datetimes
+            outfmts={col: "DATE9." for col in date_cols},
+            char_lengths=CHAR_LENGTHS,
+            encode_errors="replace",
+        )
+
+        # SYSCC above 4 means SAS reported an error in this session
+        if result is None or int(sas.symget("SYSCC")) > 4:
+            log.error(sas.lastlog())
+            raise RuntimeError(f"SAS failed to write {SAS_LIBREF}.{table}")
+
+        sas.submit(
+            "proc sql noprint; select nobs into :SIBC_NOBS trimmed "
+            "from dictionary.tables "
+            f"where libname='{SAS_LIBREF}' and memname='{table.upper()}'; quit;"
+        )
+        nobs = int(sas.symget("SIBC_NOBS"))
+        if nobs != len(df):
+            raise RuntimeError(f"Row count mismatch: SAS={nobs}, Python={len(df)}")
+
+        log.info("SAS dataset written: %s.%s in %s  (%d rows)",
+                 SAS_LIBREF, table, SAS_LIB_PATH, nobs)
+    finally:
+        sas.endsas()
+
+
+# ---------------------------------------------------------------------------
 # PROC CPORT / FTP STUB
 # ---------------------------------------------------------------------------
 # SAS:
@@ -759,12 +826,12 @@ def build_sibc(
 # to the transport file SAP.PBB.SIBC.SBDATAWH.SBFTP for subsequent SFTP
 # transfer to the EDW landing zone.
 # This is a mainframe-only infrastructure operation.  In the Python
-# pipeline the output Parquet file serves as the equivalent and should
+# pipeline the output SAS dataset serves as the equivalent and should
 # be transferred to the EDW via the appropriate modern file-transfer
 # mechanism (SFTP / Azure Blob / etc.).
 #
 # ELDS2.SIBC<...> (SAP.PBB.SIBC.SBDATAWH) is the permanent warehouse
-# library copy; represented here by the single output Parquet file.
+# library copy; represented here by the single output SAS dataset.
 
 
 # ---------------------------------------------------------------------------
@@ -804,12 +871,9 @@ def main() -> None:
 
     # Dataset name mirrors SAS: SIBC&REPTMON&REPTYEAR&NOWK
     dataset_name = f"SIBC{reptmon}{reptyear}{nowk}"
-    parquet_path = OUTPUT_DIR / f"{dataset_name}.parquet"
 
-    # Write ELDS1.SIBC<...> and ELDS2.SIBC<...> (both the same data;
-    # represented by a single Parquet output)
-    sibc_df.write_parquet(parquet_path)
-    log.info("Parquet dataset written: %s  (%d rows)", parquet_path, len(sibc_df))
+    # --- Step 6: Write the SAS dataset ---
+    write_sas_dataset(sibc_df, dataset_name)
 
     # --- PROC CPORT / FTP: not replicated — see stub comment above ---
 
