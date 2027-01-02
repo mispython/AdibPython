@@ -1,1178 +1,854 @@
 #!/usr/bin/env python3
 """
-EIIMLCRM - BNM LCR (Liquidity Coverage Ratio) Reporting for Islamic Banking
-Consolidates Islamic deposits & treasury positions for BNM LCR reporting.
-Outputs: LCR reports by currency with customer categorization (08/19/29/39/49/59)
+Program  : EIBWSIBC.py
+Purpose  : Build ELDS SIBC (BNMSIBC) warehouse dataset from two ELDS text
+           files (BNMSIBC1 and BNMSIBC2), validate their extract dates,
+           enrich with branch reference data, and write a named Parquet
+           dataset (SIBC<MM><YY><WK>) for EDW consumption.
 
-Python conversion of SAS EIIMLCRM program
-- Uses pyreadstat to read .sas7bdat files
-- Uses PBBELF.py and PBLCRFMT.py for format definitions
-- Reports calculated from datetime.now() - timedelta(days=14)
-- Outputs tab-delimited text files
+SAS Original : EIBWSIBC
+SMR          : 2008-147 (ELDS FOLDER)
+Migrated to  : Python / Polars / DuckDB
+
+External Dependencies (JCL):
+  FTPEL31D, FTPEL31C, FTPEL31B, FTPEL31A  (upstream FTP jobs, not replicated)
+
+Inputs  : ELDSTXT  - SAP.PBB.ELDS.BNMSIBC1.TEXT(0)  (fixed-width text)
+          ELDSTX2  - SAP.PBB.ELDS.BNMSIBC2.TEXT(0)  (fixed-width text)
+          BRH      - SAP.RBP2.B033.PBB.BRANCH        (fixed-width text)
+
+Outputs : SIBC<MM><YY><WK>.parquet  - <OUTPUT_DIR>/SIBC<MM><YY><WK>.parquet
+                                       Named warehouse dataset (Parquet).
+
+Notes   :
+  - REPTDATE is derived from TODAY() using week-band logic (no file input).
+  - YEARCUTOFF=1950 applies to all two-digit year parsing.
+  - $UPCASE informats applied at read time via .upper().
+  - COMMA15./COMMA25./COMMA11. informats: strip commas, parse as float.
+  - TRUNCOVER on ELDSTXT: short lines are padded rather than causing errors.
+  - ELN1/ELN2 are sorted and merged by AANO+STATUS; NODUPKEY dedup applied.
+  - AMOUNT logic: for STATUS='APPLIED', if AMOUNT (=CHNGLMT) is null/0,
+    fall back to AMOUNTX.
+  - BRH merge: keep only SIBC records that match a branch (IN=A semantics).
+  - PROC CPORT / FTP transfer is a mainframe infrastructure operation and
+    is not replicated here; see stub below.
+  - ELDS2.SIBC<...> (SAP.PBB.SIBC.SBDATAWH) is the permanent warehouse
+    copy; represented as the single output Parquet file.
 """
 
-import pyreadstat
-import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta, date
-import os
+import sys
+import logging
+from datetime import date, timedelta
 from pathlib import Path
 
-# Import from existing format libraries
-from KALMLIQ import process_k1tbl, process_k3tbl, process_k1tbx, process_k3tbl3, build_ktblall
-from PBBELF import format_ctype, format_brchcd
-from PBLCRFMT import (
-    remfmt, cmmfmt, remfmx,
-    lcrcdequ_fmt, lcrcdmni_fmt, lcrcdmniopr_fmt,
-    lcrcdgl_fmt, lcrcdglccy_fmt, lcrcdgloth_fmt,
-    lcrcdigl_fmt, lcrcdiglccy_fmt, colid_fmt, bnmcd_fmt
+import polars as pl
+
+# ---------------------------------------------------------------------------
+# PATH CONFIGURATION
+# ---------------------------------------------------------------------------
+INPUT_DIR  = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBWSIBC")
+OUTPUT_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBWSIBC")
+
+ELDSTXT_PATH = INPUT_DIR / "BNMSIBC1.txt"       # SAP.PBB.ELDS.BNMSIBC1.TEXT(0)
+ELDSTX2_PATH = INPUT_DIR / "BNMSIBC2.txt"       # SAP.PBB.ELDS.BNMSIBC2.TEXT(0)
+BRH_PATH     = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIBWSIBC/LKP_BRANCH")          # SAP.RBP2.B033.PBB.BRANCH
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# LOGGING
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
+log = logging.getLogger(__name__)
 
-# =============================================================================
-# CONFIGURATION
-# =============================================================================
-PATHS = {
-    'LCR': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/lcr/',
-    'CISDP': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/cisdp/',
-    'CISCA': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/cisca/',
-    'LIST': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/list/',
-    'SME': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/',
-    'OUTPUT': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIIMLCRM/',
-    'TEMPLATE': '/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/input/prod/EIIMLCRM/'
-}
+# ---------------------------------------------------------------------------
+# DATE HELPERS  (OPTIONS YEARCUTOFF=1950)
+# ---------------------------------------------------------------------------
+SAS_EPOCH = date(1960, 1, 1)
 
-for path in PATHS.values():
-    Path(path).mkdir(parents=True, exist_ok=True)
 
-# =============================================================================
-# CUSTOMER CATEGORY MAPPINGS (from original SAS code)
-# =============================================================================
-# LCR Customer mappings (CUST)
-CUST_MAP = [
-    (['KWSP', 'KWAP', 'KWAN', 'LEMTAB'], None, '39'),  # Special treasury
-    ([76, 77, 78, 95, 96], None, '08'),
-    ([41, 42, 43, 44, 46, 47, 48, 49, 51, 52, 53, 54, 65, 66, 67, 68, 69], None, '19'),
-    ([0, 45, 57, 59, 60, 61, 62, 63, 64, 75, 79, 85, 86, 87, 88, 89, 98, 99], None, '29'),
-    ([1, 71, 72, 73, 74, 90, 91, 92], None, '39'),
-    ([2, 3, 7, 12, 81, 82, 83, 84], None, '49'),
-    ([4, 5, 6, 13, 20] + list(range(30, 41)) + [17], None, '59'),
-]
+def parse_ddmmyy8(text: str) -> date | None:
+    """Parse DDMMYY8. format (e.g. '01032009').
 
-# NSFR Customer mappings (CUSX)
-CUSX_MAP = [
-    (['KWSP', 'KWSPKL', 'KWAP', 'KWAPKL', 'KWAN', 'KWANKL', 'LEMTAB', 'LEMTABKL'], None, '49'),
-    ([76, 77, 78, 95, 96], None, '08'),
-    ([41, 42, 43, 44, 46, 47, 48, 49, 51, 52, 53, 54, 65, 66, 67, 68, 69], None, '19'),
-    ([0, 17, 45, 57, 59, 60, 61, 62, 63, 64, 75, 79, 85, 86, 87, 88, 89, 98, 99], None, '29'),
-    ([1, 91], None, '39'),
-    ([71, 72, 73, 74, 90, 92], None, '49'),
-    ([2, 3, 4, 5, 6, 7, 12, 13, 20] + list(range(30, 41)) + [81, 82, 83, 84], None, '59'),
-]
-
-MGIA_PRODUCTS = [302, 315, 394, 396]
-
-# =============================================================================
-# UTILITY FUNCTIONS
-# =============================================================================
-def get_report_date():
-    """Calculate report date as yesterday (SAS equivalent of REPTDATE)"""
-    reptdate = datetime.now() - timedelta(days=14)
-    day = reptdate.day
-    
-    if day <= 8:
-        nowk = '1'
-    elif day <= 15:
-        nowk = '2'
-    elif day <= 22:
-        nowk = '3'
-    else:
-        nowk = '4'
-    
-    return {
-        'date': reptdate,
-        'nowk': nowk,
-        'mon': f"{reptdate.month:02d}",
-        'day': f"{reptdate.day:02d}",
-        'year': str(reptdate.year % 100).zfill(2),
-        'rdate': reptdate.strftime('%d%m%y'),
-        'fildt': reptdate.strftime('%d%m%y'),
-        'reptmon': f"{reptdate.month:02d}",
-        'reptyear': str(reptdate.year % 100).zfill(2),
-        'tdatetime': reptdate  # SAS &TDATE equivalent
-    }
-
-def read_sas7bdat(filepath):
-    """Read SAS dataset using pyreadstat"""
-    try:
-        if not os.path.exists(filepath):
-            print(f"  File not found: {filepath}")
-            return pd.DataFrame()
-        df, meta = pyreadstat.read_sas7bdat(filepath)
-        df.columns = [c.upper() for c in df.columns]
-        return df
-    except Exception as e:
-        print(f"  Warning: Cannot read {filepath}: {e}")
-        return pd.DataFrame()
-
-def read_walk_file(filepath):
-    """Read WALK.TXT file matching SAS INFILE WALK logic"""
-    records = []
-    try:
-        with open(filepath, 'r') as f:
-            for line in f:
-                if len(line) >= 62:
-                    set_id = line[1:20].strip()       # @002 SET_ID $19.
-                    amount_str = line[41:61].strip()   # @042 AMOUNT COMMA20.2
-                    sign = line[61:62].strip() if len(line) > 61 else ''  # @062 SIGN $1.
-                    
-                    try:
-                        amount = float(amount_str.replace(',', ''))
-                    except:
-                        amount = 0
-                    
-                    if sign == '':
-                        amount = -amount
-                    
-                    records.append({
-                        'SET_ID': set_id,
-                        'AMOUNT': amount,
-                        'SIGN': sign
-                    })
-    except Exception as e:
-        print(f"  Warning: Cannot read WALK.TXT: {e}")
-    
-    return pd.DataFrame(records)
-
-def get_cust_category(custno, custfiss, mapping, is_treasury=False):
+    SAS YEARCUTOFF=1950: two-digit years >= 50 map to 1950-1999;
+    00-49 map to 2000-2049.
     """
-    Apply customer category mapping matching SAS IF/ELSE logic.
-    Checks special customer names first, then custfiss codes.
-    """
-    custno_upper = str(custno).upper().strip() if custno else ''
-    
-    try:
-        custfiss_int = int(float(custfiss)) if pd.notna(custfiss) else -1
-    except (ValueError, TypeError):
-        custfiss_int = -1
-    
-    for names_or_codes, _, category in mapping:
-        if names_or_codes and isinstance(names_or_codes[0], str):
-            # Special customer name check
-            if custno_upper in [n.upper() for n in names_or_codes]:
-                return category
-        elif custfiss_int in names_or_codes:
-            return category
-    
-    return '29'  # Default
-
-def format_day_bucket_sas(days):
-    """Matching SAS REMFMT for day bucket"""
-    try:
-        d = float(days)
-    except:
-        d = 0
-    return '01' if d <= 1 else '02'
-
-def format_mth_bucket_sas(months):
-    """Matching SAS CMMFMT for month bucket"""
-    try:
-        m = float(months)
-    except:
-        m = 0
-    
-    if m <= 1:
-        return '01'
-    elif m <= 3:
-        return '02'
-    elif m <= 6:
-        return '03'
-    elif m <= 9:
-        return '04'
-    elif m <= 12:
-        return '05'
-    else:
-        return '10'
-
-def convert_sas_date_to_python(sas_date):
-    """Convert SAS date (days since 1960-01-01) to Python date"""
-    if pd.isna(sas_date):
+    text = text.strip()
+    if len(text) < 6:
         return None
     try:
-        if isinstance(sas_date, (datetime, date)):
-            return sas_date
-        if isinstance(sas_date, (int, float)):
-            return datetime(1960, 1, 1) + timedelta(days=int(sas_date))
-        return None
-    except:
-        return None
-
-def is_valid_date(value):
-    """Check if value is a valid date (not NaN, not zero)"""
-    if pd.isna(value):
-        return False
-    if isinstance(value, (int, float)) and value <= 0:
-        return False
-    return True
-
-# =============================================================================
-# TREASURY PROCESSING - Matching SAS ALLEQU DATA step
-# =============================================================================
-def process_treasury(rep_date):
-    """
-    Process Treasury data.
-    
-    SAS equivalent:
-    DATA ALLEQU;
-       SET LCR.K1TBL LCR.K3TBL;
-    RUN;
-    PROC SORT NODUPKEY; BY DEALREF; RUN;
-    
-    DATA ALLEQU LCR.EQU&REPTMON;
-       MERGE ALLEQU(IN=A) UTSAS;
-       BY DEALREF;
-       IF A;
-       ...
-    RUN;
-    """
-    print("Processing Treasury (ALLEQU)...")
-    
-    # Read UTSAS first (PROC SORT NODUPKEY; BY DEALREF;)
-    utsas_file = f"{PATHS['LCR']}utsas{rep_date['reptmon']}.sas7bdat"
-    utsas = read_sas7bdat(utsas_file)
-    if not utsas.empty:
-        utsas = utsas.drop_duplicates(subset=['DEALREF'], keep='first')
-        utsas = utsas.sort_values('DEALREF')
-        print(f"  UTSAS: {len(utsas)} records")
-    
-    # Read K1TBL and K3TBL (SET LCR.K1TBL LCR.K3TBL)
-    dfs = []
-    for tbl in ['k1tbl', 'k3tbl']:
-        df = read_sas7bdat(f"{PATHS['LCR']}{tbl}.sas7bdat")
-        if not df.empty:
-            dfs.append(df)
-    
-    if not dfs:
-        print("  No treasury data found")
-        return pd.DataFrame()
-    
-    allequ = pd.concat(dfs, ignore_index=True)
-    
-    # PROC SORT NODUPKEY; BY DEALREF;
-    allequ = allequ.drop_duplicates(subset=['DEALREF'], keep='first')
-    allequ = allequ.sort_values('DEALREF')
-    print(f"  Combined K1TBL+K3TBL: {len(allequ)} records")
-    
-    # MERGE ALLEQU(IN=A) UTSAS; BY DEALREF; IF A;
-    if not utsas.empty:
-        allequ = allequ.merge(utsas, on='DEALREF', how='left', suffixes=('', '_UTSAS'))
-    
-    # Process each record matching SAS DATA step logic
-    records = []
-    for _, row in allequ.iterrows():
-        custno = str(row.get('CUSTNO', '')).strip()
-        custfiss = row.get('CUSTFISS', np.nan)
-        
-        # IF CUSTFISS = . AND UTCTP NE '' THEN CUSTFISS=PUT(UTCTP,$CTYPE.);
-        if pd.isna(custfiss) and 'UTCTP' in row.index:
-            utctp = str(row.get('UTCTP', '')).strip()
-            if utctp:
-                formatted = format_ctype(utctp)
-                try:
-                    custfiss = int(formatted.strip())
-                except:
-                    custfiss = 0
-        
-        # CUSTNAME handling
-        custname = str(row.get('CUSTNAME', '')).strip()
-        if custname == '':
-            gwsname = str(row.get('GWSHN', '')).strip()
-            if gwsname:
-                custname = gwsname
-            else:
-                custname = custno
-        
-        # Customer categories (LCR - 15-894)
-        cust = get_cust_category(custno, custfiss, CUST_MAP, is_treasury=True)
-        
-        # Customer categories (NSFR)
-        cusx = get_cust_category(custno, custfiss, CUSX_MAP, is_treasury=True)
-        
-        # Maturity handling: IF REM30D = . THEN REM30D = REMMTH;
-        rem30d = row.get('REM30D', np.nan)
-        remmth = row.get('REMMTH', 1)
-        ori30d = row.get('ORI30D', np.nan)
-        
-        if pd.isna(rem30d):
-            rem30d = remmth
-        
-        # IF REM30D > 1 AND REMMTH > 1 THEN REM30D = REMMTH;
-        if rem30d > 1 and remmth > 1:
-            rem30d = remmth
-        
-        # Deal type: IF DEALTYPE = 'BQD' THEN DLTYPE = '01';
-        dltype = '01' if str(row.get('DEALTYPE', '')).strip() == 'BQD' else '00'
-        
-        # BIC: BIC = SUBSTR(BNMCODE,1,5);
-        bnmcode_raw = str(row.get('BNMCODE', ''))
-        bic = bnmcode_raw[:5] if len(bnmcode_raw) >= 5 else bnmcode_raw
-        
-        rem30d_bucket = format_day_bucket_sas(rem30d)
-        
-        # Special handling 15-1789
-        if (custno.upper() in ['AIM','PBL','PBLEUR','PBLNID','PBLUSD','PIVMYR','PBB',
-                                'PBBMYR','PBBUSD','CUST'] and 
-            cust == '49' and bic in ['95840','96840']):
-            
-            if not pd.isna(ori30d):
-                ori30d_bucket = format_day_bucket_sas(ori30d)
-                if ori30d_bucket > '05' and rem30d_bucket > '01':
-                    bnmcode = f"{bic}{cust}020200Y"
-                    nsfcode = f"{bic}{cusx}020200Y"
-                else:
-                    bnmcode = f"{bic}{cust}{rem30d_bucket}00{dltype}Y"
-                    nsfcode = f"{bic}{cusx}{rem30d_bucket}00{dltype}Y"
-            else:
-                bnmcode = f"{bic}{cust}{rem30d_bucket}00{dltype}Y"
-                nsfcode = f"{bic}{cusx}{rem30d_bucket}00{dltype}Y"
+        dd = int(text[0:2])
+        mm = int(text[2:4])
+        yy_raw = text[4:]
+        if len(yy_raw) == 2:
+            yy = int(yy_raw)
+            year = (1900 + yy) if yy >= 50 else (2000 + yy)
         else:
-            bnmcode = f"{bic}{cust}{rem30d_bucket}00{dltype}Y"
-            nsfcode = f"{bic}{cusx}{rem30d_bucket}00{dltype}Y"
-        
-        cmmcode = f"{bic}{cust}{format_mth_bucket_sas(remmth)}00{dltype}Y"
-        
-        # ICGRP: IF CUSTID NE '' THEN ICGRP = COMPRESS(CUSTID); ELSE ICGRP = COMPRESS(ICNO);
-        custid = str(row.get('CUSTID', '')).replace(' ', '')
-        icno = str(row.get('ICNO', '')).replace(' ', '')
-        icgrp = custid if custid != '' and custid != 'nan' else icno
-        
-        records.append({
-            'BIC': bic,
-            'BNMCODE': bnmcode,
-            'CMMCODE': cmmcode,
-            'CURCODE': str(row.get('CURCODE', 'MYR')).strip(),
-            'AMOUNT': float(row.get('AMOUNT', 0)),
-            'DEALREF': str(row.get('DEALREF', '')).strip(),
-            'DEALTYPE': dltype,
-            'CUSTFISS': custfiss if not pd.isna(custfiss) else 0,
-            'CUSTNO': custno,
-            'CUSTNAME': custname,
-            'REM30D': rem30d,
-            'REMMTH': remmth,
-            'ORI30D': ori30d if not pd.isna(ori30d) else 0,
-            'MATDT': str(row.get('MATDT', '')).strip(),
-            'CUSTID': custid,
-            'ICNO': icno,
-            'ACCTNO': str(row.get('ACCTNO', '')).strip(),
-            'CISNO': str(row.get('CISNO', '')).strip(),
-            'CISNAME': str(row.get('CISNAME', '')).strip(),
-            'ICGRP': icgrp,
-            'NSFCODE': nsfcode,
-            'SRC': 'TREASURY'
-        })
-    
-    df_result = pd.DataFrame(records)
-    print(f"  Treasury processed: {len(df_result)} records")
-    return df_result
+            year = int(yy_raw)
+        return date(year, mm, dd)
+    except (ValueError, IndexError):
+        return None
 
-# =============================================================================
-# BANKING PROCESSING - Matching SAS ALLMNI DATA step
-# =============================================================================
-def process_banking(rep_date):
+
+def parse_ddmmyy10(text: str) -> date | None:
+    """Parse DDMMYY10. format (e.g. '01/03/2009' or '01-03-2009')."""
+    text = text.strip()
+    if not text:
+        return None
+    # Remove common separators: / - .
+    cleaned = text.replace("/", "").replace("-", "").replace(".", "")
+    return parse_ddmmyy8(cleaned)
+
+
+def mdy(mm: int | None, dd: int | None, yy: int | None) -> date | None:
+    """SAS MDY(month, day, year) equivalent. Returns None on invalid inputs."""
+    if mm is None or dd is None or yy is None:
+        return None
+    try:
+        return date(yy, mm, dd)
+    except ValueError:
+        return None
+
+
+def safe_int(s: str, width: int | None = None) -> int | None:
+    """Parse a fixed-width numeric string as integer; return None if blank/invalid."""
+    val = s.strip() if s else ""
+    if not val:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
+
+
+def safe_comma_float(s: str) -> float | None:
+    """Parse a COMMA-informat string (strip commas) as float."""
+    cleaned = s.replace(",", "").strip() if s else ""
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# STEP 0 – Derive REPTDATE and macro variables from TODAY()
+# ---------------------------------------------------------------------------
+# SAS:
+#   DATA REPTDATE;
+#      SELECT;
+#         WHEN( 8 <= DAY(TODAY()) <= 14) → REPTDATE = 8th of current month;  WK='1'
+#         WHEN(15 <= DAY(TODAY()) <= 21) → REPTDATE = 15th of current month; WK='2'
+#         WHEN(22 <= DAY(TODAY()) <= 27) → REPTDATE = 22nd of current month; WK='3'
+#         OTHERWISE                      → REPTDATE = 1st of current month - 1 day;
+#                                          (last day of previous month);     WK='4'
+#      END;
+#   CALL SYMPUT('NOWK',    PUT(WK,$1.));
+#   CALL SYMPUT('RDATE',   PUT(REPTDATE, DDMMYY8.));
+#   CALL SYMPUT('REPTMON', PUT(MONTH(REPTDATE), Z2.));
+#   CALL SYMPUT('REPTYEAR',PUT(REPTDATE, YEAR2.));
+
+def derive_reptdate() -> tuple[date, str, str, str, str]:
+    """Derive REPTDATE and macro variables from today's date.
+
+    Returns (reptdate, nowk, rdate, reptmon, reptyear).
     """
-    Process Core Banking data.
-    
-    SAS equivalent:
-    DATA ALLMNI;
-       SET LCR.FD(RENAME=(CUSTCD=CUSTCDX) IN=FD)
-           LCR.SA
-           LCR.CA
-           LCR.FCYCA;
-       IF FD THEN CUSTCD = PUT(CUSTCDX,Z2.);
-       ...
-    RUN;
-    """
-    print("Processing Core Banking (ALLMNI)...")
-    
-    # Read banking tables
-    dfs = []
-    for tbl in ['fd', 'sa', 'ca', 'fcyca']:
-        filepath = f"{PATHS['LCR']}{tbl}.sas7bdat"
-        df = read_sas7bdat(filepath)
-        if not df.empty:
-            if tbl == 'fd' and 'CUSTCD' in df.columns:
-                # IF FD THEN CUSTCD = PUT(CUSTCDX,Z2.);
-                df['CUSTCDX'] = df['CUSTCD']
-                df['CUSTCD'] = df['CUSTCDX'].apply(
-                    lambda x: str(int(x)).zfill(2) if pd.notna(x) else '00'
-                )
-            dfs.append(df)
-    
-    if not dfs:
-        print("  No banking data found")
-        return pd.DataFrame()
-    
-    allmni = pd.concat(dfs, ignore_index=True)
-    print(f"  Combined banking: {len(allmni)} records")
-    
-    # Ensure CUSTCD is string
-    if 'CUSTCD' in allmni.columns:
-        allmni['CUSTCD'] = allmni['CUSTCD'].astype(str).str.zfill(2)
+    today = date.today()
+    day   = today.day
+
+    if 8 <= day <= 14:
+        reptdate = date(today.year, today.month, 8)
+        wk = "1"
+    elif 15 <= day <= 21:
+        reptdate = date(today.year, today.month, 15)
+        wk = "2"
+    elif 22 <= day <= 27:
+        reptdate = date(today.year, today.month, 22)
+        wk = "3"
     else:
-        allmni['CUSTCD'] = '00'
-    
-    # REM30D handling: IF REM30D = . THEN REM30D = REMMTH;
-    allmni['REM30D'] = allmni['REM30D'].fillna(allmni['REMMTH'])
-    mask = (allmni['REM30D'] > 1) & (allmni['REMMTH'] > 1)
-    allmni.loc[mask, 'REM30D'] = allmni.loc[mask, 'REMMTH']
-    
-    # Sort by ACCTNO for merging
-    allmni = allmni.sort_values('ACCTNO')
-    
-    # -------------------------------------------------------------------------
-    # CIS INFO - FIXED NAMING PER COMMENTS
-    # SAS: SET CISDP.DEPOSIT CISCA.DEPOSIT; WHERE SECCUST='901';
-    # cisdp: cisr1fd{mm}{nowk}{yy}.sas7bdat + cisr1sa{mm}{nowk}{yy}.sas7bdat
-    # cisca: cisr1ca{mm}{nowk}{yy}.sas7bdat
-    # -------------------------------------------------------------------------
-    cis_dfs = []
-    
-    # CIS deposit datasets: cisr1fd{mm}{nowk}{yy} + cisr1sa{mm}{nowk}{yy}
-    cisinfo_dp_fd = read_sas7bdat(
-        f"{PATHS['CISDP']}cisr1fd{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
-    )
-    cisinfo_dp_sa = read_sas7bdat(
-        f"{PATHS['CISDP']}cisr1sa{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
-    )
-    # CIS current account dataset: cisr1ca{mm}{nowk}{yy}
-    cisinfo_ca = read_sas7bdat(
-        f"{PATHS['CISCA']}cisr1ca{rep_date['reptmon']}{rep_date['nowk']}{rep_date['reptyear']}.sas7bdat"
-    )
-    
-    for cis in [cisinfo_dp_fd, cisinfo_dp_sa, cisinfo_ca]:
-        if not cis.empty:
-            keep_cols = ['ACCTNO', 'CUSTNO', 'SECCUST', 'NEWIC', 'OLDIC', 'CUSTNAME', 'BUSSREG']
-            available = [c for c in keep_cols if c in cis.columns]
-            cis_dfs.append(cis[available])
-    
-    cisinfo = pd.DataFrame()
-    if cis_dfs:
-        cisinfo = pd.concat(cis_dfs, ignore_index=True)
-        if 'SECCUST' in cisinfo.columns:
-            cisinfo = cisinfo[cisinfo['SECCUST'] == '901']
-        cisinfo = cisinfo.drop_duplicates(subset=['ACCTNO'], keep='first')
-        print(f"  CIS info: {len(cisinfo)} accounts")
-    
-    # Read ECP
-    ecp_df = pd.DataFrame()
-    ecp_file = f"{PATHS['LIST']}lcr_ecp_{rep_date['reptmon']}.sas7bdat"
-    if os.path.exists(ecp_file):
-        ecp_df = read_sas7bdat(ecp_file)
-        if not ecp_df.empty:
-            ecp_df = ecp_df.drop_duplicates(subset=['ACCTNO'], keep='first')
-    
-    # Read SME
-    sme_df = pd.DataFrame()
-    sme_file = f"{PATHS['SME']}ibaselsme{rep_date['reptmon']}{rep_date['reptyear']}.sas7bdat"
-    if os.path.exists(sme_file):
-        sme_df = read_sas7bdat(sme_file)
-        if not sme_df.empty:
-            sme_df = sme_df.drop_duplicates(subset=['ACCTNO'], keep='first')
-    
-    # Merge all: MERGE ALLMNI(IN=A) LCR.CISINFO LCR.TRNSCISIC ECP LCR.SME; BY ACCTNO; IF A;
-    print("  Merging CIS/ECP/SME data...")
-    allmni = allmni.merge(cisinfo, on='ACCTNO', how='left', suffixes=('', '_CIS'))
-    if not ecp_df.empty:
-        allmni = allmni.merge(ecp_df, on='ACCTNO', how='left', suffixes=('', '_ECP'))
-    if not sme_df.empty:
-        allmni = allmni.merge(sme_df, on='ACCTNO', how='left', suffixes=('', '_SME'))
-    
-    print("  Processing records...")
-    
-    # Special customer lists from SAS
-    special_39 = [4391161, 2115999, 12579649, 13468207, 14300254,
-                  14675929, 15327497, 17104931, 12677444, 3703533,
-                  5978659, 16185090, 2558344, 10819745]
-    special_49 = [4391161, 2115999, 12579649, 13468207, 14675929,
-                  15327497, 17104931, 12677444, 3703533, 5978659,
-                  16185090, 10819745, 2558344]
-    special_59 = [9888664, 11565156, 170458, 17835250, 12078514, 12542063]
-    special_reg = ['061904X', '186852H', '211510H', '685480K', '643815V', '734789U']
-    
-    # Process records matching SAS logic
-    records = []
-    for idx, row in allmni.iterrows():
-        custcd_str = str(row.get('CUSTCD', '00'))
-        try:
-            custcd_int = int(float(custcd_str))
-        except:
-            custcd_int = 0
-        
-        # Customer categorization matching SAS IF/ELSE
-        if custcd_int in [76,77,78,95,96]:
-            cust = '08'
-        elif custcd_int in [41,42,43,44,46,47,48,49,51,52,53,54,65,66,67,68,69]:
-            cust = '19'
-        elif custcd_int in [0,45,57,59,60,61,62,63,64,75,79,85,86,87,88,89,98,99]:
-            cust = '29'
-        elif custcd_int in [1,71,72,73,74,90,91,92]:
-            cust = '39'
-        elif custcd_int in [2,3,7,12,81,82,83,84]:
-            cust = '49'
-        elif custcd_int in [4,5,6,13,20] + list(range(30,41)) + [17]:
-            cust = '59'
-        else:
-            cust = '29'
-        
-        # NSFR categorization
-        if custcd_int in [76,77,78,95,96]:
-            cusx = '08'
-        elif custcd_int in [41,42,43,44,46,47,48,49,51,52,53,54,65,66,67,68,69]:
-            cusx = '19'
-        elif custcd_int in [0,45,57,59,60,61,62,63,64,75,79,85,86,87,88,89,98,99]:
-            cusx = '29'
-        elif custcd_int in [1,91]:
-            cusx = '39'
-        elif custcd_int in [71,72,73,74,90,92]:
-            cusx = '49'
-        elif custcd_int in [2,3,4,5,6,7,12,13,17,20] + list(range(30,41)) + [81,82,83,84]:
-            cusx = '59'
-        else:
-            cusx = '29'
-        
-        custno = row.get('CUSTNO', 0)
-        
-        # Special customer overrides (matching SAS exactly)
-        if custno in special_39:
-            cust = '39'
-        if custno in special_49:
-            cusx = '49'
-        if custno in special_59 or str(row.get('BUSSREG', '')).strip() in special_reg:
-            cust = '59'
-            cusx = '59'
-        
-        # ECP logic matching SAS
-        ecp_val = str(row.get('ECP', '00')).strip()
-        if ecp_val == '' or ecp_val == 'nan':
-            ecp_val = '00'
-        
-        if ecp_val == '01':
-            intrate = row.get('INTRATE', 0)
-            oprrate = row.get('OPRRATE', 0)
-            intrate_val = float(intrate) if pd.notna(intrate) else 0
-            oprrate_val = float(oprrate) if pd.notna(oprrate) else 0
-            if intrate_val < oprrate_val:
-                ecp_val = '01'
-            else:
-                ecp_val = '00'
-        
-        billerind = str(row.get('BILLERIND', '')).strip()
-        pbmerch = str(row.get('PBMERCH', '')).strip()
-        if billerind == 'Y' or pbmerch == 'Y':
-            ecp_val = '01'
-        
-        # SIGN logic matching SAS
-        sign = ''
-        product = row.get('PRODUCT', 0)
-        intplan = row.get('INTPLAN', 0)
-        source = str(row.get('SOURCE', '')).strip()
-        dtsigned = row.get('DTSIGNED', None)
-        
-        if (product in [106,151,158,97,164,201,215] or
-            (pd.notna(intplan) and (
-                (400 <= intplan <= 419) or
-                (600 <= intplan <= 658) or
-                (720 <= intplan <= 740) or
-                (864 <= intplan <= 890) or
-                (941 <= intplan <= 967)
-            ))):
-            sign = 'R '
-        elif source != 'PGD' and dtsigned is not None and pd.notna(dtsigned):
-            # Handle both SAS numeric dates and Python date objects
-            try:
-                if isinstance(dtsigned, (datetime, date)):
-                    dtsigned_date = dtsigned
-                elif isinstance(dtsigned, (int, float)) and dtsigned > 0:
-                    dtsigned_date = datetime(1960, 1, 1) + timedelta(days=int(dtsigned))
-                else:
-                    dtsigned_date = None
-                
-                if dtsigned_date:
-                    years_diff = (rep_date['tdatetime'] - dtsigned_date).days / 365.25
-                    if years_diff >= 1:
-                        sign = 'R '
-            except:
-                pass
-        
-        # BIC: IF BIC = '95317' AND PRODUCT IN (302,315,394,396) THEN BIC = '95315';
-        bnmcode_raw = str(row.get('BNMCODE', ''))
-        bic = bnmcode_raw[:5] if len(bnmcode_raw) >= 5 else bnmcode_raw
-        if bic == '95317' and product in MGIA_PRODUCTS:
-            bic = '95315'
-        
-        remmth = row.get('REMMTH', 1)
-        
-        # Build codes
-        bnmcode = f"{bic}{cust}020000Y"
-        cmmcode = f"{bic}{cust}{format_mth_bucket_sas(remmth)}0000Y"
-        nsfcode = f"{bic}{cusx}020000Y"
-        
-        # ICGRP from NEWIC/OLDIC
-        newic = str(row.get('NEWIC', '')).strip()
-        oldic = str(row.get('OLDIC', '')).strip()
-        icgrp = newic.replace(' ', '') if newic and newic != 'nan' else oldic.replace(' ', '')
-        
-        records.append({
-            'BIC': bic,
-            'BNMCODE': bnmcode,
-            'CMMCODE': cmmcode,
-            'BRANCH': str(row.get('BRANCH', '')).strip(),
-            'ACCTNO': str(row.get('ACCTNO', '')).strip(),
-            'CUSTCD': custcd_str,
-            'PRODUCT': product,
-            'CURCODE': str(row.get('CURCODE', 'MYR')).strip(),
-            'AMOUNT': float(row.get('AMOUNT', 0)),
-            'CUSTNO': custno,
-            'NEWIC': newic,
-            'OLDIC': oldic,
-            'CUSTNAME': str(row.get('CUSTNAME', '')).strip(),
-            'REM30D': row.get('REM30D', 1),
-            'REMMTH': remmth,
-            'ECP': ecp_val,
-            'CDNO': str(row.get('CDNO', '')).strip(),
-            'MATDT': str(row.get('MATDT', '')).strip(),
-            'BILLERIND': billerind,
-            'SME_TAG': str(row.get('SME_TAG', '')).strip(),
-            'PBMERCH': pbmerch,
-            'INTPLAN': intplan,
-            'ICGRP': icgrp,
-            'FDHOLD': str(row.get('FDHOLD', 'N')).strip(),
-            'SIGN': sign,
-            'NSFCODE': nsfcode,
-            'SRC': 'BANKING',
-            'SOURCE': source,
-            'DTSIGNED': dtsigned,
-            'TRX': row.get('TRX', 0)
-        })
-        
-        # Progress indicator
-        if (idx + 1) % 500000 == 0:
-            print(f"    Processed {idx + 1:,} records...")
-    
-    df_result = pd.DataFrame(records)
-    print(f"  Banking processed: {len(df_result)} records")
-    return df_result
+        # First of current month minus 1 day = last day of previous month
+        reptdate = date(today.year, today.month, 1) - timedelta(days=1)
+        wk = "4"
 
-# =============================================================================
-# SME RECLASSIFICATION AND INSURANCE SPLIT
-# Matching SAS: DATA ALLMNI / MERGE ALLMNI TOTMNI TOTEQU; BY ICGRP;
-# =============================================================================
-def apply_sme_reclassification_and_insurance(df):
-    """
-    Apply SME reclassification and insurance split.
-    """
-    print("Applying SME reclassification and insurance split...")
-    
-    # Calculate TOTICBAL from banking records
-    banking = df[df['SRC'] == 'BANKING']
-    toticbal = banking.groupby('ICGRP')['AMOUNT'].sum().reset_index()
-    toticbal.columns = ['ICGRP', 'TOTICBAL']
-    
-    # Calculate TOTICEQBAL from treasury records WHERE SUBSTR(BIC,3,3) IN ('810','820','830','83X','840','850')
-    treasury = df[df['SRC'] == 'TREASURY']
-    bic_condition = treasury['BIC'].str[2:5].isin(['810', '820', '830', '83X', '840', '850'])
-    toticeqbal = treasury[bic_condition].groupby('ICGRP')['AMOUNT'].sum().reset_index()
-    toticeqbal.columns = ['ICGRP', 'TOTICEQBAL']
-    
-    # Merge totals into main dataframe
-    df = df.merge(toticbal, on='ICGRP', how='left')
-    df = df.merge(toticeqbal, on='ICGRP', how='left')
-    df['TOTICBAL'] = df['TOTICBAL'].fillna(0)
-    df['TOTICEQBAL'] = df['TOTICEQBAL'].fillna(0)
-    
-    special_custnos = [14094942, 16557696, 3728510, 11335374, 16265490,
-                      3523050, 11880426, 16771972, 15241330, 16500538]
-    
-    result = []
-    for _, row in df.iterrows():
-        r = row.to_dict()
-        
-        if r['SRC'] != 'BANKING':
-            result.append(r)
-            continue
-        
-        bnmcode = r['BNMCODE']
-        bic = r['BIC']
-        custno = r['CUSTNO']
-        custcd = r.get('CUSTCD', '00')
-        sme_tag = r.get('SME_TAG', '')
-        toticbal = r.get('TOTICBAL', 0)
-        toticeqbal = r.get('TOTICEQBAL', 0)
-        totdpbal = toticbal + toticeqbal
-        
-        # Reclassify retail to SME if total deposits < 5M
-        if (custno not in special_custnos and bnmcode[5:7] == '29') or custcd in ['72', '73', '74']:
-            if totdpbal < 5000000:
-                r['BNMCODE'] = bic + '19' + bnmcode[7:]
-                r['CMMCODE'] = bic + '19' + r.get('CMMCODE', '')[7:]
-                r['NSFCODE'] = bic + '19' + r.get('NSFCODE', '')[7:]
-        
-        # Reclassify SME to retail if total deposits >= 5M and not SME tagged
-        elif bnmcode[5:7] == '19' and sme_tag == 'N':
-            if totdpbal >= 5000000:
-                r['BNMCODE'] = bic + '29' + bnmcode[7:]
-                r['CMMCODE'] = bic + '29' + r.get('CMMCODE', '')[7:]
-                r['NSFCODE'] = bic + '29' + r.get('NSFCODE', '')[7:]
-        
-        # Apply TAG for 08/19 categories
-        if r['BNMCODE'][5:7] in ['08', '19']:
-            trx = r.get('TRX', 0)
-            sign = r.get('SIGN', '')
-            
-            if trx == 1:
-                tag = '01'
-            elif sign in ['R', 'R ']:
-                tag = '02'
-            else:
-                tag = '03'
-            
-            r['BNMCODE'] = r['BNMCODE'][:7] + tag + '0000Y'
-            r['NSFCODE'] = r['NSFCODE'][:7] + tag + '0000Y'
-        
-        # Apply ECP for CA accounts
-        ecp = r.get('ECP', '00')
-        if bic in ['95313', '96313']:
-            r['BNMCODE'] = r['BNMCODE'][:9] + ecp + '00Y'
-            r['CMMCODE'] = r['CMMCODE'][:9] + ecp + '00Y'
-            r['NSFCODE'] = r['NSFCODE'][:9] + ecp + '00Y'
-        
-        # Insurance split logic
-        if toticbal > 250000:
-            curbal = r['AMOUNT']
-            bnm = r['BNMCODE']
-            nsf = r['NSFCODE']
-            
-            # IF SUBSTR(BNMCODE,6,2) IN ('29','39') AND ECP NE '01' THEN DO;
-            if bnm[5:7] in ['29', '39'] and ecp != '01':
-                # Not fully covered
-                r['BNMCODE'] = bnm[:7] + '10' + bnm[10:]
-                r['NSFCODE'] = nsf[:7] + '10' + nsf[10:]
-                result.append(r)
-            else:
-                # Insured portion
-                insured_amt = (curbal / toticbal) * 250000
-                r1 = r.copy()
-                r1['AMOUNT'] = insured_amt
-                
-                # IF SUBSTR(BNMCODE,6,2) IN ('49') AND ECP NE '01' THEN NSFCODE = ...;
-                if bnm[5:7] in ['49'] and ecp != '01':
-                    r1['NSFCODE'] = nsf[:7] + '10' + nsf[10:]
-                
-                result.append(r1)
-                
-                # Uninsured portion
-                uninsured_amt = curbal - insured_amt
-                r2 = r.copy()
-                r2['AMOUNT'] = uninsured_amt
-                r2['BNMCODE'] = bnm[:7] + '10' + bnm[10:]
-                r2['NSFCODE'] = nsf[:7] + '10' + nsf[10:]
-                result.append(r2)
-        else:
-            result.append(r)
-    
-    df_result = pd.DataFrame(result)
-    print(f"  After reclassification/split: {len(df_result)} records")
-    return df_result
+    nowk     = wk
+    rdate    = reptdate.strftime("%d%m%Y")          # DDMMYY8. → 'DDMMYYYY'
+    reptmon  = str(reptdate.month).zfill(2)         # Z2.
+    reptyear = str(reptdate.year)[-2:].zfill(2)     # YEAR2.
 
-# =============================================================================
-# NSFR AND FD HOLD PROCESSING
-# =============================================================================
-def process_nsfr_fdhold(df):
-    """
-    Process NSFR codes and FD hold flags.
-    """
-    print("Processing NSFR and FD hold...")
-    
-    fdhold_records = []
-    all_records = []
-    
-    for _, row in df.iterrows():
-        r = row.to_dict()
-        bic = r['BIC']
-        
-        # Only process banking records with BIC 95315/95317
-        if bic in ['95315', '95317'] and r['SRC'] == 'BANKING':
-            rem30d = r.get('REM30D', 1)
-            remmth = r.get('REMMTH', 1)
-            fdhold = str(r.get('FDHOLD', 'N')).strip().upper()
-            
-            # NSFR processing
-            r['NSFCODE'] = r['NSFCODE'][:9] + format_mth_bucket_sas(remmth) + '00Y'
-            
-            if fdhold == 'Y':
-                r['NSFCODE'] = r['NSFCODE'][:7] + '20' + r['NSFCODE'][10:]
-            
-            # LCR processing
-            if rem30d <= 1:
-                r['BNMCODE'] = r['BNMCODE'][:9] + '0100Y'
-            else:
-                r['BNMCODE'] = r['BNMCODE'][:9] + '0200Y'
-            
-            # FDHOLD extraction
-            if fdhold == 'Y':
-                fdhold_records.append({
-                    'BNMCODE': r['BNMCODE'],
-                    'CURCODE': r['CURCODE'],
-                    'AMOUNT': r['AMOUNT'],
-                    'BIC': bic
-                })
-                r['BNMCODE'] = r['BNMCODE'][:7] + '20' + r['BNMCODE'][10:]
-        
-        all_records.append(r)
-    
-    # Process FDHOLD records
-    fdhold_processed = []
-    if fdhold_records:
-        fdhold_df = pd.DataFrame(fdhold_records)
-        fdhold_grouped = fdhold_df.groupby(['BNMCODE', 'CURCODE', 'BIC'])['AMOUNT'].sum().reset_index()
-        
-        for _, row in fdhold_grouped.iterrows():
-            bnmcode = row['BNMCODE']
-            item_raw = lcrcdmni_fmt(bnmcode[5:9])
-            item = item_raw.strip() if item_raw else ''
-            
-            if item:
-                bic = row['BIC']
-                amount = row['AMOUNT']
-                
-                if len(bnmcode) >= 11 and bnmcode[9:11] == '01':
-                    if bic == '95315':
-                        fdhold_processed.append({
-                            'ITEM': item, 'CURCODE': row['CURCODE'],
-                            'FDPLEDGE1': amount, 'FDPLEDGE2': 0,
-                            'TDPLEDGE1': 0, 'TDPLEDGE2': 0
-                        })
-                    else:
-                        fdhold_processed.append({
-                            'ITEM': item, 'CURCODE': row['CURCODE'],
-                            'FDPLEDGE1': 0, 'FDPLEDGE2': 0,
-                            'TDPLEDGE1': amount, 'TDPLEDGE2': 0
-                        })
-                else:
-                    if bic == '95315':
-                        fdhold_processed.append({
-                            'ITEM': item, 'CURCODE': row['CURCODE'],
-                            'FDPLEDGE1': 0, 'FDPLEDGE2': amount,
-                            'TDPLEDGE1': 0, 'TDPLEDGE2': 0
-                        })
-                    else:
-                        fdhold_processed.append({
-                            'ITEM': item, 'CURCODE': row['CURCODE'],
-                            'FDPLEDGE1': 0, 'FDPLEDGE2': 0,
-                            'TDPLEDGE1': 0, 'TDPLEDGE2': amount
-                        })
-    
-    return pd.DataFrame(all_records), fdhold_processed
+    log.info(
+        "REPTDATE=%s  NOWK=%s  RDATE=%s  REPTMON=%s  REPTYEAR=%s",
+        reptdate.isoformat(), nowk, rdate, reptmon, reptyear,
+    )
+    return reptdate, nowk, rdate, reptmon, reptyear
 
-# =============================================================================
-# SHAREX FORMATTING
-# =============================================================================
-def apply_sharex_format(df):
+
+# ---------------------------------------------------------------------------
+# STEP 1 – Read BRH branch reference file
+# ---------------------------------------------------------------------------
+# SAS:
+#   DATA BRH (DROP=BRSTAT);
+#      INFILE BRH;
+#      INPUT @02 BRANCH 3.
+#            @06 BRCD   $3.
+#            @50 BRSTAT $1.;
+#      IF BRSTAT = 'C' THEN DELETE;
+
+def read_brh(path: Path) -> pl.DataFrame:
+    """Read fixed-width BRH branch file and return DataFrame with BRANCH and BRCD.
+
+    Layout (1-based):
+      @02 BRANCH 3.   → cols  2-4   width 3  (numeric)
+      @06 BRCD   $3.  → cols  6-8   width 3  (string)
+      @50 BRSTAT $1.  → col  50     width 1  (string; filtered out on 'C')
     """
-    Apply SHAREX macro logic.
-    """
-    print("Applying SHAREX format...")
-    
-    report_records = []
-    
-    for _, row in df.iterrows():
-        bic = row['BIC']
-        bnmcode = row['BNMCODE']
-        curcode = row['CURCODE']
-        amount = abs(round(row['AMOUNT'] / 1000, 2))
-        
-        if row['SRC'] == 'BANKING':
-            colname_raw = colid_fmt(bic)
-            colname = colname_raw.strip() if colname_raw else ''
-            
-            ecp = bnmcode[9:11] if len(bnmcode) > 11 else '00'
-            
-            if bic in ['95313', '96313'] and ecp == '01':
-                item_raw = lcrcdmniopr_fmt(bnmcode[5:9])
-            else:
-                item_raw = ''
-            
-            item = item_raw.strip() if item_raw else ''
-            
-            if not item:
-                item_raw = lcrcdmni_fmt(bnmcode[5:9])
-                item = item_raw.strip() if item_raw else ''
-            
-            remmth = bnmcode[9:11] if len(bnmcode) > 11 else '00'
-            
-        else:  # TREASURY
-            dltype = bnmcode[11:13] if len(bnmcode) > 12 else '00'
-            if dltype == '01':
-                colname = 'STQ95830'
-            else:
-                colname_raw = colid_fmt(bic)
-                colname = colname_raw.strip() if colname_raw else ''
-            
-            item_raw = lcrcdequ_fmt(bnmcode[5:7])
-            item = item_raw.strip() if item_raw else ''
-            
-            remmth = bnmcode[7:9] if len(bnmcode) > 9 else '00'
-            orimth = bnmcode[9:11] if len(bnmcode) > 10 else '00'
-            
-            if item == 'B3.30' and orimth == '02':
-                item = 'B6.30'
-        
-        if colname and item:
-            if colname[:2] == 'FD' or colname[:3] in ['STD', 'STQ']:
-                if remmth == '01':
-                    colname = colname + '1'
-                else:
-                    colname = colname + '2'
-            elif colname[:3] in ['NID', 'IBB']:
-                try:
-                    rem_idx = int(remmth)
-                    if 1 <= rem_idx <= 6:
-                        colname = colname + f'V{rem_idx}'
-                except:
-                    pass
-            
-            report_records.append({
-                'ITEM': item,
-                'CURCODE': curcode,
-                'COLNAME': colname,
-                'AMOUNT': amount
+    rows = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\n\r").ljust(50)
+
+            brstat = line[49:50]          # @50 $1.  (0-based: 49)
+            # IF BRSTAT = 'C' THEN DELETE
+            if brstat.strip() == "C":
+                continue
+
+            branch_raw = line[1:4]        # @02  3.  (0-based: 1:4)
+            brcd       = line[5:8]        # @06 $3.  (0-based: 5:8)
+
+            branch = safe_int(branch_raw)
+
+            rows.append({
+                "BRANCH" : branch,
+                "BRCD"   : brcd,
             })
-    
-    return pd.DataFrame(report_records)
 
-# =============================================================================
-# GL PROCESSING
-# =============================================================================
-def process_gl():
-    """
-    Process WALK.TXT for GL data.
-    """
-    print("Processing GL data (WALK.TXT)...")
-    
-    gl_file = f"{PATHS['TEMPLATE']}walk.txt"
-    if not os.path.exists(gl_file):
-        print(f"  WALK.TXT not found")
-        return pd.DataFrame()
-    
-    gl = read_walk_file(gl_file)
-    if gl.empty:
-        print("  No GL data")
-        return pd.DataFrame()
-    
-    gl['ITEM'] = gl['SET_ID'].apply(lambda x: lcrcdigl_fmt(x).strip())
-    gl['CURCODE'] = gl['SET_ID'].apply(lambda x: lcrcdiglccy_fmt(x).strip())
-    
-    mask = (gl['ITEM'] == '') & (gl['CURCODE'] != '')
-    gl.loc[mask, 'ITEM'] = gl.loc[mask, 'SET_ID'].apply(lambda x: lcrcdgloth_fmt(x).strip())
-    
-    mask_still = gl['ITEM'] == ''
-    gl.loc[mask_still, 'ITEM'] = gl.loc[mask_still, 'SET_ID'].apply(lambda x: lcrcdgl_fmt(x).strip())
-    
-    gl = gl[gl['ITEM'] != '']
-    gl = gl.drop_duplicates(subset=['SET_ID'], keep='first')
-    gl = gl.sort_values(['ITEM', 'CURCODE'])
-    
-    if not gl.empty:
-        gl_summary = gl.groupby(['ITEM', 'CURCODE'])['AMOUNT'].sum().reset_index()
-        gl_summary.rename(columns={'AMOUNT': 'OTHSOURCE'}, inplace=True)
-        print(f"  GL records: {len(gl_summary)}")
-        return gl_summary
-    
-    return pd.DataFrame()
+    schema = {"BRANCH": pl.Int64, "BRCD": pl.Utf8}
+    if not rows:
+        return pl.DataFrame(schema=schema)
+    df = pl.DataFrame(rows, schema=schema)
+    log.info("BRH records loaded (excl. BRSTAT=C): %d", len(df))
+    return df
 
-# =============================================================================
-# REPORT GENERATION
-# =============================================================================
-def generate_reports(sharex_df, fdhold_data, gl_data, rep_date):
-    """
-    Generate LCR reports matching SAS %LCRPRINT macro.
-    """
-    print("Generating LCR reports...")
-    
-    if sharex_df.empty:
-        print("  No SHAREX data")
-        return
-    
-    deposit = sharex_df.groupby(['ITEM', 'CURCODE', 'COLNAME'])['AMOUNT'].sum().reset_index()
-    
-    deposit_wide = deposit.pivot_table(
-        index=['ITEM', 'CURCODE'],
-        columns='COLNAME',
-        values='AMOUNT',
-        aggfunc='sum',
-        fill_value=0
-    ).reset_index()
-    
-    if fdhold_data:
-        fdhold_df = pd.DataFrame(fdhold_data)
-        if not fdhold_df.empty:
-            fdhold_summary = fdhold_df.groupby(['ITEM', 'CURCODE']).sum().reset_index()
-            deposit_wide = deposit_wide.merge(fdhold_summary, on=['ITEM', 'CURCODE'], how='left')
-    
-    for col in ['FDPLEDGE1', 'FDPLEDGE2', 'TDPLEDGE1', 'TDPLEDGE2']:
-        if col not in deposit_wide.columns:
-            deposit_wide[col] = 0
-        deposit_wide[col] = deposit_wide[col].fillna(0)
-    
-    if not gl_data.empty:
-        deposit_wide = deposit_wide.merge(gl_data, on=['ITEM', 'CURCODE'], how='outer')
-    if 'OTHSOURCE' not in deposit_wide.columns:
-        deposit_wide['OTHSOURCE'] = 0
-    deposit_wide['OTHSOURCE'] = deposit_wide['OTHSOURCE'].fillna(0)
-    
-    configs = [
-        ('MTH', 'LCRMTH', None),
-        ('USD', 'LCRUSD', ['USD']),
-        ('SGD', 'LCRSGD', ['SGD']),
-        ('MYR', 'LCRMYR', ['MYR'])
-    ]
-    
-    for suffix, prefix, currencies in configs:
-        if currencies:
-            df_curr = deposit_wide[deposit_wide['CURCODE'].isin(currencies)].copy()
-        else:
-            df_curr = deposit_wide.copy()
-        
-        if suffix == 'MTH':
-            df_curr.loc[df_curr['CURCODE'].isin(['USD', 'SGD']), 'OTHSOURCE'] = 0
-        
-        write_report(df_curr, suffix, prefix, rep_date)
-    
-    print("  Reports generated successfully")
 
-def write_report(df_data, suffix, prefix, rep_date):
-    """Write tab-delimited report file matching SAS %LCRPRINT output"""
-    
-    output_file = f"{PATHS['OUTPUT']}{prefix}{rep_date['mon']}.txt"
-    
-    template_file = f"{PATHS['TEMPLATE']}templ.txt"
-    template_items = []
-    try:
-        with open(template_file, 'r') as f:
-            for line in f:
-                if len(line) >= 8:
-                    item = line[0:5].strip()
-                    idesc = line[7:127].strip() if len(line) > 7 else ''
-                    template_items.append({'ITEM': item, 'IDESC': idesc})
-    except:
-        print(f"  Template not found: {template_file}")
-        template_items = []
-    
-    columns = [
-        'FD95315RM1', 'FD95315RM2', 'FD95315RM',
-        'FD95317RM1', 'FD95317RM2', 'FD95317RM',
-        None, None, None,
-        'SA95312RM', 'CA95313RM', 'CA96313FX',
-        'STD95830V1', 'STD95830V2', 'STD95830',
-        'STQ95830V1', 'STQ95830V2', 'STQ95830',
-        'NID95840V1', 'NID95840V2', 'NID95840V3', 'NID95840V4', 'NID95840V5', 'NID95840V6', 'NID95840',
-        'IBB9X810V1', 'IBB9X810V2', 'IBB9X810V3', 'IBB9X810V4', 'IBB9X810V5', 'IBB9X810V6', 'IBB9X810',
-        None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None,
-        'OTHSOURCE', 'TOTALV1', 'TOTALDP',
-        'FDPLEDGE1', 'FDPLEDGE2', 'TDPLEDGE1', 'TDPLEDGE2'
-    ]
-    
-    delim = '\t'
-    
-    with open(output_file, 'w') as f:
-        f.write(f'PUBLIC ISLAMIC BANK BERHAD\n')
-        f.write(f'LIQUIDITY COVERAGE RATIO (LCR) AS AT {rep_date["rdate"]}\n')
-        
-        for template_row in template_items:
-            item = template_row['ITEM']
-            idesc = template_row['IDESC']
-            
-            if idesc.upper().startswith('B)'):
-                f.write('\n')
-            
-            item_data = df_data[df_data['ITEM'] == item]
-            
-            values = []
-            for col in columns:
-                if col is None:
-                    values.append('')
-                elif col in df_data.columns and not item_data.empty:
-                    val = item_data[col].sum()
-                    if col == 'OTHSOURCE':
-                        val = abs(round(val / 1000, 2))
-                    if pd.notna(val) and val != 0:
-                        values.append(f'{val:,.2f}')
-                    else:
-                        values.append('')
-                else:
-                    values.append('')
-            
-            f.write(f'{idesc}{delim}')
-            f.write(delim.join(values))
-            f.write('\n')
-    
-    print(f"  Generated: {output_file}")
+# ---------------------------------------------------------------------------
+# STEP 2 – Extract date from first record of ELDSTXT / ELDSTX2
+# ---------------------------------------------------------------------------
+# SAS:
+#   DATA ELDSDT1(DROP=DD MM YY);
+#      INFILE ELDSTXT OBS=1;
+#      INPUT @053 DD 2.
+#            @056 MM 2.
+#            @059 YY 4.;
+#      ELDSDT1 = MDY(MM,DD,YY);
+# Identical logic for ELDSTX2 → ELDSDT2.
 
-# =============================================================================
+def extract_elds_date(path: Path, label: str) -> date | None:
+    """Read the first record of an ELDS text file and extract its extract date.
+
+    Layout (1-based):
+      @053 DD 2.  → cols 53-54  (0-based: 52:54)
+      @056 MM 2.  → cols 56-57  (0-based: 55:57)
+      @059 YY 4.  → cols 59-62  (0-based: 58:62)
+    """
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        first_line = fh.readline().rstrip("\n\r").ljust(62)
+
+    dd_raw = first_line[52:54]   # @053 DD 2.
+    mm_raw = first_line[55:57]   # @056 MM 2.
+    yy_raw = first_line[58:62]   # @059 YY 4.
+
+    dd = safe_int(dd_raw)
+    mm = safe_int(mm_raw)
+    yy = safe_int(yy_raw)
+
+    result = mdy(mm, dd, yy)
+    log.info("%s extract date: %s", label, result.isoformat() if result else "(invalid)")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# STEP 3 – Read ELN1 from ELDSTXT (BNMSIBC1)
+# ---------------------------------------------------------------------------
+# SAS INPUT layout (1-based, FIRSTOBS=2, TRUNCOVER):
+#   @001 AANO      $UPCASE13.     cols   1-13   width 13
+#   @080 BRCD      $3.            cols  80-82   width  3
+#   @087 FACCODE   $10.           cols  87-96   width 10
+#   @100 FACILI    $30.           cols 100-129  width 30
+#   @133 AMOUNTX   COMMA15.       cols 133-147  width 15
+#   @151 BNMEFF    $8.            cols 151-158  width  8
+#   @162 APPRIC    $UPCASE200.    cols 162-361  width 200
+#   @365 AMTAPPLY  COMMA15.       cols 365-379  width 15
+#   @383 AVPRIC    $UPCASE200.    cols 383-582  width 200
+#   @586 PRICING   $8.            cols 586-593  width  8
+#   @597 NEWIC     $12.           cols 597-608  width 12
+#   @612 CPARTY    $3.            cols 612-614  width  3
+#   @618 LNTYPE    $UPCASE15.     cols 618-632  width 15
+#   @636 GINCOME   COMMA15.       cols 636-650  width 15
+#   @651 SPAAMT    COMMA15.       cols 651-665  width 15
+#   @666 CPRELAT   $UPCASE100.    cols 666-765  width 100
+#   @766 CPRELAS   $UPCASE100.    cols 766-865  width 100
+#   @890 CPSTAFF   $UPCASE50.     cols 890-939  width 50
+#   @940 CPDITOR   $UPCASE3.      cols 940-942  width  3
+#   @943 CPSTFID   $UPCASE5.      cols 943-947  width  5
+#   @948 CPBRHO    $UPCASE11.     cols 948-958  width 11
+#   @992 STATUS    $UPCASE25.     cols 992-1016 width 25
+
+def read_eln1(path: Path) -> pl.DataFrame:
+    """Read ELN1 records from ELDSTXT (BNMSIBC1), FIRSTOBS=2, TRUNCOVER."""
+    rows = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+
+    # FIRSTOBS=2 → skip line index 0
+    for raw_line in lines[1:]:
+        # TRUNCOVER: short lines are padded (no error for lines shorter than max col)
+        line = raw_line.rstrip("\n\r").ljust(1016)
+
+        aano     = line[0:13].upper()        # @001 $UPCASE13.
+        brcd     = line[79:82]               # @080 $3.
+        faccode  = line[86:96]               # @087 $10.
+        facili   = line[99:129]              # @100 $30.
+        amountx  = safe_comma_float(line[132:147])   # @133 COMMA15.
+        bnmeff   = line[150:158]             # @151 $8.
+        appric   = line[161:361].upper()     # @162 $UPCASE200.
+        amtapply = safe_comma_float(line[364:379])   # @365 COMMA15.
+        avpric   = line[382:582].upper()     # @383 $UPCASE200.
+        pricing  = line[585:593]             # @586 $8.
+        newic    = line[596:608]             # @597 $12.
+        cparty   = line[611:614]             # @612 $3.
+        lntype   = line[617:632].upper()     # @618 $UPCASE15.
+        gincome  = safe_comma_float(line[635:650])   # @636 COMMA15.
+        spaamt   = safe_comma_float(line[650:665])   # @651 COMMA15.
+        cprelat  = line[665:765].upper()     # @666 $UPCASE100.
+        cprelas  = line[765:865].upper()     # @766 $UPCASE100.
+        cpstaff  = line[889:939].upper()     # @890 $UPCASE50.
+        cpditor  = line[939:942].upper()     # @940 $UPCASE3.
+        cpstfid  = line[942:947].upper()     # @943 $UPCASE5.
+        cpbrho   = line[947:958].upper()     # @948 $UPCASE11.
+        status   = line[991:1016].upper()    # @992 $UPCASE25.
+
+        rows.append({
+            "AANO"    : aano,
+            "BRCD"    : brcd,
+            "FACCODE" : faccode,
+            "FACILI"  : facili,
+            "AMOUNTX" : amountx,
+            "BNMEFF"  : bnmeff,
+            "APPRIC"  : appric,
+            "AMTAPPLY": amtapply,
+            "AVPRIC"  : avpric,
+            "PRICING" : pricing,
+            "NEWIC"   : newic,
+            "CPARTY"  : cparty,
+            "LNTYPE"  : lntype,
+            "GINCOME" : gincome,
+            "SPAAMT"  : spaamt,
+            "CPRELAT" : cprelat,
+            "CPRELAS" : cprelas,
+            "CPSTAFF" : cpstaff,
+            "CPDITOR" : cpditor,
+            "CPSTFID" : cpstfid,
+            "CPBRHO"  : cpbrho,
+            "STATUS"  : status,
+        })
+
+    schema = {
+        "AANO"    : pl.Utf8, "BRCD"    : pl.Utf8, "FACCODE" : pl.Utf8,
+        "FACILI"  : pl.Utf8, "AMOUNTX" : pl.Float64, "BNMEFF"  : pl.Utf8,
+        "APPRIC"  : pl.Utf8, "AMTAPPLY": pl.Float64, "AVPRIC"  : pl.Utf8,
+        "PRICING" : pl.Utf8, "NEWIC"   : pl.Utf8, "CPARTY"  : pl.Utf8,
+        "LNTYPE"  : pl.Utf8, "GINCOME" : pl.Float64, "SPAAMT"  : pl.Float64,
+        "CPRELAT" : pl.Utf8, "CPRELAS" : pl.Utf8, "CPSTAFF" : pl.Utf8,
+        "CPDITOR" : pl.Utf8, "CPSTFID" : pl.Utf8, "CPBRHO"  : pl.Utf8,
+        "STATUS"  : pl.Utf8,
+    }
+    df = pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
+    log.info("ELN1 records read: %d", len(df))
+    return df
+
+
+# ---------------------------------------------------------------------------
+# STEP 4 – Read ELN2 from ELDSTX2 (BNMSIBC2)
+# ---------------------------------------------------------------------------
+# SAS INPUT layout (1-based, FIRSTOBS=2):
+#   @001 AANO       $UPCASE13.       cols   1-13
+#   @017 DD           2.             cols  17-18
+#   @020 MM           2.             cols  20-21
+#   @023 YY           4.             cols  23-26
+#   @030 FELIMIT    COMMA15.         cols  30-44
+#   @048 TRLIMIT    COMMA15.         cols  48-62
+#   @066 CUSTCODE     4.             cols  66-69
+#   @073 SECTOR       4.             cols  73-76
+#   @080 PCODCRIS     4.             cols  80-83
+#   @087 PCODFISS     4.             cols  87-90
+#   @094 SMESIZE      3.             cols  94-96
+#   @100 NOEMPLO      4.             cols 100-103
+#   @107 TURNOVER   COMMA11.         cols 107-117
+#   @121 SDD           2.            cols 121-122  (SUBMISSION date parts)
+#   @124 SMM           2.            cols 124-125
+#   @127 SYY           4.            cols 127-130
+#   @134 BDD           2.            cols 134-135  (BR FULL DOC RECEIVE date parts)
+#   @137 BMM           2.            cols 137-138
+#   @140 BYY           4.            cols 140-143
+#   @147 RDD           2.            cols 147-148  (DESPATCH date parts)
+#   @150 RMM           2.            cols 150-151
+#   @153 RYY           4.            cols 153-156
+#   @160 IDD           2.            cols 160-161  (DECISION date parts)
+#   @163 IMM           2.            cols 163-164
+#   @166 IYY           4.            cols 166-169
+#   @173 LDD           2.            cols 173-174  (LOLR date parts)
+#   @176 LMM           2.            cols 176-177
+#   @179 LYY           4.            cols 179-182
+#   @186 ADD           2.            cols 186-187  (DATE APPLIED/ACCEPTED BY)
+#   @189 AMM           2.            cols 189-190
+#   @192 AYY           4.            cols 192-195
+#   @199 PDD           2.            cols 199-200  (APVDTE1)
+#   @202 PMM           2.            cols 202-203
+#   @205 PYY           4.            cols 205-208
+#   @212 APVBY        $UPCASE60.     cols 212-271  width 60
+#   @275 P2DD          2.            cols 275-276  (APVDTE2)
+#   @278 P2MM          2.            cols 278-279
+#   @281 P2YY          4.            cols 281-284
+#   @288 APVBY2       $UPCASE60.     cols 288-347  width 60
+#   @348 APVDES1      $UPCASE25.     cols 348-372  width 25
+#   @373 APVDES2      $UPCASE25.     cols 373-397  width 25
+#   @398 REASONS      $UPCASE200.    cols 398-597  width 200
+#   @598 ICREASON     $UPCASE9.      cols 598-606  width  9
+#   @622 DD4           2.            cols 622-623  (CONFIRM date)
+#   @625 MM4           2.            cols 625-626
+#   @628 YY4           4.            cols 628-631
+#   @635 SMENAME1     $UPCASE60.     cols 635-694  width 60
+#   @695 SMENAME2     $UPCASE60.     cols 695-754  width 60
+#   @755 TRANBR       $3.            cols 755-757  width  3
+#   @758 TRANBRNO      3.            cols 758-760  width  3
+#   @761 TRANREG      $4.            cols 761-764  width  4
+#   @780 ADVANCES     $1.            col  780      width  1
+#   @784 PRODUCT      $3.            cols 784-786  width  3
+#   @790 STATE        $3.            cols 790-792  width  3
+#   @796 EXSTLMT     COMMA15.        cols 796-810  width 15
+#   @814 CHNGLMT     COMMA15.        cols 814-828  width 15
+#   @832 GREENTCO    $1.             col  832      width  1
+#   @836 BIOTCO      $1.             col  836      width  1
+#   @840 SMEIP       $1.             col  840      width  1
+#   @844 SME1INCR    $1.             col  844      width  1
+#   @848 SMEMSC      $1.             col  848      width  1
+#   @852 STRUPCO_2YR $1.             col  852      width  1
+#   @856 STATUS      $UPCASE25.      cols 856-880  width 25
+#   @884 CTRY_INCORP $UPCASE2.       cols 884-885  width  2
+#   @908 STRUPCO_3YR $2.             cols 908-909  width  2
+#   @913 HDD          2.             cols 913-914  (HO FULL DOC RECEIVE date)
+#   @916 HMM          2.             cols 916-917
+#   @919 HYY          4.             cols 919-922
+#   @926 NAME        $UPCASE150.     cols 926-1075 width 150
+#   @1079 LN_UTILISE_LOCAT_CD $2.    cols 1079-1080 width 2
+#   @1084 NEW_BUSS_REG_ID 12.        cols 1084-1095 width 12
+#   @1099 CLIMATE_PRIN_TAXONOMY_CLASS $5.  cols 1099-1103 width 5
+#   @1107 SOURCE_INCOME_CURRENCY_CD   $3.  cols 1107-1109 width 3
+#   @1113 GRP_ANNL_SALES_FINANCIAL_DT DDMMYY10.  cols 1113-1122 width 10
+#   @1126 GRP_ANNL_SALES_AMT          COMMA25.   cols 1126-1150 width 25
+#
+# Derived fields (after INPUT):
+#   AMOUNT   = CHNGLMT
+#   AADATE   = MDY(AMM, ADD, AYY)
+#   SBDATE   = MDY(SMM, SDD, SYY)
+#   DPDATE   = MDY(RMM, RDD, RYY)
+#   IDDATE   = MDY(IMM, IDD, IYY)
+#   LODATE   = MDY(LMM, LDD, LYY)
+#   CMDATE   = MDY(MM4, DD4, YY4)
+#   APVDTE1  = MDY(PMM, PDD, PYY)
+#   APVDTE2  = MDY(P2MM, P2DD, P2YY)
+#   BR_FULL_DOC_RECEIVE_DT  = MDY(BMM, BDD, BYY)
+#   HOE_FULL_DOC_RECEIVE_DT = MDY(HMM, HDD, HYY)
+#   DROP all raw date component fields.
+
+def read_eln2(path: Path) -> pl.DataFrame:
+    """Read ELN2 records from ELDSTX2 (BNMSIBC2), FIRSTOBS=2."""
+    rows = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+
+    # FIRSTOBS=2 → skip line index 0
+    for raw_line in lines[1:]:
+        line = raw_line.rstrip("\n\r").ljust(1150)
+
+        # --- Read all raw fields ---
+        aano        = line[0:13].upper()                   # @001 $UPCASE13.
+
+        # AADATE components (DATE APPLIED/ACCEPTED BY)
+        add_raw     = line[185:187]                        # @186 ADD 2.
+        amm_raw     = line[188:190]                        # @189 AMM 2.
+        ayy_raw     = line[191:195]                        # @192 AYY 4.
+
+        felimit     = safe_comma_float(line[29:44])        # @030 COMMA15.
+        trlimit     = safe_comma_float(line[47:62])        # @048 COMMA15.
+        custcode    = safe_int(line[65:69])                # @066 4.
+        sector      = safe_int(line[72:76])                # @073 4.
+        pcodcris    = safe_int(line[79:83])                # @080 4.
+        pcodfiss    = safe_int(line[86:90])                # @087 4.
+        smesize     = safe_int(line[93:96])                # @094 3.
+        noemplo     = safe_int(line[99:103])               # @100 4.
+        turnover    = safe_comma_float(line[106:117])      # @107 COMMA11.
+
+        # SBDATE: SUBMISSION DATE
+        sdd_raw     = line[120:122]                        # @121 SDD 2.
+        smm_raw     = line[123:125]                        # @124 SMM 2.
+        syy_raw     = line[126:130]                        # @127 SYY 4.
+
+        # BR_FULL_DOC_RECEIVE_DT
+        bdd_raw     = line[133:135]                        # @134 BDD 2.
+        bmm_raw     = line[136:138]                        # @137 BMM 2.
+        byy_raw     = line[139:143]                        # @140 BYY 4.
+
+        # DPDATE: DESPATCH DATE
+        rdd_raw     = line[146:148]                        # @147 RDD 2.
+        rmm_raw     = line[149:151]                        # @150 RMM 2.
+        ryy_raw     = line[152:156]                        # @153 RYY 4.
+
+        # IDDATE: DECISION DATE
+        idd_raw     = line[159:161]                        # @160 IDD 2.
+        imm_raw     = line[162:164]                        # @163 IMM 2.
+        iyy_raw     = line[165:169]                        # @166 IYY 4.
+
+        # LODATE: LOLR DATE
+        ldd_raw     = line[172:174]                        # @173 LDD 2.
+        lmm_raw     = line[175:177]                        # @176 LMM 2.
+        lyy_raw     = line[178:182]                        # @179 LYY 4.
+
+        # APVDTE1
+        pdd_raw     = line[198:200]                        # @199 PDD 2.
+        pmm_raw     = line[201:203]                        # @202 PMM 2.
+        pyy_raw     = line[204:208]                        # @205 PYY 4.
+
+        apvby       = line[211:271].upper()                # @212 $UPCASE60.
+
+        # APVDTE2
+        p2dd_raw    = line[274:276]                        # @275 P2DD 2.
+        p2mm_raw    = line[277:279]                        # @278 P2MM 2.
+        p2yy_raw    = line[280:284]                        # @281 P2YY 4.
+
+        apvby2      = line[287:347].upper()                # @288 $UPCASE60.
+        apvdes1     = line[347:372].upper()                # @348 $UPCASE25.
+        apvdes2     = line[372:397].upper()                # @373 $UPCASE25.
+        reasons     = line[397:597].upper()                # @398 $UPCASE200.
+        icreason    = line[597:606].upper()                # @598 $UPCASE9.
+
+        # CMDATE: CONFIRM DATE
+        dd4_raw     = line[621:623]                        # @622 DD4 2.
+        mm4_raw     = line[624:626]                        # @625 MM4 2.
+        yy4_raw     = line[627:631]                        # @628 YY4 4.
+
+        smename1    = line[634:694].upper()                # @635 $UPCASE60.
+        smename2    = line[694:754].upper()                # @695 $UPCASE60.
+        tranbr      = line[754:757]                        # @755 $3.
+        tranbrno    = safe_int(line[757:760])              # @758  3.
+        tranreg     = line[760:764]                        # @761 $4.
+        advances    = line[779:780]                        # @780 $1.
+        product     = line[783:786]                        # @784 $3.
+        state       = line[789:792]                        # @790 $3.
+        exstlmt     = safe_comma_float(line[795:810])      # @796 COMMA15.
+        chnglmt     = safe_comma_float(line[813:828])      # @814 COMMA15.
+        greentco    = line[831:832]                        # @832 $1.
+        biotco      = line[835:836]                        # @836 $1.
+        smeip       = line[839:840]                        # @840 $1.
+        sme1incr    = line[843:844]                        # @844 $1.
+        smemsc      = line[847:848]                        # @848 $1.
+        strupco_2yr = line[851:852]                        # @852 $1.
+        status      = line[855:880].upper()                # @856 $UPCASE25.
+        ctry_incorp = line[883:885].upper()                # @884 $UPCASE2.
+        strupco_3yr = line[907:909]                        # @908 $2.
+
+        # HOE_FULL_DOC_RECEIVE_DT
+        hdd_raw     = line[912:914]                        # @913 HDD 2.
+        hmm_raw     = line[915:917]                        # @916 HMM 2.
+        hyy_raw     = line[918:922]                        # @919 HYY 4.
+
+        name        = line[925:1075].upper()               # @926 $UPCASE150.
+        ln_utilise_locat_cd         = line[1078:1080]      # @1079 $2.
+        new_buss_reg_id_raw         = line[1083:1095]      # @1084 12.
+        climate_prin_taxonomy_class = line[1098:1103]      # @1099 $5.
+        source_income_currency_cd   = line[1106:1109]      # @1107 $3.
+        grp_annl_sales_financial_dt_raw = line[1112:1122]  # @1113 DDMMYY10.
+        grp_annl_sales_amt = safe_comma_float(line[1125:1150])  # @1126 COMMA25.
+
+        # --- Parse numeric fields ---
+        new_buss_reg_id = safe_int(new_buss_reg_id_raw)
+
+        # GRP_ANNL_SALES_FINANCIAL_DT: DDMMYY10. informat
+        grp_annl_sales_financial_dt = parse_ddmmyy10(grp_annl_sales_financial_dt_raw)
+
+        # --- Derive date fields via MDY() (DROP raw components per SAS DROP list) ---
+        aadate   = mdy(safe_int(amm_raw), safe_int(add_raw), safe_int(ayy_raw))
+        sbdate   = mdy(safe_int(smm_raw), safe_int(sdd_raw), safe_int(syy_raw))
+        dpdate   = mdy(safe_int(rmm_raw), safe_int(rdd_raw), safe_int(ryy_raw))
+        iddate   = mdy(safe_int(imm_raw), safe_int(idd_raw), safe_int(iyy_raw))
+        lodate   = mdy(safe_int(lmm_raw), safe_int(ldd_raw), safe_int(lyy_raw))
+        cmdate   = mdy(safe_int(mm4_raw), safe_int(dd4_raw), safe_int(yy4_raw))
+        apvdte1  = mdy(safe_int(pmm_raw), safe_int(pdd_raw), safe_int(pyy_raw))
+        apvdte2  = mdy(safe_int(p2mm_raw), safe_int(p2dd_raw), safe_int(p2yy_raw))
+        br_full_doc_receive_dt  = mdy(safe_int(bmm_raw), safe_int(bdd_raw), safe_int(byy_raw))
+        hoe_full_doc_receive_dt = mdy(safe_int(hmm_raw), safe_int(hdd_raw), safe_int(hyy_raw))
+
+        # AMOUNT = CHNGLMT  (raw; AMOUNT logic finalised during SIBC merge step)
+        amount = chnglmt
+
+        rows.append({
+            "AANO"                      : aano,
+            "FELIMIT"                   : felimit,
+            "TRLIMIT"                   : trlimit,
+            "CUSTCODE"                  : custcode,
+            "SECTOR"                    : sector,
+            "PCODCRIS"                  : pcodcris,
+            "PCODFISS"                  : pcodfiss,
+            "SMESIZE"                   : smesize,
+            "NOEMPLO"                   : noemplo,
+            "TURNOVER"                  : turnover,
+            "APVBY"                     : apvby,
+            "APVBY2"                    : apvby2,
+            "APVDES1"                   : apvdes1,
+            "APVDES2"                   : apvdes2,
+            "REASONS"                   : reasons,
+            "ICREASON"                  : icreason,
+            "SMENAME1"                  : smename1,
+            "SMENAME2"                  : smename2,
+            "TRANBR"                    : tranbr,
+            "TRANBRNO"                  : tranbrno,
+            "TRANREG"                   : tranreg,
+            "ADVANCES"                  : advances,
+            "PRODUCT"                   : product,
+            "STATE"                     : state,
+            "EXSTLMT"                   : exstlmt,
+            "GREENTCO"                  : greentco,
+            "BIOTCO"                    : biotco,
+            "SMEIP"                     : smeip,
+            "SME1INCR"                  : sme1incr,
+            "SMEMSC"                    : smemsc,
+            "STRUPCO_2YR"               : strupco_2yr,
+            "STATUS"                    : status,
+            "CTRY_INCORP"               : ctry_incorp,
+            "STRUPCO_3YR"               : strupco_3yr,
+            "NAME"                      : name,
+            "LN_UTILISE_LOCAT_CD"       : ln_utilise_locat_cd,
+            "NEW_BUSS_REG_ID"           : new_buss_reg_id,
+            "CLIMATE_PRIN_TAXONOMY_CLASS": climate_prin_taxonomy_class,
+            "SOURCE_INCOME_CURRENCY_CD" : source_income_currency_cd,
+            "GRP_ANNL_SALES_FINANCIAL_DT": grp_annl_sales_financial_dt,
+            "GRP_ANNL_SALES_AMT"        : grp_annl_sales_amt,
+            # Derived date fields
+            "AMOUNT"                    : amount,
+            "AADATE"                    : aadate,
+            "SBDATE"                    : sbdate,
+            "DPDATE"                    : dpdate,
+            "IDDATE"                    : iddate,
+            "LODATE"                    : lodate,
+            "CMDATE"                    : cmdate,
+            "APVDTE1"                   : apvdte1,
+            "APVDTE2"                   : apvdte2,
+            "BR_FULL_DOC_RECEIVE_DT"    : br_full_doc_receive_dt,
+            "HOE_FULL_DOC_RECEIVE_DT"   : hoe_full_doc_receive_dt,
+        })
+
+    schema = {
+        "AANO": pl.Utf8, "FELIMIT": pl.Float64, "TRLIMIT": pl.Float64,
+        "CUSTCODE": pl.Int64, "SECTOR": pl.Int64, "PCODCRIS": pl.Int64,
+        "PCODFISS": pl.Int64, "SMESIZE": pl.Int64, "NOEMPLO": pl.Int64,
+        "TURNOVER": pl.Float64, "APVBY": pl.Utf8, "APVBY2": pl.Utf8,
+        "APVDES1": pl.Utf8, "APVDES2": pl.Utf8, "REASONS": pl.Utf8,
+        "ICREASON": pl.Utf8, "SMENAME1": pl.Utf8, "SMENAME2": pl.Utf8,
+        "TRANBR": pl.Utf8, "TRANBRNO": pl.Int64, "TRANREG": pl.Utf8,
+        "ADVANCES": pl.Utf8, "PRODUCT": pl.Utf8, "STATE": pl.Utf8,
+        "EXSTLMT": pl.Float64, "GREENTCO": pl.Utf8, "BIOTCO": pl.Utf8,
+        "SMEIP": pl.Utf8, "SME1INCR": pl.Utf8, "SMEMSC": pl.Utf8,
+        "STRUPCO_2YR": pl.Utf8, "STATUS": pl.Utf8, "CTRY_INCORP": pl.Utf8,
+        "STRUPCO_3YR": pl.Utf8, "NAME": pl.Utf8,
+        "LN_UTILISE_LOCAT_CD": pl.Utf8, "NEW_BUSS_REG_ID": pl.Int64,
+        "CLIMATE_PRIN_TAXONOMY_CLASS": pl.Utf8, "SOURCE_INCOME_CURRENCY_CD": pl.Utf8,
+        "GRP_ANNL_SALES_FINANCIAL_DT": pl.Date, "GRP_ANNL_SALES_AMT": pl.Float64,
+        "AMOUNT": pl.Float64, "AADATE": pl.Date, "SBDATE": pl.Date,
+        "DPDATE": pl.Date, "IDDATE": pl.Date, "LODATE": pl.Date,
+        "CMDATE": pl.Date, "APVDTE1": pl.Date, "APVDTE2": pl.Date,
+        "BR_FULL_DOC_RECEIVE_DT": pl.Date, "HOE_FULL_DOC_RECEIVE_DT": pl.Date,
+    }
+    df = pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
+    log.info("ELN2 records read: %d", len(df))
+    return df
+
+
+# ---------------------------------------------------------------------------
+# STEP 5 – Merge ELN1 + ELN2, apply AMOUNT logic, dedup, join BRH
+# ---------------------------------------------------------------------------
+# SAS:
+#   PROC SORT DATA=ELN1 OUT=ELN1; BY AANO STATUS;
+#   PROC SORT DATA=ELN2 OUT=ELN2; BY AANO STATUS;
+#   DATA SIBC;
+#        MERGE ELN1 ELN2; BY AANO STATUS;
+#        IF STATUS='APPLIED' THEN DO;
+#           IF AMOUNT IN (.,0) THEN AMOUNT=AMOUNTX;
+#        END;
+#        DROP AMOUNTX CHNGLMT;
+#   PROC SORT DATA=SIBC NODUPKEY; BY AANO STATUS;
+#   PROC SORT; BY BRCD;
+#   PROC SORT DATA=BRH; BY BRCD;
+#   DATA SIBC;
+#        MERGE SIBC(IN=A) BRH; BY BRCD;
+#        IF A;
+#        DROP BRCD;
+#   PROC SORT DATA=SIBC OUT=ELDS1.SIBC...; BY AANO STATUS;
+
+def build_sibc(
+    eln1: pl.DataFrame,
+    eln2: pl.DataFrame,
+    brh: pl.DataFrame,
+) -> pl.DataFrame:
+    """Merge ELN1 and ELN2, apply AMOUNT logic, dedup, and join BRH.
+
+    Replicates the SAS MERGE + PROC SORT NODUPKEY + BRH merge pipeline.
+    """
+    # Sort both by AANO, STATUS before merge (PROC SORT before MERGE)
+    eln1_sorted = eln1.sort(["AANO", "STATUS"])
+    eln2_sorted = eln2.sort(["AANO", "STATUS"])
+
+    # SAS MERGE ELN1 ELN2 BY AANO STATUS:
+    # Both datasets are sorted by the BY variables; matching rows are combined,
+    # non-matching rows are retained with missing values from the absent dataset.
+    # Polars full outer join on AANO+STATUS replicates this.
+    sibc = eln1_sorted.join(
+        eln2_sorted,
+        on=["AANO", "STATUS"],
+        how="full",
+        suffix="_eln2",
+        coalesce=True,
+    )
+
+    # AMOUNT logic:
+    # IF STATUS='APPLIED' THEN DO;
+    #    IF AMOUNT IN (.,0) THEN AMOUNT=AMOUNTX;
+    # END;
+    # AMOUNT came from ELN2 (=CHNGLMT); AMOUNTX came from ELN1.
+    sibc = sibc.with_columns(
+        pl.when(
+            (pl.col("STATUS") == "APPLIED") &
+            (pl.col("AMOUNT").is_null() | (pl.col("AMOUNT") == 0))
+        )
+        .then(pl.col("AMOUNTX"))
+        .otherwise(pl.col("AMOUNT"))
+        .alias("AMOUNT")
+    )
+
+    # DROP AMOUNTX CHNGLMT (CHNGLMT was already aliased as AMOUNT in ELN2,
+    # so it is not a separate column; drop AMOUNTX only)
+    sibc = sibc.drop(["AMOUNTX"])
+
+    # PROC SORT NODUPKEY BY AANO STATUS
+    # keep='first' after sort replicates NODUPKEY (first occurrence retained)
+    sibc = sibc.sort(["AANO", "STATUS"]).unique(
+        subset=["AANO", "STATUS"], keep="first", maintain_order=True
+    )
+
+    # PROC SORT SIBC BY BRCD; PROC SORT BRH BY BRCD;
+    # DATA SIBC; MERGE SIBC(IN=A) BRH; BY BRCD; IF A; DROP BRCD;
+    # → left join SIBC onto BRH by BRCD; keep only SIBC rows that match BRH
+    sibc_with_brh = sibc.join(
+        brh.drop("BRCD") if "BRCD" in brh.columns else brh,
+        left_on="BRCD",
+        right_on="BRCD" if "BRCD" in brh.columns else None,
+        how="inner",    # IF A: keep only SIBC rows that have a matching BRH row
+    )
+
+    # Replicate the BRH join with BRCD available in BRH for the join key
+    # Re-do: join SIBC by BRCD onto BRH; IF A means inner join; DROP BRCD after
+    sibc_with_brh = sibc.join(
+        brh,
+        on="BRCD",
+        how="inner",    # IF A: retain only rows where SIBC matches BRH (IN=A)
+    ).drop("BRCD")
+
+    # Final sort: PROC SORT DATA=SIBC OUT=ELDS1.SIBC...; BY AANO STATUS;
+    sibc_final = sibc_with_brh.sort(["AANO", "STATUS"])
+
+    log.info("SIBC records after merge + dedup + BRH join: %d", len(sibc_final))
+    return sibc_final
+
+
+# ---------------------------------------------------------------------------
+# PROC CPORT / FTP STUB
+# ---------------------------------------------------------------------------
+# SAS:
+#   FILENAME TRANFILE 'SAP.PBB.SIBC.SBDATAWH.SBFTP' DISP=OLD;
+#   PROC CPORT LIBRARY=ELDS1 FILE=TRANFILE;
+#   RUN;
+#
+# PROC CPORT serialises the ELDS1 library (containing SIBC<MM><YY><WK>)
+# to the transport file SAP.PBB.SIBC.SBDATAWH.SBFTP for subsequent SFTP
+# transfer to the EDW landing zone.
+# This is a mainframe-only infrastructure operation.  In the Python
+# pipeline the output Parquet file serves as the equivalent and should
+# be transferred to the EDW via the appropriate modern file-transfer
+# mechanism (SFTP / Azure Blob / etc.).
+#
+# ELDS2.SIBC<...> (SAP.PBB.SIBC.SBDATAWH) is the permanent warehouse
+# library copy; represented here by the single output Parquet file.
+
+
+# ---------------------------------------------------------------------------
 # MAIN
-# =============================================================================
-def main():
-    print("=" * 70)
-    print("EIIMLCRM - BNM LCR Reporting (Islamic Banking)")
-    print("Python conversion of SAS EIIMLCRM program")
-    print("=" * 70)
-    
-    rep_date = get_report_date()
-    print(f"\nReport Date: {rep_date['date'].strftime('%d/%m/%Y')}")
-    print(f"Week of Month: {rep_date['nowk']}")
-    print(f"Month: {rep_date['mon']}")
-    print(f"Year: {rep_date['year']}")
-    
-    treasury_df = process_treasury(rep_date)
-    banking_df = process_banking(rep_date)
-    
-    if treasury_df.empty and banking_df.empty:
-        print("\nNo data found!")
-        return
-    
-    all_data = pd.concat([treasury_df, banking_df], ignore_index=True)
-    print(f"\nTotal combined records: {len(all_data):,}")
-    
-    all_data = apply_sme_reclassification_and_insurance(all_data)
-    
-    all_data, fdhold_data = process_nsfr_fdhold(all_data)
-    
-    sharex_df = apply_sharex_format(all_data)
-    
-    gl_data = process_gl()
-    
-    generate_reports(sharex_df, fdhold_data, gl_data, rep_date)
-    
-    print("\n" + "=" * 70)
-    print("PROCESSING SUMMARY")
-    print("=" * 70)
-    
-    total = all_data['AMOUNT'].sum() / 1000
-    print(f"\nTotal Amount (RM'000): {total:,.2f}")
-    
-    by_src = all_data.groupby('SRC')['AMOUNT'].sum()
-    print("\nBy Source:")
-    for src, amt in by_src.items():
-        print(f"  {src}: RM {amt/1000:,.2f}K")
-    
-    by_cur = all_data.groupby('CURCODE')['AMOUNT'].sum()
-    print("\nBy Currency:")
-    for cur, amt in by_cur.items():
-        print(f"  {cur}: RM {amt/1000:,.2f}K")
-    
-    print("\n" + "=" * 70)
-    print("EIIMLCRM Complete")
-    print("=" * 70)
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    log.info("EIBWSIBC started.")
+
+    # --- Step 0: Derive REPTDATE from TODAY() ---
+    reptdate, nowk, rdate, reptmon, reptyear = derive_reptdate()
+
+    # --- Step 1: Read BRH branch reference ---
+    log.info("Reading BRH: %s", BRH_PATH)
+    brh_df = read_brh(BRH_PATH)
+
+    # --- Step 2: Extract and log ELDS file dates ---
+    log.info("Extracting date from ELDSTXT: %s", ELDSTXT_PATH)
+    eldsdt1 = extract_elds_date(ELDSTXT_PATH, "ELDSDT1")
+
+    log.info("Extracting date from ELDSTX2: %s", ELDSTX2_PATH)
+    eldsdt2 = extract_elds_date(ELDSTX2_PATH, "ELDSDT2")
+
+    # PROC PRINT DATA=ELDSDT2 FORMAT ELDSDT2 DATE8. — diagnostic only, not replicated
+
+    # --- Step 3: Read ELN1 ---
+    log.info("Reading ELN1 from ELDSTXT: %s", ELDSTXT_PATH)
+    eln1_df = read_eln1(ELDSTXT_PATH)
+
+    # --- Step 4: Read ELN2 ---
+    log.info("Reading ELN2 from ELDSTX2: %s", ELDSTX2_PATH)
+    eln2_df = read_eln2(ELDSTX2_PATH)
+
+    # --- Step 5: Build SIBC via merge + dedup + BRH join ---
+    log.info("Building SIBC dataset ...")
+    sibc_df = build_sibc(eln1_df, eln2_df, brh_df)
+
+    # Dataset name mirrors SAS: SIBC&REPTMON&REPTYEAR&NOWK
+    dataset_name = f"SIBC{reptmon}{reptyear}{nowk}"
+    parquet_path = OUTPUT_DIR / f"{dataset_name}.parquet"
+
+    # Write ELDS1.SIBC<...> and ELDS2.SIBC<...> (both the same data;
+    # represented by a single Parquet output)
+    sibc_df.write_parquet(parquet_path)
+    log.info("Parquet dataset written: %s  (%d rows)", parquet_path, len(sibc_df))
+
+    # --- PROC CPORT / FTP: not replicated — see stub comment above ---
+
+    log.info("EIBWSIBC completed successfully.")
+
 
 if __name__ == "__main__":
     main()
+
+
+
+
+Traceback (most recent call last):
+  File "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBWSIBC.py", line 74, in <module>
+    def parse_ddmmyy8(text: str) -> date | None:
+TypeError: unsupported operand type(s) for |: 'type' and 'NoneType'
