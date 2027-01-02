@@ -162,15 +162,15 @@ def safe_comma_float(s: str) -> float | None:
 
 
 # ---------------------------------------------------------------------------
-# STEP 0 – Derive REPTDATE and macro variables from TODAY()
+# STEP 0 - Derive REPTDATE and macro variables from TODAY()
 # ---------------------------------------------------------------------------
 # SAS:
 #   DATA REPTDATE;
 #      SELECT;
-#         WHEN( 8 <= DAY(TODAY()) <= 14) → REPTDATE = 8th of current month;  WK='1'
-#         WHEN(15 <= DAY(TODAY()) <= 21) → REPTDATE = 15th of current month; WK='2'
-#         WHEN(22 <= DAY(TODAY()) <= 27) → REPTDATE = 22nd of current month; WK='3'
-#         OTHERWISE                      → REPTDATE = 1st of current month - 1 day;
+#         WHEN( 8 <= DAY(TODAY()) <= 14) -> REPTDATE = 8th of current month;  WK='1'
+#         WHEN(15 <= DAY(TODAY()) <= 21) -> REPTDATE = 15th of current month; WK='2'
+#         WHEN(22 <= DAY(TODAY()) <= 27) -> REPTDATE = 22nd of current month; WK='3'
+#         OTHERWISE                      -> REPTDATE = 1st of current month - 1 day;
 #                                          (last day of previous month);     WK='4'
 #      END;
 #   CALL SYMPUT('NOWK',    PUT(WK,$1.));
@@ -201,7 +201,7 @@ def derive_reptdate() -> tuple[date, str, str, str, str]:
         wk = "4"
 
     nowk     = wk
-    rdate    = reptdate.strftime("%d%m%Y")          # DDMMYY8. → 'DDMMYYYY'
+    rdate    = reptdate.strftime("%d%m%Y")          # DDMMYY8. -> 'DDMMYYYY'
     reptmon  = str(reptdate.month).zfill(2)         # Z2.
     reptyear = str(reptdate.year)[-2:].zfill(2)     # YEAR2.
 
@@ -213,7 +213,7 @@ def derive_reptdate() -> tuple[date, str, str, str, str]:
 
 
 # ---------------------------------------------------------------------------
-# STEP 1 – Read BRH branch reference file
+# STEP 1 - Read BRH branch reference file
 # ---------------------------------------------------------------------------
 # SAS:
 #   DATA BRH (DROP=BRSTAT);
@@ -227,9 +227,9 @@ def read_brh(path: Path) -> pl.DataFrame:
     """Read fixed-width BRH branch file and return DataFrame with BRANCH and BRCD.
 
     Layout (1-based):
-      @02 BRANCH 3.   → cols  2-4   width 3  (numeric)
-      @06 BRCD   $3.  → cols  6-8   width 3  (string)
-      @50 BRSTAT $1.  → col  50     width 1  (string; filtered out on 'C')
+      @02 BRANCH 3.   -> cols  2-4   width 3  (numeric)
+      @06 BRCD   $3.  -> cols  6-8   width 3  (string)
+      @50 BRSTAT $1.  -> col  50     width 1  (string; filtered out on 'C')
     """
     rows = []
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -260,7 +260,7 @@ def read_brh(path: Path) -> pl.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# STEP 2 – Extract date from first record of ELDSTXT / ELDSTX2
+# STEP 2 - Extract date from first record of ELDSTXT / ELDSTX2
 # ---------------------------------------------------------------------------
 # SAS:
 #   DATA ELDSDT1(DROP=DD MM YY);
@@ -269,15 +269,15 @@ def read_brh(path: Path) -> pl.DataFrame:
 #            @056 MM 2.
 #            @059 YY 4.;
 #      ELDSDT1 = MDY(MM,DD,YY);
-# Identical logic for ELDSTX2 → ELDSDT2.
+# Identical logic for ELDSTX2 -> ELDSDT2.
 
 def extract_elds_date(path: Path, label: str) -> date | None:
     """Read the first record of an ELDS text file and extract its extract date.
 
     Layout (1-based):
-      @053 DD 2.  → cols 53-54  (0-based: 52:54)
-      @056 MM 2.  → cols 56-57  (0-based: 55:57)
-      @059 YY 4.  → cols 59-62  (0-based: 58:62)
+      @053 DD 2.  -> cols 53-54  (0-based: 52:54)
+      @056 MM 2.  -> cols 56-57  (0-based: 55:57)
+      @059 YY 4.  -> cols 59-62  (0-based: 58:62)
     """
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         first_line = fh.readline().rstrip("\n\r").ljust(62)
@@ -296,7 +296,7 @@ def extract_elds_date(path: Path, label: str) -> date | None:
 
 
 # ---------------------------------------------------------------------------
-# STEP 3 – Read ELN1 from ELDSTXT (BNMSIBC1)
+# STEP 3 - Read ELN1 from ELDSTXT (BNMSIBC1)
 # ---------------------------------------------------------------------------
 # SAS INPUT layout (1-based, FIRSTOBS=2, TRUNCOVER):
 #   @001 AANO      $UPCASE13.     cols   1-13   width 13
@@ -328,7 +328,7 @@ def read_eln1(path: Path) -> pl.DataFrame:
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
 
-    # FIRSTOBS=2 → skip line index 0
+    # FIRSTOBS=2 -> skip line index 0
     for raw_line in lines[1:]:
         # TRUNCOVER: short lines are padded (no error for lines shorter than max col)
         line = raw_line.rstrip("\n\r").ljust(1016)
@@ -398,7 +398,7 @@ def read_eln1(path: Path) -> pl.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# STEP 4 – Read ELN2 from ELDSTX2 (BNMSIBC2)
+# STEP 4 - Read ELN2 from ELDSTX2 (BNMSIBC2)
 # ---------------------------------------------------------------------------
 # SAS INPUT layout (1-based, FIRSTOBS=2):
 #   @001 AANO       $UPCASE13.       cols   1-13
@@ -497,7 +497,7 @@ def read_eln2(path: Path) -> pl.DataFrame:
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
 
-    # FIRSTOBS=2 → skip line index 0
+    # FIRSTOBS=2 -> skip line index 0
     for raw_line in lines[1:]:
         line = raw_line.rstrip("\n\r").ljust(1150)
 
@@ -705,7 +705,7 @@ def read_eln2(path: Path) -> pl.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# STEP 5 – Merge ELN1 + ELN2, apply AMOUNT logic, dedup, join BRH
+# STEP 5 - Merge ELN1 + ELN2, apply AMOUNT logic, dedup, join BRH
 # ---------------------------------------------------------------------------
 # SAS:
 #   PROC SORT DATA=ELN1 OUT=ELN1; BY AANO STATUS;
@@ -757,7 +757,7 @@ def build_sibc(
     ).drop("AMOUNTX")
 
     # MERGE SIBC(IN=A) BRH; BY BRCD; IF A; DROP BRCD;
-    # IF A keeps every SIBC row, matched or not → left join
+    # IF A keeps every SIBC row, matched or not -> left join
     sibc_final = (
         sibc.join(brh, on="BRCD", how="left")
         .drop("BRCD")
@@ -771,7 +771,7 @@ def build_sibc(
 
 
 # ---------------------------------------------------------------------------
-# STEP 6 – Write SIBC as a SAS dataset through saspy
+# STEP 6 - Write SIBC as a SAS dataset through saspy
 # ---------------------------------------------------------------------------
 
 def write_sas_dataset(df: pl.DataFrame, table: str) -> None:
@@ -863,7 +863,7 @@ def main() -> None:
     log.info("Extracting date from ELDSTX2: %s", ELDSTX2_PATH)
     extract_elds_date(ELDSTX2_PATH, "ELDSDT2")
 
-    # PROC PRINT DATA=ELDSDT2 FORMAT ELDSDT2 DATE8. — diagnostic only, not replicated
+    # PROC PRINT DATA=ELDSDT2 FORMAT ELDSDT2 DATE8. - diagnostic only, not replicated
 
     # --- Step 3: Read ELN1 ---
     log.info("Reading ELN1 from ELDSTXT: %s", ELDSTXT_PATH)
@@ -883,7 +883,7 @@ def main() -> None:
     # --- Step 6: Write the SAS dataset ---
     write_sas_dataset(sibc_df, dataset_name)
 
-    # --- PROC CPORT / FTP: not replicated — see stub comment above ---
+    # --- PROC CPORT / FTP: not replicated - see stub comment above ---
 
     log.info("EIBWSIBC completed successfully.")
 
