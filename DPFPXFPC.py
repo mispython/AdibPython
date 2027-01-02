@@ -26,17 +26,19 @@ Notes   :
   - $UPCASE informats applied at read time via .upper().
   - COMMA15./COMMA25./COMMA11. informats: strip commas, parse as float.
   - TRUNCOVER on ELDSTXT: short lines are padded rather than causing errors.
-  - ELN1/ELN2 are sorted and merged by AANO+STATUS; NODUPKEY dedup applied.
+  - ELN1/ELN2 are merged by AANO+STATUS; NODUPKEY dedup applied.
   - AMOUNT logic: for STATUS='APPLIED', if AMOUNT (=CHNGLMT) is null/0,
     fall back to AMOUNTX.
-  - BRH merge: keep only SIBC records that match a branch (IN=A semantics).
+  - BRH merge: keep ALL SIBC records (IN=A semantics = left join).
   - PROC CPORT / FTP transfer is a mainframe infrastructure operation and
     is not replicated here; see stub below.
   - ELDS2.SIBC<...> (SAP.PBB.SIBC.SBDATAWH) is the permanent warehouse
     copy; represented as the single output Parquet file.
 """
 
-import sys
+# Lets "date | None" annotations run on Python 3.7 - 3.9. Must stay first import.
+from __future__ import annotations
+
 import logging
 from datetime import date, timedelta
 from pathlib import Path
@@ -329,7 +331,8 @@ def read_eln1(path: Path) -> pl.DataFrame:
         cpditor  = line[939:942].upper()     # @940 $UPCASE3.
         cpstfid  = line[942:947].upper()     # @943 $UPCASE5.
         cpbrho   = line[947:958].upper()     # @948 $UPCASE11.
-        status   = line[991:1016].upper()    # @992 $UPCASE25.
+        # Trailing blanks removed so that STATUS == "APPLIED" can match
+        status   = line[991:1016].upper().rstrip()   # @992 $UPCASE25.
 
         rows.append({
             "AANO"    : aano,
@@ -557,7 +560,8 @@ def read_eln2(path: Path) -> pl.DataFrame:
         sme1incr    = line[843:844]                        # @844 $1.
         smemsc      = line[847:848]                        # @848 $1.
         strupco_2yr = line[851:852]                        # @852 $1.
-        status      = line[855:880].upper()                # @856 $UPCASE25.
+        # Trailing blanks removed so that STATUS == "APPLIED" can match
+        status      = line[855:880].upper().rstrip()       # @856 $UPCASE25.
         ctry_incorp = line[883:885].upper()                # @884 $UPCASE2.
         strupco_3yr = line[907:909]                        # @908 $2.
 
@@ -707,27 +711,18 @@ def build_sibc(
 
     Replicates the SAS MERGE + PROC SORT NODUPKEY + BRH merge pipeline.
     """
-    # Sort both by AANO, STATUS before merge (PROC SORT before MERGE)
-    eln1_sorted = eln1.sort(["AANO", "STATUS"])
-    eln2_sorted = eln2.sort(["AANO", "STATUS"])
+    keys = ["AANO", "STATUS"]
 
-    # SAS MERGE ELN1 ELN2 BY AANO STATUS:
-    # Both datasets are sorted by the BY variables; matching rows are combined,
-    # non-matching rows are retained with missing values from the absent dataset.
-    # Polars full outer join on AANO+STATUS replicates this.
-    sibc = eln1_sorted.join(
-        eln2_sorted,
-        on=["AANO", "STATUS"],
-        how="full",
-        suffix="_eln2",
-        coalesce=True,
-    )
+    # NODUPKEY keeps the first record of each key. Deduplicating each input in
+    # file order, before the join, gives the same first record as SAS and does
+    # not depend on the row order that the join returns.
+    eln1_first = eln1.unique(subset=keys, keep="first", maintain_order=True)
+    eln2_first = eln2.unique(subset=keys, keep="first", maintain_order=True)
 
-    # AMOUNT logic:
-    # IF STATUS='APPLIED' THEN DO;
-    #    IF AMOUNT IN (.,0) THEN AMOUNT=AMOUNTX;
-    # END;
-    # AMOUNT came from ELN2 (=CHNGLMT); AMOUNTX came from ELN1.
+    # SAS MERGE ELN1 ELN2 BY AANO STATUS = full outer join
+    sibc = eln1_first.join(eln2_first, on=keys, how="full", coalesce=True)
+
+    # IF STATUS='APPLIED' AND AMOUNT IN (.,0) THEN AMOUNT=AMOUNTX;
     sibc = sibc.with_columns(
         pl.when(
             (pl.col("STATUS") == "APPLIED") &
@@ -736,40 +731,19 @@ def build_sibc(
         .then(pl.col("AMOUNTX"))
         .otherwise(pl.col("AMOUNT"))
         .alias("AMOUNT")
+    ).drop("AMOUNTX")
+
+    # MERGE SIBC(IN=A) BRH; BY BRCD; IF A; DROP BRCD;
+    # IF A keeps every SIBC row, matched or not → left join
+    sibc_final = (
+        sibc.join(brh, on="BRCD", how="left")
+        .drop("BRCD")
+        .sort(keys)
     )
 
-    # DROP AMOUNTX CHNGLMT (CHNGLMT was already aliased as AMOUNT in ELN2,
-    # so it is not a separate column; drop AMOUNTX only)
-    sibc = sibc.drop(["AMOUNTX"])
-
-    # PROC SORT NODUPKEY BY AANO STATUS
-    # keep='first' after sort replicates NODUPKEY (first occurrence retained)
-    sibc = sibc.sort(["AANO", "STATUS"]).unique(
-        subset=["AANO", "STATUS"], keep="first", maintain_order=True
-    )
-
-    # PROC SORT SIBC BY BRCD; PROC SORT BRH BY BRCD;
-    # DATA SIBC; MERGE SIBC(IN=A) BRH; BY BRCD; IF A; DROP BRCD;
-    # → left join SIBC onto BRH by BRCD; keep only SIBC rows that match BRH
-    sibc_with_brh = sibc.join(
-        brh.drop("BRCD") if "BRCD" in brh.columns else brh,
-        left_on="BRCD",
-        right_on="BRCD" if "BRCD" in brh.columns else None,
-        how="inner",    # IF A: keep only SIBC rows that have a matching BRH row
-    )
-
-    # Replicate the BRH join with BRCD available in BRH for the join key
-    # Re-do: join SIBC by BRCD onto BRH; IF A means inner join; DROP BRCD after
-    sibc_with_brh = sibc.join(
-        brh,
-        on="BRCD",
-        how="inner",    # IF A: retain only rows where SIBC matches BRH (IN=A)
-    ).drop("BRCD")
-
-    # Final sort: PROC SORT DATA=SIBC OUT=ELDS1.SIBC...; BY AANO STATUS;
-    sibc_final = sibc_with_brh.sort(["AANO", "STATUS"])
-
+    unmatched = sibc_final["BRANCH"].null_count()
     log.info("SIBC records after merge + dedup + BRH join: %d", len(sibc_final))
+    log.info("SIBC records with no matching branch: %d", unmatched)
     return sibc_final
 
 
@@ -809,10 +783,10 @@ def main() -> None:
 
     # --- Step 2: Extract and log ELDS file dates ---
     log.info("Extracting date from ELDSTXT: %s", ELDSTXT_PATH)
-    eldsdt1 = extract_elds_date(ELDSTXT_PATH, "ELDSDT1")
+    extract_elds_date(ELDSTXT_PATH, "ELDSDT1")
 
     log.info("Extracting date from ELDSTX2: %s", ELDSTX2_PATH)
-    eldsdt2 = extract_elds_date(ELDSTX2_PATH, "ELDSDT2")
+    extract_elds_date(ELDSTX2_PATH, "ELDSDT2")
 
     # PROC PRINT DATA=ELDSDT2 FORMAT ELDSDT2 DATE8. — diagnostic only, not replicated
 
@@ -844,11 +818,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-
-Traceback (most recent call last):
-  File "/sas/python/virt_edw/Data_Warehouse/MIS/XMIS/EIBWSIBC.py", line 74, in <module>
-    def parse_ddmmyy8(text: str) -> date | None:
-TypeError: unsupported operand type(s) for |: 'type' and 'NoneType'
